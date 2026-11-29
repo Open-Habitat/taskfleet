@@ -11,10 +11,18 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+### Fixed
+<!-- oss-changelog:unreleased-end -->
+
+## [0.23.2] - 2026-11-29
+
+### Changed
+
 - The bundled skills now say to start the next `run wait` only after `run answer` has returned. A wait started in the same batch of parallel tool calls reads the question before the answer lands and settles at once with the just-answered question still `open`.
 
 ### Fixed
-<!-- oss-changelog:unreleased-end -->
+
+- run wait shows an already-answered ask as open right after run answer (`intake-bug-taskfleet-7783129f474a`).
 
 ## [0.23.1] - 2026-11-28
 
