@@ -92,8 +92,10 @@ since `no_progress_detail.last_progress_at`: look with `run attach`, then
 steer it with `run message`, end a resident's round with `run interrupt`, or
 `run cancel` it; a long tool call can look the same, so look before acting. Resolve that condition; a question (`asked: true`) is answered
 with `taskfleet run answer <run-id> --ask <open_ask.ask_id> --choice <option>`
-(or `--text`) before waiting again. `--terminal` waits for the eventual terminal
-result but answers no decision. Then read `taskfleet run show <run-id> --output json` for the full
+(or `--text`) before waiting again. Start that wait only after `run answer` has
+returned, not in the same batch of parallel tool calls: a wait started alongside
+it reads the question before the answer lands and returns it again as open.
+`--terminal` waits for the eventual terminal result but answers no decision. Then read `taskfleet run show <run-id> --output json` for the full
 `data.report`, `landed`, `landed_method`, and `preserved_work`. A settled run,
 clean worker exit, visible UI entry, or disappearing window is not merge proof.
 Taskfleet's CLI and supervisor retain merge, reporting, and teardown authority.
@@ -448,7 +450,7 @@ for a new question with `asked: true` and `open_ask` (id, question, options,
 default, deadline, and a copyable `answer_hint`). Answer with
 `taskfleet run answer <run-id> --ask <open_ask.ask_id> --choice <option>` (or
 `--text` / `--body-file`; add `--decided-by person` when the person you work
-with made the call), then wait again. When you have to take the question to the
+with made the call), then wait again once it has returned. When you have to take the question to the
 person and that will take a while, `taskfleet run escalate <run-id> --ask <id>
 --extend 4h` keeps it open, moves its deadline later, and stops it from
 returning `run wait`. The person never talks to the worker; you relay. An answer
