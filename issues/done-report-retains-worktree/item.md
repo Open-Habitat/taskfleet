@@ -3,7 +3,7 @@ created: 2026-11-29
 updated: 2026-11-29
 type: bug
 reporter: jari
-status: open
+status: in-progress
 priority: normal
 ---
 
