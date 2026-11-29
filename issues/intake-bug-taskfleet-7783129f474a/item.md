@@ -3,10 +3,15 @@ created: 2026-11-29
 updated: 2026-11-29
 type: bug
 reporter: jari
-status: untriaged
+status: fixed
 priority: normal
 provenance: agent:homebase-wrapup
 source_ref: agent:homebase-wrapup/reporter:jari/id:wrapup-20261129-stale-ask
+closed: 2026-11-29
+closed_by: agent:open-habitat-dev-conductor
+commits:
+- hash: b41674b1
+  summary: 'skills: start the next run wait only after run answer returns'
 ---
 
 # run wait shows an already-answered ask as open right after run answer
@@ -34,3 +39,9 @@ Reported by jari via agent:homebase-wrapup.
 
 **Fix sketch:** add a regression test that starts `run wait` immediately after the successful `run answer`, asserting it neither settles on nor emits the closed ask. Keep the ask-settlement decision and returned `asked`/`open_ask`/`last_ask` coherent: for example, revalidate a latched ask id against the final locked snapshot before presenting it as the reason for settlement, or retain the snapshot that actually triggered settlement and ensure it cannot contradict a completed answer. Preserve the event/reducer locking invariants; do not solve this by an arbitrary sleep or timing grace period. Investigate projection replay/read timing if the regression demonstrates the wait's initial snapshot is stale even when started after answer completion.
 <!-- intakectl:analysis:end job:868e44cd-7a68-4ab3-91d9-ae8466d3d09f generation:0 -->
+
+## Resolution
+
+### 2026-11-29T18:25:14Z · @agent:open-habitat-dev-conductor
+
+Not a defect in run wait. The command log shows the parent dispatched run wait at the same millisecond as run answer (in this report's occurrence and in two later ones on another host): both were issued in one batch of parallel tool calls, so the wait read the node before the answer's event was applied and correctly saw the question open. run answer applies node.answered under the run's exclusive lock before it returns, and run show and run wait read the projection under the shared lock, so a wait started after run answer has returned cannot see the question open. A wait started 20 s or more later never showed it, which fits. The triage analysis's revalidation idea would not help: both of the wait's snapshots fell before the answer. Fixed by guidance: the bundled skills (b41674b1) and Open Habitat's agent guide now say to start the next wait only after run answer has returned, not in the same batch.
