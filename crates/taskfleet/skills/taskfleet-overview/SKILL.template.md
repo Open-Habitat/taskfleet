@@ -135,7 +135,7 @@ in taskfleet: the supervisor never infers "done" from a merged-looking branch,
 an idle pane, or a clean exit. A worker that exits cleanly without calling
 `run merge` leaves the run non-terminal with `attention_required: true`; the
 operator finishes it with `run salvage` or cancels it (`run discard` accepts
-only a failed or cancelled run). A direct `node report`
+only a terminal run: failed, cancelled, or done). A direct `node report`
 is for a blocked outcome with nothing to merge. The `worktree-merge` skill
 covers the closing step; `taskfleet-run-overview` covers reading run state and
 what each state calls for.

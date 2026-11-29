@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use taskfleet_core::{
     append_and_apply_unlocked, find_prior_with_key, read_all_events, read_manifest_opt,
-    replay_unapplied_unlocked, NodeId, RunLock, Status,
+    replay_unapplied_unlocked, NodeId, RunLock,
 };
 
 use crate::error::CliError;
@@ -167,11 +167,11 @@ pub fn run(args: Args<'_>) -> Result<(), CliError> {
             .map_err(from_core)?
             .ok_or_else(|| CliError::user("run_not_found", format!("no run with id {run_id}")))?
     };
-    if !matches!(manifest.status, Status::Failed | Status::Cancelled) {
+    if !crate::run::retained::discardable_status(manifest.status) {
         return Err(CliError::user(
             "run_not_discardable",
             format!(
-                "run {run_id} is {}; discard requires a failed or cancelled run",
+                "run {run_id} is {}; discard requires a failed, cancelled, or done run",
                 crate::run::status_kebab(manifest.status)
             ),
         ));
@@ -182,7 +182,7 @@ pub fn run(args: Args<'_>) -> Result<(), CliError> {
             .map_err(from_core)?;
     let mut candidates = Vec::new();
     for node in nodes {
-        if !matches!(node.status, Status::Failed | Status::Cancelled) {
+        if !crate::run::retained::discardable_status(node.status) {
             continue;
         }
         let key = authorization_key(&run_id, node.node_id.as_str());

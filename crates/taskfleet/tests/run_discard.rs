@@ -1420,3 +1420,93 @@ fn branch_only_force_upgrade_retry_rejects_replaced_source_git_directory() {
         );
     }
 }
+
+/// A `done` run whose teardown preserved a clean checkout with an initialized
+/// submodule has a supported way out: discard previews it, requires `--force`
+/// for the populated submodule, removes worktree and branch, records the audit
+/// event, and leaves the run `done`.
+#[test]
+fn done_run_with_retained_submodule_worktree_is_discardable() {
+    let f = Fixture::terminal("done", "done-retained");
+    populate_submodule(&f);
+    let shown = f.show();
+    assert_eq!(
+        shown["data"]["preserved_work"][0]["reason"],
+        "done-with-unmerged-work"
+    );
+    let wait = command(&f.home, &["run", "wait", &f.run_id, "--fail-on-error"]);
+    assert_eq!(wait.status.code(), Some(3));
+    let wait: Value = serde_json::from_slice(&wait.stdout).unwrap();
+    assert!(wait["data"]["runs"][0]["error"]
+        .as_str()
+        .unwrap()
+        .contains("run discard"));
+
+    let before = std::fs::read(f.paths.events()).unwrap();
+    let preview = envelope(&isolated_discard(&f, &["--dry-run"]), true);
+    assert_eq!(preview["data"]["force_required"], true);
+    assert_eq!(preview["data"]["dry_run"], true);
+    assert_eq!(
+        envelope(&isolated_discard(&f, &[]), false)["error"]["code"],
+        "force_required"
+    );
+    assert_eq!(std::fs::read(f.paths.events()).unwrap(), before);
+    assert!(f.worktree.join("module space/tracked").exists());
+
+    let done = envelope(&isolated_discard(&f, &["--force"]), true);
+    assert_eq!(done["data"]["discarded"], true);
+    assert_eq!(
+        done["data"]["audit_event"]["kind"],
+        "cleanup.discard_authorized"
+    );
+    assert!(!f.worktree.exists());
+    assert_eq!(
+        git(f.source.path(), &["branch", "--list", "wt/retained"]),
+        ""
+    );
+    let events = std::fs::read_to_string(f.paths.events()).unwrap();
+    assert_eq!(events.matches("cleanup.discard_authorized").count(), 1);
+    let shown = f.show();
+    assert_eq!(shown["data"]["status"], "done");
+    assert_eq!(shown["data"]["preserved_work"], json!([]));
+}
+
+#[test]
+fn done_run_clean_retained_worktree_discards_without_force() {
+    let f = Fixture::terminal("done", "done-clean");
+    let out = command(
+        &f.home,
+        &["run", "discard", &f.run_id, "--reason", "harvested"],
+    );
+    let value = envelope(&out, true);
+    assert_eq!(value["data"]["discarded"], true);
+    assert!(!f.worktree.exists());
+    assert_eq!(
+        git(f.source.path(), &["branch", "--list", "wt/retained"]),
+        ""
+    );
+    assert_eq!(f.show()["data"]["status"], "done");
+}
+
+#[test]
+fn pending_run_is_still_not_discardable() {
+    let f = Fixture::terminal("done", "pending-run");
+    // A non-terminal run beside it: the status gate still refuses.
+    let run_id = new_run_id();
+    let paths = RunPaths::new(f.home.path().join("runs").join(&run_id), &run_id).unwrap();
+    std::fs::create_dir_all(&paths.root).unwrap();
+    append_and_apply_event(
+        &paths,
+        "run.created",
+        None,
+        None,
+        json!({"kind":"spinoff","lifecycle":"autonomous","title":"live",
+               "source_repo": f.source.path(), "source_branch":"main"}),
+    )
+    .unwrap();
+    let out = command(&f.home, &["run", "discard", &run_id, "--reason", "x"]);
+    assert_eq!(
+        envelope(&out, false)["error"]["code"],
+        "run_not_discardable"
+    );
+}

@@ -39,15 +39,20 @@ impl RetainedObservation {
     }
 }
 
-/// Discard-scoped observation. Only failed/cancelled nodes are eligible for
-/// discard. Unknown Git state remains visible as an unverifiable row.
+/// Discard-scoped observation. Failed, cancelled, and done nodes of a run with
+/// the same terminal scope are eligible: a done node can still own a worktree
+/// or branch that teardown preserved. Unknown Git state remains visible as an
+/// unverifiable row.
 pub(crate) fn observe(manifest: &Manifest, node: &Node, git: &Git) -> Option<RetainedObservation> {
-    if !matches!(manifest.status, Status::Failed | Status::Cancelled)
-        || !matches!(node.status, Status::Failed | Status::Cancelled)
-    {
+    if !discardable_status(manifest.status) || !discardable_status(node.status) {
         return None;
     }
     observe_terminal(manifest, node, git)
+}
+
+/// Terminal statuses `run discard` accepts for a run and for its node.
+pub(crate) fn discardable_status(status: Status) -> bool {
+    matches!(status, Status::Failed | Status::Cancelled | Status::Done)
 }
 
 /// Read-only inventory for all terminal nodes, including historical Done runs.

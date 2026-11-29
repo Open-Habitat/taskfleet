@@ -990,15 +990,23 @@ fn cleanup_node_after_evidence(paths: &RunPaths, n: &Node, tmux: &str, git: &str
             // detached cleanup won the race): a non-fatal miss, then continue to
             // branch cleanup (nothing is checked out to block a `-d`/`-D`).
             record_worktree_missing(paths, n, worktree_path);
-        } else if !merged {
+        } else if !merged
+            && !force_remove_disposable_submodule_worktree(
+                repo,
+                worktree_path,
+                n.branch.as_deref(),
+                manifest_source_branch(paths).as_deref(),
+                git,
+            )
+        {
             // Non-force removal REFUSED a still-present worktree: it went dirty in
-            // the TOCTOU window, is locked, or has an initialized submodule. The
-            // uncommitted/locked work is real — preserve BOTH worktree and branch
-            // (a later tick retries once the tree is clean) rather than fall through
-            // to a `git branch -d` that would either strand the branch or emit a
-            // misleading `cleanup.branch_remove_failed`. This is the fail-closed
-            // half of the non-force safety net (issue
-            // `non-merge-teardown-dirty-worktree`).
+            // the TOCTOU window, is locked, or has initialized submodules that
+            // could not be proven disposable. The uncommitted/locked work is real
+            // — preserve BOTH worktree and branch (a later tick retries once the
+            // tree is clean) rather than fall through to a `git branch -d` that
+            // would either strand the branch or emit a misleading
+            // `cleanup.branch_remove_failed`. This is the fail-closed half of the
+            // non-force safety net (issue `non-merge-teardown-dirty-worktree`).
             record_branch_preserved(
                 paths,
                 n,
@@ -1070,7 +1078,15 @@ pub(crate) fn remove_landed_resident_worktree(
     crate::supervise::evidence::save_dormant_pane(paths, n, tmux)
         .map_err(|_| "pane history could not be saved before releasing the display")?;
     close_tmux_window(paths, n, tmux);
-    if remove_worktree(repo, worktree_path, git, false) {
+    if remove_worktree(repo, worktree_path, git, false)
+        || force_remove_disposable_submodule_worktree(
+            repo,
+            worktree_path,
+            Some(branch),
+            Some(&source),
+            git,
+        )
+    {
         let _ = Git::with_bin(git).workmux_meta_remove(repo, worktree_path);
         Ok(())
     } else {
@@ -1991,11 +2007,66 @@ fn main_worktree_of(worktree_path: &str, git: &str) -> Option<String> {
 ///   atomic safety net — git re-checks cleanliness, so a tree dirtied in the
 ///   TOCTOU window between the upstream check and here is REFUSED (returns
 ///   `false`, worktree left intact) rather than silently discarded.
+///   Git also refuses any worktree with initialized submodules; only
+///   [`force_remove_disposable_submodule_worktree`] may then force, after its
+///   own proof.
 ///
 /// Returns `true` on success so the caller can distinguish an already-gone
 /// worktree (fails, dir absent) from a genuine refusal (fails, dir present).
 fn remove_worktree(repo: &str, worktree_path: &str, git: &str, force: bool) -> bool {
     Git::with_bin(git).worktree_remove(repo, worktree_path, force)
+}
+
+/// The forced removal a source-relative teardown may use after Git refused the
+/// non-force one. Git refuses every non-force removal of a worktree with
+/// initialized submodules, clean or not (`git worktree remove` checks only
+/// the superproject for dirt and rejects submodules outright), so without this
+/// a clean read-only worker's checkout would be preserved forever.
+///
+/// Forces only when every condition is positively proven right before the
+/// call: the worktree has populated submodules (any other refusal, such as a
+/// lock or dirt, keeps its preservation); the recorded branch carries no
+/// commit outside the recorded source branch; HEAD is on that branch or
+/// inside source; and [`Git::worktree_submodules_disposable`] finds the
+/// superproject and every submodule clean with no local-only commits. A
+/// single `--force` still refuses a locked worktree. Anything unverifiable
+/// returns `false`, and the caller preserves. Unlike the non-force path, Git
+/// does not re-check cleanliness during the forced removal, so a file written
+/// between these checks and the removal is lost; the window is the length of
+/// a few Git calls, after the worker has already reported its terminal
+/// outcome, the same order of residual the non-force path accepts for HEAD
+/// movement.
+fn force_remove_disposable_submodule_worktree(
+    repo: &str,
+    worktree_path: &str,
+    branch: Option<&str>,
+    source: Option<&str>,
+    git: &str,
+) -> bool {
+    let (Some(branch), Some(source)) = (
+        branch.filter(|b| !b.is_empty()),
+        source.filter(|s| !s.is_empty()),
+    ) else {
+        return false;
+    };
+    let g = Git::with_bin(git);
+    let disposable = g.worktree_has_populated_submodules(worktree_path) == Some(true)
+        && branch_unmerged_vs_source(repo, source, branch, git) == UnmergedCheck::NoUnmerged
+        && matches!(
+            head_teardown_safety(repo, worktree_path, Some(branch), Some(source), git),
+            HeadTeardown::Safe | HeadTeardown::DeferToBranch
+        )
+        && g.worktree_submodules_disposable(worktree_path) == Some(true);
+    if !disposable {
+        return false;
+    }
+    info!(
+        target: "taskfleet::supervise",
+        worktree_path,
+        branch,
+        "worktree with submodules verified clean and fully published; removing with --force"
+    );
+    remove_worktree(repo, worktree_path, git, true)
 }
 
 /// `git -C <repo> branch -{d|D} <branch>` — lenient. The flag is the
@@ -4711,5 +4782,280 @@ mod tests {
                 "worktree_path": "/tmp/wt",
             })
         );
+    }
+
+    /// Real `git -c protocol.file.allow=always <args>` in `cwd` with a fixed
+    /// identity, for the submodule fixtures (local-path submodule clones are
+    /// refused by default).
+    fn sub_git(cwd: &std::path::Path, args: &[&str]) {
+        let mut all = vec![
+            "-c",
+            "protocol.file.allow=always",
+            "-c",
+            "user.email=t@example.com",
+            "-c",
+            "user.name=t",
+        ];
+        all.extend_from_slice(args);
+        git(cwd, &all);
+    }
+
+    /// A source repository on `main` with one submodule `sub`, and a linked
+    /// worktree on `wt/foo` in which the submodule is initialized: exactly the
+    /// shape Git refuses to remove without `--force`.
+    fn init_repo_with_submodule_worktree(
+        tmp: &TempDir,
+    ) -> (std::path::PathBuf, std::path::PathBuf) {
+        let upstream = tmp.path().join("upstream-sub");
+        std::fs::create_dir_all(&upstream).unwrap();
+        sub_git(&upstream, &["init", "-q", "-b", "main"]);
+        std::fs::write(upstream.join("lib.txt"), "lib").unwrap();
+        sub_git(&upstream, &["add", "-A"]);
+        sub_git(&upstream, &["commit", "-qm", "lib"]);
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        sub_git(&repo, &["init", "-q", "-b", "main"]);
+        std::fs::write(repo.join("README"), "x").unwrap();
+        sub_git(&repo, &["add", "-A"]);
+        sub_git(&repo, &["commit", "-qm", "init"]);
+        sub_git(
+            &repo,
+            &["submodule", "add", "-q", upstream.to_str().unwrap(), "sub"],
+        );
+        sub_git(&repo, &["commit", "-qm", "add sub"]);
+        let wt = tmp.path().join("wt");
+        sub_git(
+            &repo,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "wt/foo",
+                wt.to_str().unwrap(),
+            ],
+        );
+        sub_git(&wt, &["submodule", "update", "-q", "--init"]);
+        assert!(
+            wt.join("sub/lib.txt").exists(),
+            "submodule must be populated"
+        );
+        (repo, wt)
+    }
+
+    /// Drive a plain-success teardown through `cleanup_node` on the fixture.
+    fn plain_success_teardown(
+        tmp: &TempDir,
+        repo: &std::path::Path,
+        wt: &std::path::Path,
+    ) -> RunPaths {
+        let paths = fresh_run(tmp);
+        bootstrap_source_main(&paths, repo);
+        let _ = forge_node(
+            &paths,
+            "n-0001",
+            json!({ "worktree_path": wt.to_str().unwrap(), "branch": "wt/foo" }),
+        );
+        report(&paths, "n-0001", json!({ "success": true }));
+        let n = read_node_opt(&paths, &nid("n-0001")).unwrap().unwrap();
+        cleanup_node(&paths, &n, "/usr/bin/true", &git_bin());
+        paths
+    }
+
+    fn assert_submodule_worktree_preserved(
+        paths: &RunPaths,
+        repo: &std::path::Path,
+        wt: &std::path::Path,
+        reason: &str,
+    ) {
+        assert!(wt.exists(), "the worktree must be preserved");
+        assert!(branch_exists(repo, "wt/foo"), "its branch must survive too");
+        let evs = events_of_kind(paths, "cleanup.branch_preserved");
+        assert_eq!(evs.len(), 1, "{evs:?}");
+        assert_eq!(evs[0]["data"]["reason"], reason);
+    }
+
+    /// The reported defect: a read-only worker's clean checkout with an
+    /// initialized submodule closes with a plain success. Git refuses the
+    /// non-force removal, and teardown must still remove worktree and branch.
+    #[test]
+    fn clean_submodule_worktree_is_removed_on_plain_success() {
+        let tmp = TempDir::new().unwrap();
+        let (repo, wt) = init_repo_with_submodule_worktree(&tmp);
+        assert!(
+            !Git::with_bin(git_bin()).worktree_remove(
+                repo.to_str().unwrap(),
+                wt.to_str().unwrap(),
+                false
+            ),
+            "fixture precondition: Git refuses a non-force removal"
+        );
+        let paths = plain_success_teardown(&tmp, &repo, &wt);
+        assert!(!wt.exists(), "the clean worktree must be removed");
+        assert!(
+            !branch_exists(&repo, "wt/foo"),
+            "its branch must be deleted"
+        );
+        assert!(
+            events_of_kind(&paths, "cleanup.branch_preserved").is_empty(),
+            "no cleanup.branch_preserved event expected"
+        );
+        assert!(
+            events_of_kind(&paths, "cleanup.branch_remove_failed").is_empty(),
+            "no cleanup.branch_remove_failed event expected"
+        );
+    }
+
+    #[test]
+    fn modified_file_inside_submodule_preserves_worktree_and_branch() {
+        let tmp = TempDir::new().unwrap();
+        let (repo, wt) = init_repo_with_submodule_worktree(&tmp);
+        std::fs::write(wt.join("sub/lib.txt"), "edited").unwrap();
+        let paths = plain_success_teardown(&tmp, &repo, &wt);
+        assert_submodule_worktree_preserved(
+            &paths,
+            &repo,
+            &wt,
+            "uncommitted changes in worktree (no explicit merge)",
+        );
+        assert_eq!(
+            std::fs::read_to_string(wt.join("sub/lib.txt")).unwrap(),
+            "edited"
+        );
+    }
+
+    #[test]
+    fn untracked_file_in_submodule_worktree_preserves_worktree_and_branch() {
+        let tmp = TempDir::new().unwrap();
+        let (repo, wt) = init_repo_with_submodule_worktree(&tmp);
+        std::fs::write(wt.join("notes.md"), "draft").unwrap();
+        let paths = plain_success_teardown(&tmp, &repo, &wt);
+        assert_submodule_worktree_preserved(
+            &paths,
+            &repo,
+            &wt,
+            "uncommitted changes in worktree (no explicit merge)",
+        );
+        assert!(wt.join("notes.md").exists());
+    }
+
+    /// The superproject's status honours the submodule's own
+    /// `status.showUntrackedFiles=no`, so this untracked file passes the
+    /// ordinary dirty guard; the forced path's own per-submodule check must
+    /// still find it and keep both resources.
+    #[test]
+    fn hidden_untracked_file_inside_submodule_blocks_forced_removal() {
+        let tmp = TempDir::new().unwrap();
+        let (repo, wt) = init_repo_with_submodule_worktree(&tmp);
+        sub_git(
+            &wt.join("sub"),
+            &["config", "status.showUntrackedFiles", "no"],
+        );
+        std::fs::write(wt.join("sub/new.txt"), "new").unwrap();
+        let paths = plain_success_teardown(&tmp, &repo, &wt);
+        assert_submodule_worktree_preserved(
+            &paths,
+            &repo,
+            &wt,
+            "worktree not cleanly removable (dirty/locked; preserved for retry)",
+        );
+        assert!(wt.join("sub/new.txt").exists());
+    }
+
+    /// A commit made inside the submodule and left only on a local branch
+    /// lives in the worktree-private module storage the forced removal would
+    /// delete, even with the submodule checked out back at the recorded commit.
+    #[test]
+    fn local_only_submodule_commit_blocks_forced_removal() {
+        let tmp = TempDir::new().unwrap();
+        let (repo, wt) = init_repo_with_submodule_worktree(&tmp);
+        let sub = wt.join("sub");
+        sub_git(&sub, &["checkout", "-q", "-b", "agent-work"]);
+        std::fs::write(sub.join("lib.txt"), "agent").unwrap();
+        sub_git(&sub, &["commit", "-qam", "agent"]);
+        sub_git(&sub, &["checkout", "-q", "--detach", "HEAD~1"]);
+        let paths = plain_success_teardown(&tmp, &repo, &wt);
+        assert_submodule_worktree_preserved(
+            &paths,
+            &repo,
+            &wt,
+            "worktree not cleanly removable (dirty/locked; preserved for retry)",
+        );
+    }
+
+    /// A lock is a refusal of its own: the single `--force` does not override
+    /// it, so a locked clean worktree with submodules stays preserved.
+    #[test]
+    fn locked_submodule_worktree_stays_preserved() {
+        let tmp = TempDir::new().unwrap();
+        let (repo, wt) = init_repo_with_submodule_worktree(&tmp);
+        sub_git(&repo, &["worktree", "lock", wt.to_str().unwrap()]);
+        let paths = plain_success_teardown(&tmp, &repo, &wt);
+        assert_submodule_worktree_preserved(
+            &paths,
+            &repo,
+            &wt,
+            "worktree not cleanly removable (dirty/locked; preserved for retry)",
+        );
+    }
+
+    /// Without a recorded source branch the branch cannot be proven merged,
+    /// so the forced path never runs.
+    #[test]
+    fn submodule_worktree_without_recorded_source_stays_preserved() {
+        let tmp = TempDir::new().unwrap();
+        let (repo, wt) = init_repo_with_submodule_worktree(&tmp);
+        let paths = fresh_run(&tmp);
+        bootstrap(&paths, 0);
+        let _ = forge_node(
+            &paths,
+            "n-0001",
+            json!({ "worktree_path": wt.to_str().unwrap(), "branch": "wt/foo" }),
+        );
+        report(&paths, "n-0001", json!({ "success": true }));
+        let n = read_node_opt(&paths, &nid("n-0001")).unwrap().unwrap();
+        cleanup_node(&paths, &n, "/usr/bin/true", &git_bin());
+        assert_submodule_worktree_preserved(
+            &paths,
+            &repo,
+            &wt,
+            "worktree not cleanly removable (dirty/locked; preserved for retry)",
+        );
+    }
+
+    /// Resident idle expiry meets the same Git refusal; a clean, landed
+    /// checkout with an initialized submodule is released, a dirty one is not.
+    #[test]
+    fn resident_expiry_releases_clean_submodule_worktree_only() {
+        for dirty in [false, true] {
+            let tmp = TempDir::new().unwrap();
+            let (repo, wt) = init_repo_with_submodule_worktree(&tmp);
+            let paths = fresh_run(&tmp);
+            bootstrap_source_main(&paths, &repo);
+            let n = forge_node(
+                &paths,
+                "n-0001",
+                json!({ "worktree_path": wt.to_str().unwrap(), "branch": "wt/foo" }),
+            );
+            if dirty {
+                sub_git(
+                    &wt.join("sub"),
+                    &["config", "status.showUntrackedFiles", "no"],
+                );
+                std::fs::write(wt.join("sub/new.txt"), "new").unwrap();
+            }
+            let result = remove_landed_resident_worktree(&paths, &n, "/usr/bin/true", &git_bin());
+            if dirty {
+                assert_eq!(result, Err("worktree not cleanly removable (dirty/locked)"));
+                assert!(wt.join("sub/new.txt").exists());
+            } else {
+                assert_eq!(result, Ok(()));
+                assert!(!wt.exists());
+            }
+            assert!(
+                branch_exists(&repo, "wt/foo"),
+                "expiry never deletes the branch"
+            );
+        }
     }
 }

@@ -259,13 +259,14 @@ taskfleet node show "$run_id" n-0001 --output json | jq '.data.report // .data.l
 ```
 
 **Preserved work has one deletion path, and it is the operator's.**
-`taskfleet run discard <id> --reason <text>` removes one failed or cancelled
-node's retained worktree and branch after recording explicit authorization;
-`--dry-run --output json` shows the plan, `--node` selects among several, and
-`--force` only acknowledges verified dirty content, never an identity or
-git-verification failure. It refuses a `done` run, so a `done` run that still
-owns a branch is reconciled by hand: confirm where the delivery went, then
-decide with the user what the retained copy is for. A `failed` run whose
+`taskfleet run discard <id> --reason <text>` removes one failed, cancelled, or
+done node's retained worktree and branch after recording explicit
+authorization; `--dry-run --output json` shows the plan, `--node` selects among
+several, and `--force` only acknowledges verified dirty content or populated
+submodules, never an identity or git-verification failure. Before discarding
+what a `done` run still owns, confirm where the delivery went and decide with
+the user whether the retained copy is for anything; discard is how it then goes
+away, not raw git. A `failed` run whose
 worker died after committing carries `recoverable_work`; the usual answer is a
 fresh spinoff that harvests the branch, and `taskfleet run salvage` is the
 fenced manual finish when the report shows gate and review complete and only

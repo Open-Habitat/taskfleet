@@ -428,7 +428,13 @@ merge`, or supervisor cleanup. What follows is what each one protects.
    not in source, or any git error along the way all produce a
    `cleanup.branch_preserved` event instead of a removal. Non-force
    `git worktree remove` is the last safety net on those paths, since git
-   refuses to discard a tree that a race dirtied. `run discard --force` is a
+   refuses to discard a tree that a race dirtied. The one exception is a
+   worktree with initialized submodules, which Git refuses to remove without
+   `--force` even when clean: there teardown forces only after re-proving the
+   branch and HEAD against source and finding the superproject and every
+   submodule clean (untracked files included) with no local-only commits in
+   any submodule repository. Branch deletion stays non-force `-d`, and any
+   doubt preserves. `run discard --force` is a
    separate, explicitly authorized operator action that records who and why;
    it does not change any outcome or status. Every removal is scoped to the
    run's own worktree path, branch, and `workmux.worktree.<handle>` config

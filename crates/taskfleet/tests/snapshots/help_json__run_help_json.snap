@@ -1,5 +1,6 @@
 ---
 source: crates/taskfleet/tests/help_json.rs
+assertion_line: 82
 expression: value
 ---
 {
@@ -141,7 +142,7 @@ expression: value
       },
       {
         "command": "taskfleet run discard",
-        "about": "Remove a failed/cancelled node's retained work after durable authorization. Caller-owned runs require --force and --settlement-key; never changes status",
+        "about": "Remove a failed, cancelled, or done node's retained work after durable authorization. Caller-owned runs must be failed or cancelled and require --force and --settlement-key; never changes status",
         "aliases": [],
         "hidden": false,
         "deprecated": false,

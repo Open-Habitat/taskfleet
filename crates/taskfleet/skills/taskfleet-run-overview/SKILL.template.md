@@ -364,15 +364,16 @@ rather than their category, decides how much care each deserves.
 - `run reattach` only restarts a supervisor. `run salvage` changes the source
   branch, which is the sanctioned way to land work; `--dry-run` shows what it
   would do first. Never finish a run with raw git in its place.
-- `run discard <run-id> --reason "..."` permanently deletes one failed or
-  cancelled node's retained worktree and branch after recording who
+- `run discard <run-id> --reason "..."` permanently deletes one failed,
+  cancelled, or done node's retained worktree and branch after recording who
   authorized it and why. It is the only follow-up here that destroys work:
-  verified dirty work needs `--force`, more than one retained node needs
-  `--node`, and unverifiable ownership or git state is refused outright. Read
-  the `preserved_work` row, run `--dry-run --output json`, and decide whether
-  anything should be harvested by hand before you commit to it. Discard leaves
-  the run's status and `landed` truth unchanged, and a repeated `run cancel`
-  is not a discard.
+  verified dirty work and a worktree with populated submodules need `--force`,
+  more than one retained node needs `--node`, and unverifiable ownership or
+  git state is refused outright. Read the `preserved_work` row, run
+  `--dry-run --output json`, and decide whether anything should be harvested
+  by hand before you commit to it; on a `done` run, first confirm where the
+  delivery went. Discard leaves the run's status and `landed` truth
+  unchanged, and a repeated `run cancel` is not a discard.
 
 ```bash
 taskfleet run discard <run-id> --reason "superseded" --dry-run

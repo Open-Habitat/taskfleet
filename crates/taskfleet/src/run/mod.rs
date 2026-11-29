@@ -515,8 +515,9 @@ pub enum RunAction {
         #[arg(long)]
         dry_run: bool,
     },
-    /// Remove a failed/cancelled node's retained work after durable authorization.
-    /// Caller-owned runs require --force and --settlement-key; never changes status.
+    /// Remove a failed, cancelled, or done node's retained work after durable authorization.
+    /// Caller-owned runs must be failed or cancelled and require --force and
+    /// --settlement-key; never changes status.
     Discard {
         run_id: String,
         /// Stable key for caller-owned discard; on cancelled runs reuse the cancel key.
@@ -529,7 +530,8 @@ pub enum RunAction {
         #[arg(long)]
         reason: String,
         /// Acknowledge deletion of verified staged, modified, and untracked
-        /// work. Never bypasses identity or Git-verification failures.
+        /// work, or of a worktree with populated submodules. Never bypasses
+        /// identity or Git-verification failures.
         #[arg(long)]
         force: bool,
         /// Perform all read-only eligibility checks and report the plan without

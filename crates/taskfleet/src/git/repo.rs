@@ -11,6 +11,7 @@
 //! Do not soften these: they encode the branch-preservation and ancestry
 //! invariants (root CLAUDE.md "State integrity invariants").
 
+use std::path::Path;
 use std::process::{Command, Stdio};
 
 use tracing::{info, warn};
@@ -301,6 +302,141 @@ impl Git {
         Some(false)
     }
 
+    /// Whether a worktree with submodules holds nothing a forced
+    /// `git worktree remove` would lose: Git refuses every non-force removal of
+    /// such a worktree, clean or not, so a source-relative teardown needs this
+    /// proof before it may force. `Some(true)` only when all of these hold:
+    ///
+    /// - the superproject and every populated submodule, recursively, report an
+    ///   empty `status --untracked-files=all --ignore-submodules=none` (run in
+    ///   each submodule itself, because the superproject's view honours the
+    ///   submodule's own `status.showUntrackedFiles` and `ignore` settings);
+    /// - every submodule repository, populated or deinitialized (the Git
+    ///   directories under the worktree-private `modules/` storage, which the
+    ///   forced removal deletes with the worktree admin directory), has no
+    ///   commit reachable from `HEAD`, a local branch, the stash, or any other
+    ///   non-tag ref that is not also reachable from a remote-tracking ref.
+    ///   Tags are left out: a fetched tag lives on its remote, and an agent
+    ///   tagging inside a worktree's submodule is not a case worth preserving
+    ///   every clean worktree of a repository whose remote has orphan tags.
+    ///
+    /// `None` for anything that cannot be read or does not look as expected (a
+    /// symlink in the module storage, a populated gitlink that is not its own
+    /// repository, nesting deeper than any real project): the caller preserves.
+    /// Ignored files do not count, as for Git's own non-force check.
+    pub fn worktree_submodules_disposable(&self, dir: &str) -> Option<bool> {
+        if !self.status_deep_clean(dir)? {
+            return Some(false);
+        }
+        if !self.populated_submodules_disposable(Path::new(dir), 0)? {
+            return Some(false);
+        }
+        let modules = self.git_path_modules(dir)?;
+        let mut gitdirs = Vec::new();
+        collect_module_gitdirs(&modules, &mut gitdirs, 0)?;
+        for gitdir in gitdirs {
+            let mut cmd = Command::new(&self.bin);
+            cmd.arg("--git-dir").arg(&gitdir);
+            if !local_refs_published(cmd)? {
+                return Some(false);
+            }
+        }
+        Some(true)
+    }
+
+    fn status_deep_clean(&self, dir: &str) -> Option<bool> {
+        let out = self
+            .at(dir)
+            .args([
+                "status",
+                "--porcelain",
+                "--untracked-files=all",
+                "--ignore-submodules=none",
+            ])
+            .stderr(Stdio::null())
+            .output()
+            .ok()?;
+        out.status
+            .success()
+            .then(|| out.stdout.iter().all(u8::is_ascii_whitespace))
+    }
+
+    fn populated_submodules_disposable(&self, dir: &Path, depth: usize) -> Option<bool> {
+        use std::os::unix::ffi::OsStrExt;
+        if depth > MAX_SUBMODULE_DEPTH {
+            return None;
+        }
+        let dir_s = dir.to_str()?;
+        let out = self
+            .at(dir_s)
+            .args(["ls-files", "--stage", "-z"])
+            .stderr(Stdio::null())
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        for entry in out.stdout.split(|b| *b == 0).filter(|e| !e.is_empty()) {
+            let (header, path) = entry.split_at(entry.iter().position(|b| *b == b'\t')?);
+            if !header.starts_with(b"160000 ") {
+                continue;
+            }
+            let sub = dir.join(std::ffi::OsStr::from_bytes(&path[1..]));
+            match std::fs::read_dir(&sub) {
+                Ok(mut entries) => match entries.next() {
+                    Some(Ok(_)) => {}
+                    Some(Err(_)) => return None,
+                    None => continue, // unpopulated; its Git dir is checked via modules/
+                },
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(_) => return None,
+            }
+            // A populated gitlink that is not its own repository would make the
+            // commands below run against the enclosing repository instead.
+            let sub_s = sub.to_str()?;
+            let top = self
+                .at(sub_s)
+                .args(["rev-parse", "--show-toplevel"])
+                .stderr(Stdio::null())
+                .output()
+                .ok()?;
+            if !top.status.success() {
+                return None;
+            }
+            let top = std::str::from_utf8(top.stdout.strip_suffix(b"\n")?).ok()?;
+            if std::fs::canonicalize(top).ok()? != std::fs::canonicalize(&sub).ok()? {
+                return None;
+            }
+            if !self.status_deep_clean(sub_s)? || !local_refs_published(self.at(sub_s))? {
+                return Some(false);
+            }
+            if !self.populated_submodules_disposable(&sub, depth + 1)? {
+                return Some(false);
+            }
+        }
+        Some(true)
+    }
+
+    fn git_path_modules(&self, dir: &str) -> Option<std::path::PathBuf> {
+        use std::os::unix::ffi::OsStrExt;
+        let out = self
+            .at(dir)
+            .args([
+                "rev-parse",
+                "--path-format=absolute",
+                "--git-path",
+                "modules",
+            ])
+            .stderr(Stdio::null())
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        let modules = out.stdout.strip_suffix(b"\n")?;
+        (!modules.is_empty()).then(|| std::ffi::OsStr::from_bytes(modules).into())
+    }
+
     /// Every registered worktree, including its checked-out local branch.
     /// `None` means Git could not provide a trustworthy registration list.
     pub fn worktree_registrations(&self, repo: &str) -> Option<Vec<WorktreeRegistration>> {
@@ -579,6 +715,75 @@ impl Git {
 
 /// Run a best-effort Git command, capturing failure detail without printing to
 /// stderr (which would corrupt the CLI's single JSON error envelope).
+/// Deeper submodule nesting than this is not a real project; fail closed.
+const MAX_SUBMODULE_DEPTH: usize = 16;
+
+/// `Some(true)` when no commit reachable from `HEAD` or a non-tag, non-remote
+/// ref of the repository `cmd` addresses is missing from its remote-tracking
+/// refs. A repository without remotes has every commit local-only.
+fn local_refs_published(mut cmd: Command) -> Option<bool> {
+    let out = cmd
+        .args([
+            "rev-list",
+            "-n1",
+            "--exclude=refs/remotes/*",
+            "--exclude=refs/tags/*",
+            "--all",
+            "--not",
+            "--remotes",
+        ])
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    out.status
+        .success()
+        .then(|| out.stdout.iter().all(u8::is_ascii_whitespace))
+}
+
+/// Collect the submodule Git directories below a worktree's `modules/`
+/// storage. Submodule names may contain `/`, so a directory that is not itself
+/// a Git directory is descended; a Git directory's own nested `modules/` holds
+/// its submodules. A missing storage directory has none. Symlinks and
+/// unreadable entries fail closed.
+fn collect_module_gitdirs(
+    dir: &Path,
+    out: &mut Vec<std::path::PathBuf>,
+    depth: usize,
+) -> Option<()> {
+    if depth > MAX_SUBMODULE_DEPTH * 4 {
+        return None;
+    }
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound && depth == 0 => return Some(()),
+        Err(_) => return None,
+    };
+    for entry in entries {
+        let path = entry.ok()?.path();
+        let meta = std::fs::symlink_metadata(&path).ok()?;
+        if meta.file_type().is_symlink() {
+            return None;
+        }
+        if !meta.is_dir() {
+            continue;
+        }
+        let is_gitdir = std::fs::symlink_metadata(path.join("HEAD")).is_ok_and(|m| m.is_file())
+            && std::fs::symlink_metadata(path.join("objects")).is_ok_and(|m| m.is_dir());
+        if is_gitdir {
+            let nested = path.join("modules");
+            out.push(path);
+            match std::fs::symlink_metadata(&nested) {
+                Ok(m) if m.is_dir() => collect_module_gitdirs(&nested, out, depth + 1)?,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Ok(_) | Err(_) => return None,
+            }
+        } else {
+            collect_module_gitdirs(&path, out, depth + 1)?;
+        }
+    }
+    Some(())
+}
+
 fn run_lenient_detail(mut cmd: Command, label: &str) -> Option<String> {
     cmd.stdout(Stdio::null()).stderr(Stdio::piped());
     match cmd.output() {
@@ -965,6 +1170,99 @@ mod tests {
         assert!(
             config.contains("workmux.worktree.foreign-gate.mode"),
             "{config}"
+        );
+    }
+
+    fn sub_git(cwd: &std::path::Path, args: &[&str]) {
+        let mut all = vec![
+            "-c",
+            "protocol.file.allow=always",
+            "-c",
+            "user.email=t@example.com",
+            "-c",
+            "user.name=t",
+        ];
+        all.extend_from_slice(args);
+        git(cwd, &all);
+    }
+
+    /// Linked worktree `wt` of a repository with submodule `sub`, initialized.
+    fn submodule_worktree(tmp: &TempDir) -> std::path::PathBuf {
+        let upstream = tmp.path().join("up");
+        std::fs::create_dir_all(&upstream).unwrap();
+        sub_git(&upstream, &["init", "-q", "-b", "main"]);
+        std::fs::write(upstream.join("lib"), "lib").unwrap();
+        sub_git(&upstream, &["add", "-A"]);
+        sub_git(&upstream, &["commit", "-qm", "lib"]);
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        sub_git(&repo, &["init", "-q", "-b", "main"]);
+        sub_git(
+            &repo,
+            &["submodule", "add", "-q", upstream.to_str().unwrap(), "sub"],
+        );
+        sub_git(&repo, &["commit", "-qm", "add sub"]);
+        let wt = tmp.path().join("wt");
+        sub_git(
+            &repo,
+            &["worktree", "add", "-q", "-b", "wt/s", wt.to_str().unwrap()],
+        );
+        sub_git(&wt, &["submodule", "update", "-q", "--init"]);
+        wt
+    }
+
+    #[test]
+    fn submodules_disposable_when_clean_and_published() {
+        let tmp = TempDir::new().unwrap();
+        let wt = submodule_worktree(&tmp);
+        let g = Git::with_bin("git");
+        assert_eq!(
+            g.worktree_submodules_disposable(wt.to_str().unwrap()),
+            Some(true)
+        );
+        assert_eq!(
+            Git::with_bin(failing_git(tmp.path()))
+                .worktree_submodules_disposable(wt.to_str().unwrap()),
+            None,
+            "a git error is unverifiable"
+        );
+    }
+
+    /// A deinitialized submodule leaves its Git directory in the worktree's
+    /// private module storage; a local-only commit there would be deleted by
+    /// a forced removal although nothing is checked out.
+    #[test]
+    fn deinitialized_submodule_with_local_commit_is_not_disposable() {
+        let tmp = TempDir::new().unwrap();
+        let wt = submodule_worktree(&tmp);
+        let sub = wt.join("sub");
+        sub_git(&sub, &["checkout", "-q", "-b", "local"]);
+        std::fs::write(sub.join("lib"), "changed").unwrap();
+        sub_git(&sub, &["commit", "-qam", "local"]);
+        sub_git(&sub, &["checkout", "-q", "--detach", "HEAD~1"]);
+        sub_git(&wt, &["submodule", "deinit", "-q", "-f", "sub"]);
+        let g = Git::with_bin("git");
+        assert_eq!(
+            g.worktree_has_populated_submodules(wt.to_str().unwrap()),
+            Some(true)
+        );
+        assert_eq!(
+            g.worktree_submodules_disposable(wt.to_str().unwrap()),
+            Some(false)
+        );
+    }
+
+    #[test]
+    fn stash_inside_submodule_is_not_disposable() {
+        let tmp = TempDir::new().unwrap();
+        let wt = submodule_worktree(&tmp);
+        let sub = wt.join("sub");
+        std::fs::write(sub.join("lib"), "stashed").unwrap();
+        sub_git(&sub, &["stash", "-q"]);
+        let g = Git::with_bin("git");
+        assert_eq!(
+            g.worktree_submodules_disposable(wt.to_str().unwrap()),
+            Some(false)
         );
     }
 }

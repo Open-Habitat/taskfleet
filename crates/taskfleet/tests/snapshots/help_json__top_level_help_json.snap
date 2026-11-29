@@ -1,5 +1,6 @@
 ---
 source: crates/taskfleet/tests/help_json.rs
+assertion_line: 82
 expression: value
 ---
 {
@@ -4613,7 +4614,7 @@ expression: value
           },
           {
             "command": "taskfleet run discard",
-            "about": "Remove a failed/cancelled node's retained work after durable authorization. Caller-owned runs require --force and --settlement-key; never changes status",
+            "about": "Remove a failed, cancelled, or done node's retained work after durable authorization. Caller-owned runs must be failed or cancelled and require --force and --settlement-key; never changes status",
             "aliases": [],
             "hidden": false,
             "deprecated": false,
@@ -4652,7 +4653,7 @@ expression: value
                 "long": "force",
                 "long_aliases": [],
                 "short_aliases": [],
-                "help": "Acknowledge deletion of verified staged, modified, and untracked work. Never bypasses identity or Git-verification failures",
+                "help": "Acknowledge deletion of verified staged, modified, and untracked work, or of a worktree with populated submodules. Never bypasses identity or Git-verification failures",
                 "value_names": [],
                 "takes_value": false,
                 "multiple": false,

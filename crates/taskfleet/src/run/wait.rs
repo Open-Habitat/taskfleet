@@ -1129,7 +1129,7 @@ fn read_outcome(
     let report_only = status == Status::Done && !merged;
     let error = if report_only && !preserved_work.is_empty() {
         Some(
-            "done run still owns worktree or branch; inspect preserved_work in run show/wait"
+            "done run still owns worktree or branch; inspect preserved_work in run show/wait, then remove it with run discard"
                 .to_string(),
         )
     } else if settled_caller {
