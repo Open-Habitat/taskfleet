@@ -3,34 +3,46 @@ created: 2026-11-29
 updated: 2026-11-29
 type: bug
 reporter: jari
-status: untriaged
+status: open
 priority: normal
 ---
 
-# A done run closed by node report keeps its worktree and branch, and nothing removes them
+# A clean worktree with initialized submodules is preserved instead of torn down, and nothing removes it
 
 ## Description
 
-A spinoff whose task was read-only was told by its brief to finish by
-reporting done without commits. It made no commits and ended with a
-successful `node report` instead of `run merge`. The supervisor marked the run
-`done`, recorded `cleanup.branch_preserved`, and kept the worktree and branch.
-`run show` and `run wait` now report `error: done run still owns worktree or
-branch` with a clean worktree and no unmerged commits. `run discard` accepts
-only failed or cancelled runs, so nothing in Taskfleet removes them; the parent
-has to run `git worktree remove` and `git branch -D` by hand, and in a
-repository with submodules `git worktree remove` needs `--force`.
+A spinoff with a read-only task made no commits and closed with a successful
+`node report` (a plain success, not `run merge`). The supervisor's
+source-relative teardown found no unmerged commits, but `git worktree remove`
+without `--force` refused, so it recorded `cleanup.branch_preserved` with
+reason "worktree not cleanly removable (dirty/locked; preserved for retry)" and
+kept the worktree and branch. The run is `done`, and `run show` / `run wait`
+report `error: done run still owns worktree or branch`.
 
-The same shape is documented as correct in two places: `taskfleet-overview`
-says a direct `node report` is for a blocked outcome with nothing to merge, and
-`fan-out` says a driver that merged its children straight into the source
-"closes with a direct report". Both leave a done run holding resources that no
-command removes.
+The refusal came from submodules, not dirt: the source repository has
+submodules that were initialized in the worktree, and Git refuses any
+non-force removal of such a worktree ("fatal: working trees containing
+submodules cannot be moved or removed") even when it and its submodules are
+clean. Reproduced with a fresh repository: one submodule, `submodule update
+--init` in a linked worktree, `git status --porcelain --ignore-submodules=none`
+empty, and `git worktree remove` exits 128.
 
-Expected: a done run whose worktree is clean and whose branch has no commits
-beyond its source is torn down like a merged one, or `run discard` accepts such
-a run (with the same verification it does for failed runs). Whichever is
-chosen, the skills should say how a read-only spinoff closes, since briefs
-currently improvise it.
+Nothing in Taskfleet can then remove it. `run discard` already knows about
+populated submodules (it requires `--force` for them), but it accepts only
+failed or cancelled runs, so the parent removes the worktree and branch by
+hand with `git worktree remove --force`.
+
+Expected: when the non-force removal of a non-merge teardown is refused and the
+worktree has populated submodules but is verifiably clean, including inside
+the submodules, the supervisor removes it with force, like any clean worktree.
+A worktree that cannot be verified clean stays preserved. Separately, `run
+discard` should accept a `done` run that still owns resources, so a residue
+from any future case has a supported way out.
 
 Observed with Taskfleet 0.22.0 on Linux.
+
+## Decisions
+
+### 2026-11-29T19:17:40Z · @jari
+
+Accepted for implementation (Jari 29.11.2026).
