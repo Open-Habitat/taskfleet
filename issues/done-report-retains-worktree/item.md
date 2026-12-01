@@ -1,10 +1,12 @@
 ---
 created: 2026-11-29
-updated: 2026-11-29
+updated: 2026-12-01
 type: bug
 reporter: jari
-status: in-progress
+status: fixed
 priority: normal
+closed: 2026-12-01
+closed_by: agent:open-habitat-dev-conductor
 ---
 
 # A clean worktree with initialized submodules is preserved instead of torn down, and nothing removes it
@@ -46,3 +48,9 @@ Observed with Taskfleet 0.22.0 on Linux.
 ### 2026-11-29T19:17:40Z · @jari
 
 Accepted for implementation (Jari 29.11.2026).
+
+## Resolution
+
+### 2026-12-01T05:35:29Z · @agent:open-habitat-dev-conductor
+
+Fixed in the commit below; the worker hung after a quota outage and the conductor finished it from its branch after a green local gate.
