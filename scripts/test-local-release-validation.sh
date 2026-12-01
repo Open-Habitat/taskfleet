@@ -34,7 +34,7 @@ run_missing() {
 
 run_missing 'local release validation prerequisite missing: cargo-deny'
 ln -s "$(command -v cargo-deny)" "$tmp/bin/cargo-deny"
-run_missing 'local release validation prerequisite missing: cargo-dist 0.33.0'
+run_missing 'local release validation prerequisite missing: cargo-dist 0.34.0'
 
 grep -F 'rustup run stable cargo --version' "$repo_root/scripts/validate-local-release.sh" >/dev/null
 grep -F 'export RUSTUP_TOOLCHAIN=stable' "$repo_root/scripts/validate-local-release.sh" >/dev/null

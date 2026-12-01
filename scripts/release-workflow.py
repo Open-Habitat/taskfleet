@@ -86,13 +86,13 @@ def main():
     operation = parser.add_mutually_exclusive_group(required=True)
     operation.add_argument('--check', action='store_true')
     operation.add_argument('--write', action='store_true')
-    parser.add_argument('--dist', default='dist', help='path to pinned cargo-dist 0.33.0')
+    parser.add_argument('--dist', default='dist', help='path to pinned cargo-dist 0.34.0')
     args = parser.parse_args()
     dist = shutil.which(args.dist)
     if not dist:
         parser.error(f'dist binary not found: {args.dist}')
-    if subprocess.check_output([dist, '--version'], text=True).strip() != 'cargo-dist 0.33.0':
-        parser.error('requires cargo-dist 0.33.0')
+    if subprocess.check_output([dist, '--version'], text=True).strip() != 'cargo-dist 0.34.0':
+        parser.error('requires cargo-dist 0.34.0')
     expected = generate(str(Path(dist).resolve()))
     path = ROOT / WORKFLOW
     if args.write:
