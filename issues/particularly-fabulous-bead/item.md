@@ -2,13 +2,14 @@
 created: 2026-12-01
 updated: 2026-12-01
 type: feature
-status: untriaged
+status: wontfix
 priority: normal
 provenance: other
 provenance_detail: Open Habitat conversation-worker-takeover implementation
 source_ref: taskfleet:01m8r16z8f0epbxa1csz5exywm/taskfleet-need:responsible-session
 originating_run: 01m8r16z8f0epbxa1csz5exywm
 originating_run_kind: spinoff
+closed: 2026-12-01
 ---
 
 # Mutable responsible session for a run, so a conductor handoff fences the old conversation's answers
@@ -42,3 +43,9 @@ the responsible one (or at least warning). Child runs (`created_by_run`)
 follow their parent. Habitat would then read the responsible session from
 Taskfleet instead of its own record, behind the same attribution seam
 (`belongsSpinoff`).
+
+## Decisions
+
+### 2026-12-01T06:14:13Z · @jari
+
+(via Open Habitat conductor) Jari 1.12.2026: not doing this. That the previous conversation can still answer a taken-over run is a known property; it relies on the system being used correctly.
