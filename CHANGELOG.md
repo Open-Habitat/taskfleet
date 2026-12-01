@@ -11,6 +11,8 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- Release binaries are built with cargo-dist 0.34.0 (was 0.33.0). The release targets and the self-hosted macOS build are unchanged.
+
 ### Fixed
 <!-- oss-changelog:unreleased-end -->
 
