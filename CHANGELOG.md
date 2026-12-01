@@ -12,9 +12,14 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ### Changed
 
 ### Fixed
+<!-- oss-changelog:unreleased-end -->
+
+## [0.23.3] - 2026-12-01
+
+### Fixed
 
 - A worker whose checkout has initialized submodules no longer leaves its worktree and branch behind when it closes without `run merge` (`done-report-retains-worktree`). Git refuses to remove such a worktree without `--force` even when it is clean, so the supervisor kept it as "not cleanly removable" and `run show` / `run wait` reported a `done` run that still owned a worktree or branch. Teardown now removes it with `--force` only after proving the branch and HEAD carry nothing outside the source branch and finding the checkout and every submodule clean, untracked files included, with no commit in any submodule repository that exists only locally; anything else is preserved as before. A resident's idle expiry gets the same treatment. `run discard` now also accepts a `done` run that still owns a worktree or branch, with the same audit event, `--force` rule, and `--dry-run` as for failed and cancelled runs, and the `run wait` error for such a run names it.
-<!-- oss-changelog:unreleased-end -->
+- A clean worktree with initialized submodules is preserved instead of torn down, and nothing removes it (`done-report-retains-worktree`).
 
 ## [0.23.2] - 2026-11-29
 
