@@ -259,14 +259,24 @@ Every materialized prompt gets a preamble from
 `harness::prompt::worker_prompt_preamble`. It is the right place for worker
 policy because it is the only text that knows the exact run id and reaches
 workers launched from a custom `--task` or `--prompt-file`, which no bundled
-skill does. Today it carries the closing identity, the decision path (ask the
-parent with `node ask` and continue on the answer or the stated default), and
+skill does. Today it carries the closing identity, the decision path, and
 the issue-filing
 boundary (worker-filed issues go through `issuectl intake file`, are born
 unlaned, and carry machine-visible `ai-review` provenance), plus, for pi
 research workers only, the translation shim for Claude-flavoured briefs and
 the literal `run merge` close; the full text is
 in `src/harness/prompt.rs`. issuectl remains the only writer of issue storage.
+The decision path and the "who pushes" sentence are written from the run's
+declared decider. By default a parent answers `node ask` and pushes after the
+landing. `run create --no-parent` (`manifest.no_parent`) declares that nobody
+does: the worker is told that the brief and repository policy decide, that an
+undecidable security or authority question ends in a `success: false` report,
+and that the landing stays local, and `node ask` refuses with `no_parent`. The
+decider is told by the creator and never inferred from absent parent or
+creator ids, because a conductor that answers questions may record none of
+them (`TASKFLEET_CREATOR_SESSION` is Pi-only and a main checkout has no
+creating run); guessing "no parent" from those nulls would tell its workers
+that nobody answers.
 A caller's `--prompt-file` is copied to `<run-dir>/prompt.md` so the preamble
 can be prepended without mutating the caller's file.
 

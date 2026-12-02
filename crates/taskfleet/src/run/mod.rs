@@ -228,6 +228,16 @@ pub enum RunAction {
         /// work is preserved and raises attention. Never merges.
         #[arg(long, requires = "resident", value_parser = wait::parse_duration)]
         idle_expiry: Option<Duration>,
+        /// Declare that nobody answers this run's questions or pushes its
+        /// landing: a run created by a program with no parent agent watching.
+        /// The generated worker context then says so (the brief and repository
+        /// policy decide; an undecidable security or authority question ends
+        /// in a `success: false` report) and `node ask` refuses at once
+        /// instead of waiting out its timeout. Recorded on the run as
+        /// `no_parent`. Omit it (the default) whenever an agent or a person
+        /// will answer with `run answer`.
+        #[arg(long, conflicts_with_all = ["parent_run_id", "resident"])]
+        no_parent: bool,
         #[arg(long)]
         idempotency_key: Option<String>,
         #[arg(long)]
@@ -739,6 +749,7 @@ pub fn dispatch(action: RunAction, spec: &OutputSpec, warnings: &[String]) -> Re
             resident,
             name,
             idle_expiry,
+            no_parent,
             idempotency_key,
             dry_run,
             skip_materialize,
@@ -765,6 +776,7 @@ pub fn dispatch(action: RunAction, spec: &OutputSpec, warnings: &[String]) -> Re
             resident,
             name,
             idle_expiry,
+            no_parent,
             idempotency_key,
             dry_run,
             spec,

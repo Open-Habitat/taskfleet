@@ -212,6 +212,10 @@ pub struct ManifestView<'a> {
     pub created_by_session: Option<&'a taskfleet_core::schema::CreatorSession>,
     pub parent_run_id: Option<&'a RunId>,
     pub parent_node_id: Option<&'a NodeId>,
+    /// `run create --no-parent`: nobody answers this run's questions or
+    /// pushes its landing. Present only when declared.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub no_parent: bool,
 }
 
 impl<'a> From<&'a Manifest> for ManifestView<'a> {
@@ -240,6 +244,7 @@ impl<'a> From<&'a Manifest> for ManifestView<'a> {
             created_by_session: m.created_by_session.as_ref(),
             parent_run_id: m.parent_run_id.as_ref(),
             parent_node_id: m.parent_node_id.as_ref(),
+            no_parent: m.no_parent,
         }
     }
 }
@@ -614,6 +619,7 @@ mod tests {
             parent_run_id: None,
             parent_node_id: None,
             resident: None,
+            no_parent: false,
         }
     }
 

@@ -1,5 +1,6 @@
 ---
 source: crates/taskfleet/tests/skill.rs
+assertion_line: 1918
 expression: decision
 ---
  asks its parent and
@@ -34,6 +35,13 @@ person and that will take a while, `taskfleet run escalate <run-id> --ask <id>
 --extend 4h` keeps it open, moves its deadline later, and stops it from
 returning `run wait`. The person never talks to the worker; you relay. An answer
 after the deadline is refused and names the default the worker took.
+
+All of this assumes you wait on the run. `run create --no-parent` is the
+declaration that nobody does (a program created the run, or you will not be
+there to answer): the generated worker context then drops the ask recipe, says
+that the brief and repository policy decide and that nobody pushes the landing,
+and `node ask` refuses at once with `no_parent`. Do not pass it for a spinoff
+you intend to wait on.
 
 A decision with no acceptable default still ends the run: the worker preserves
 work and submits a terminal `success: false` report with the decision in

@@ -71,7 +71,10 @@ projection; the parent's `run answer` / `run escalate` (`run/ask.rs`) close or
 escalate it by id; whichever command first finds it past its deadline under the
 exclusive lock appends `node.ask_timed_out`. The reducer folds the first closing
 event and cancels an open question wherever the node or attempt ends. A default
-`run wait` settles on an open, non-escalated question.
+`run wait` settles on an open, non-escalated question. `run create
+--no-parent` records that nobody answers (`manifest.no_parent`): the generated
+worker context (`harness/prompt.rs`) is written for that, and `node ask`
+refuses instead of appending.
 
 Creator run and optional native-session attribution are immutable display facts,
 not ownership or fan-out edges. See [Creator attribution](docs/CREATOR-ATTRIBUTION.md)

@@ -722,3 +722,60 @@ fn claude_generated_hooks_detect_and_recover_without_worker_telemetry() {
     assert_eq!(show()["data"]["awaiting_input"], false);
     assert!(!scratch.path().join("wrong-home").exists());
 }
+
+/// The generated worker context is written from what the creator declared:
+/// a parent that answers and pushes by default, nobody with `--no-parent`.
+#[test]
+fn worker_context_follows_the_declared_parent() {
+    for (flags, parentless) in [(&[][..], false), (&["--no-parent"][..], true)] {
+        let home = TestHome::new();
+        let scratch = TempDir::new().unwrap();
+        let tools = NativeSpawnTools::new();
+        profile(&home, &scratch);
+        let worktree = tools.worktree("worktree");
+        let created = run_ok(
+            command(&home, &tools, &worktree, "fixture")
+                .env(
+                    "NATIVE_TEST_TMUX_SERVER_PID",
+                    std::process::id().to_string(),
+                )
+                .env("NATIVE_TEST_TMUX_SERVER_MARKER", "fixture")
+                .args([
+                    "--output",
+                    "json",
+                    "run",
+                    "create",
+                    "--kind",
+                    "spinoff",
+                    "--tmux-session",
+                    "fixture",
+                    "--title",
+                    "context",
+                    "--task",
+                    "do work",
+                ])
+                .args(flags),
+        );
+        let run_id = created["data"]["run_id"].as_str().unwrap();
+        let run_dir = home.path().join("runs").join(run_id);
+        let prompt = std::fs::read_to_string(run_dir.join("prompt.md")).unwrap();
+        let prompt = prompt.split_whitespace().collect::<Vec<_>>().join(" ");
+        let manifest: Value =
+            serde_json::from_slice(&std::fs::read(run_dir.join("manifest.json")).unwrap()).unwrap();
+        assert!(prompt.ends_with("do work"), "{prompt}");
+        if parentless {
+            assert_eq!(manifest["no_parent"], true);
+            assert!(prompt.contains("nobody answers questions"), "{prompt}");
+            assert!(prompt.contains("nobody pushes it"), "{prompt}");
+            assert!(!prompt.contains("your parent"), "{prompt}");
+        } else {
+            assert!(manifest.get("no_parent").is_none());
+            assert!(prompt.contains("ask your parent"), "{prompt}");
+            assert!(
+                prompt.contains("your parent pushes after confirming the landing"),
+                "{prompt}"
+            );
+            assert!(!prompt.contains("--no-parent"), "{prompt}");
+        }
+    }
+}

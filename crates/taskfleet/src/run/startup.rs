@@ -351,6 +351,7 @@ mod tests {
             parent_run_id: None,
             parent_node_id: None,
             resident: None,
+            no_parent: false,
         }
     }
 

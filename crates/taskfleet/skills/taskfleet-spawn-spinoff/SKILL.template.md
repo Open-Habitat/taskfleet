@@ -261,6 +261,9 @@ default `run wait` returns at once with `asked: true` and `open_ask`; it answers
 with `taskfleet run answer <run-id> --ask <open_ask.ask_id> --choice <option>`
 (or `--text`) and waits again.
 
+A run created with `--no-parent` has no such round trip: its generated context
+tells the worker not to ask, and `node ask` is refused with `no_parent`.
+
 When no default is acceptable, the worker submits a terminal blocked report
 instead (`success: false`, the decision in `discussion_items`) through
 `node report`, preserving work without merging.
@@ -313,6 +316,7 @@ taskfleet run create \
   [--profile <name>] \
   [--headless] \
   [--notify <cmd>] \
+  [--no-parent] \
   [--idempotency-key <key>] \
   [--dry-run]
 ```
@@ -346,6 +350,15 @@ not permission to start unrelated services or implement another supervisor.
 - `--notify <cmd>` is an optional operator-supplied shell hook in the
   supervisor's environment, delivered at least once. It must tolerate duplicates;
   it is not required for waiting or delivery to the parent.
+- `--no-parent` declares that nobody will answer the worker or push its
+  landing: the creator is a program, or an agent that will not wait on the
+  run. The generated worker context then says that the brief and repository
+  policy decide and that an undecidable security or authority question ends in
+  a `success: false` report, and `node ask` refuses at once with `no_parent`
+  instead of waiting out its timeout. The fact is recorded as
+  `manifest.no_parent`. Without the flag the context tells the worker to ask
+  its parent and wait, so pass it whenever no `run answer` will come, and write
+  the brief to settle what the worker may do alone.
 - `--interactive` is not this skill's path: it makes the supervisor wait for
   an explicit `run merge` or `run cancel` so a human can review hands-on.
 - Output defaults to `--output jsonl`, one compact envelope per line.

@@ -743,6 +743,13 @@ pub struct Manifest {
     /// told create-time fact, never transitioned; absent for ordinary runs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resident: Option<ResidentPolicy>,
+    /// `run create --no-parent`: the creator declared that no parent agent or
+    /// person answers this run's questions or pushes its landing. A told
+    /// create-time fact, never inferred from absent parent or creator ids (a
+    /// conductor that answers may record none of them). Advisory: losing it
+    /// only makes `node ask` wait out its timeout again.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub no_parent: bool,
 }
 
 /// Create-time policy of a named resident run (ADR 0003): a worker that works

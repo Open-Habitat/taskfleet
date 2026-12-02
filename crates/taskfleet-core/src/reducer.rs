@@ -584,6 +584,7 @@ fn reduce_run_created(paths: &RunPaths, ev: &Event) -> Result<Vec<ProjectionOp>>
         parent_run_id: opt_run_id(&events_path, ev, d, "parent_run_id")?,
         parent_node_id: opt_node_id(&events_path, ev, d, "parent_node_id")?,
         resident: resident_policy_from_data(&events_path, ev, d)?,
+        no_parent: d.get("no_parent").and_then(Value::as_bool).unwrap_or(false),
     };
     Ok(vec![ProjectionOp::Manifest(m)])
 }

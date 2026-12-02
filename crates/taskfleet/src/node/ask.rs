@@ -15,6 +15,10 @@
 //! | 3    | `cancelled` | the run was cancelled or the node/attempt ended           |
 //! | 1    | (error)     | usage error, unknown run, or a refused second question    |
 //!
+//! A run created with `run create --no-parent` has nobody to answer, so the
+//! command refuses at once with `no_parent` and appends nothing, rather than
+//! letting the worker wait out a deadline nobody can meet.
+//!
 //! Exit 2 is also the generic system-error code; a real outcome always carries
 //! its success envelope on stdout, an error carries an error envelope on
 //! stderr. Re-invoking with the same key from the same worker attempt
@@ -260,6 +264,21 @@ fn ask_or_attach(
     let guard = crate::run::ask::lock_run(paths)?;
     let witness = guard.witness();
     let (manifest, node) = load(paths, node_id)?;
+    if manifest.no_parent {
+        // A told create-time fact, not an inference: the creator declared that
+        // nobody answers, so waiting out the deadline could only delay the
+        // worker (on a stopped host, at a real cost) before the same default.
+        return Err(CliError::user(
+            "no_parent",
+            format!(
+                "run {} was created with --no-parent: nobody answers questions, so nothing was asked. \
+                 Decide from your brief and repository policy; if a security or authority question \
+                 stays undecidable, preserve work and submit a `success: false` report with \
+                 `taskfleet node report {} {} --from-file <file>`",
+                paths.run_id, paths.run_id, node_id
+            ),
+        ));
+    }
     let key = envelope_key(node_id, node.retry_attempts, &args.idempotency_key);
     if let Some(prior) =
         find_prior_with_key(&witness, paths, "node.asked", &key).map_err(from_core)?

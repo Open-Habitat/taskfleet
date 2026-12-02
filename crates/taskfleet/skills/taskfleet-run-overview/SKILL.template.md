@@ -216,7 +216,9 @@ each has a different remedy:
   shapes above or `startup_blocked`, and Claude workers have no such signal.
 - `open_ask` — the worker asked its parent a blocking question with
   `taskfleet node ask` (ADR 0004) and waits for the answer; present only while
-  one is open. It carries `ask_id`, `question`, `options`, the worker's
+  one is open, and never on a run created with `--no-parent`
+  (`manifest.no_parent: true`), where the worker is told nobody answers and
+  `node ask` is refused. It carries `ask_id`, `question`, `options`, the worker's
   `default`, `asked_at`, `expires_at`, `remaining_secs`, `state` (`open`,
   `escalated` once the parent passed it to a person, or `expired` when the
   deadline passed and the worker takes its default), and a copyable

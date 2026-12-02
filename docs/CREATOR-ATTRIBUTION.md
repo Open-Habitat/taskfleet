@@ -47,3 +47,10 @@ joins the fan-out DAG. `parent_run_id` / `parent_node_id` alone retain their
 existing child-supervision meaning. A same-user process can explicitly supply a
 misleading session claim; the only supported use is grouping display rows. There
 is no host registry, browser control endpoint, or session-based access check.
+
+Neither association says whether anyone answers the run's worker, and their
+absence is not such a statement either. That is a separate told fact:
+`run create --no-parent` records `no_parent: true` on `run.created` and in the
+manifest (the key is absent otherwise), the generated worker context then says
+that nobody answers questions or pushes the landing, and `node ask` refuses
+with `no_parent`.

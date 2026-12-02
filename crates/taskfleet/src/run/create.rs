@@ -118,6 +118,9 @@ pub struct Args<'a> {
     pub name: Option<String>,
     /// `--idle-expiry`: idle expiry after an open round report.
     pub idle_expiry: Option<std::time::Duration>,
+    /// `--no-parent`: nobody answers this run's questions or pushes its
+    /// landing. Told by the creator; shapes the worker context and `node ask`.
+    pub no_parent: bool,
     pub idempotency_key: Option<String>,
     pub dry_run: bool,
     pub spec: &'a OutputSpec,
@@ -737,8 +740,17 @@ pub fn run(args: Args<'_>) -> Result<(), CliError> {
     // in the same generated preamble.
     let prompt_path = match prompt_source {
         Some(src) => {
-            let mut preamble =
-                crate::harness::prompt::worker_prompt_preamble(&harness.name, args.kind, &run_id);
+            let decider = if args.no_parent {
+                crate::harness::prompt::Decider::Nobody
+            } else {
+                crate::harness::prompt::Decider::Parent
+            };
+            let mut preamble = crate::harness::prompt::worker_prompt_preamble(
+                &harness.name,
+                args.kind,
+                &run_id,
+                decider,
+            );
             if let Some(policy) = resident_policy.as_ref() {
                 preamble = crate::harness::prompt::with_resident_round_note(
                     &preamble,
@@ -834,6 +846,9 @@ pub fn run(args: Args<'_>) -> Result<(), CliError> {
             "created_by_session".into(),
             serde_json::to_value(session).expect("creator session serializes"),
         );
+    }
+    if args.no_parent {
+        data.insert("no_parent".into(), Value::Bool(true));
     }
     if is_child {
         data.insert(
@@ -2060,8 +2075,12 @@ mod tests {
     #[test]
     fn resolve_prompt_file_task_with_preamble_prepends() {
         let dir = tempfile::TempDir::new().unwrap();
-        let preamble =
-            crate::harness::prompt::worker_prompt_preamble("pi", Kind::Research, "01JXRUNID000");
+        let preamble = crate::harness::prompt::worker_prompt_preamble(
+            "pi",
+            Kind::Research,
+            "01JXRUNID000",
+            crate::harness::prompt::Decider::Parent,
+        );
         let p = resolve_prompt_file(
             dir.path(),
             PromptSource::Task("research WAL implementations".into()),
@@ -2083,8 +2102,12 @@ mod tests {
         let dir = tempfile::TempDir::new().unwrap();
         let caller = dir.path().join("caller-prompt.md");
         std::fs::write(&caller, "caller-owned brief").unwrap();
-        let preamble =
-            crate::harness::prompt::worker_prompt_preamble("pi", Kind::Research, "01JXRUNID000");
+        let preamble = crate::harness::prompt::worker_prompt_preamble(
+            "pi",
+            Kind::Research,
+            "01JXRUNID000",
+            crate::harness::prompt::Decider::Parent,
+        );
         let p =
             resolve_prompt_file(dir.path(), PromptSource::File(caller.clone()), &preamble).unwrap();
         assert_ne!(

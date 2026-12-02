@@ -790,3 +790,92 @@ fn raw_append(home: &Path, run_id: &str, kind: &str, data: Value) {
     text.push('\n');
     std::fs::write(&log, text).unwrap();
 }
+
+/// A run created with `--no-parent` has nobody to answer: the question is
+/// refused at once, whatever its timeout, and nothing enters the log.
+#[test]
+fn a_run_without_a_parent_refuses_the_question_at_once() {
+    let home = TestHome::new();
+    let v = run_exit(
+        bin(home.path()).args([
+            "--output",
+            "json",
+            "run",
+            "create",
+            "--kind",
+            "spinoff",
+            "--title",
+            "ask",
+            "--no-parent",
+        ]),
+        0,
+    );
+    let id = v["data"]["run_id"].as_str().unwrap().to_string();
+    event(home.path(), &id, "node.created", json!({"kind": "spinoff"}));
+    let shown = run_exit(
+        bin(home.path()).args(["--output", "json", "run", "show", &id]),
+        0,
+    );
+    assert_eq!(shown["data"]["manifest"]["no_parent"], true);
+
+    let started = Instant::now();
+    let out = run_exit(
+        &mut ask(home.path(), &id, "k", &["--timeout", "30m", "--wait", "8m"]),
+        1,
+    );
+    assert!(started.elapsed() < Duration::from_secs(30));
+    assert_eq!(out["error"]["code"], "no_parent");
+    let message = out["error"]["message"].as_str().unwrap();
+    assert!(message.contains("nobody answers questions"), "{message}");
+    assert!(message.contains("node report"), "{message}");
+    assert_eq!(count(home.path(), &id, "node.asked"), 0);
+
+    // The default is unchanged: a run created without the flag records
+    // nothing and still accepts a question.
+    let with_parent = pending_run(home.path());
+    let shown = run_exit(
+        bin(home.path()).args(["--output", "json", "run", "show", &with_parent]),
+        0,
+    );
+    assert!(shown["data"]["manifest"].get("no_parent").is_none());
+    let out = run_exit(
+        &mut ask(home.path(), &with_parent, "k", &["--wait", "0s"]),
+        4,
+    );
+    assert_eq!(out["data"]["outcome"], "pending");
+}
+
+/// `--no-parent` contradicts a run that names its parent or whose parent
+/// relays every round.
+#[test]
+fn no_parent_conflicts_with_a_declared_parent_and_a_resident() {
+    let home = TestHome::new();
+    for extra in [
+        &[
+            "--parent-run-id",
+            "01m7yhebct9x5jnnecf3d24mgz",
+            "--parent-node-id",
+            "n-0001",
+        ][..],
+        &["--resident", "--name", "helper"][..],
+    ] {
+        let out = bin(home.path())
+            .args([
+                "--output",
+                "json",
+                "run",
+                "create",
+                "--kind",
+                "spinoff",
+                "--title",
+                "ask",
+                "--no-parent",
+            ])
+            .args(extra)
+            .output()
+            .unwrap();
+        assert!(!out.status.success(), "{extra:?}");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.contains("--no-parent"), "{extra:?}: {stderr}");
+    }
+}
