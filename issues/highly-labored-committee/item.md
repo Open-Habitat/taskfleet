@@ -2,7 +2,7 @@
 created: 2026-12-02
 updated: 2026-12-02
 type: bug
-status: open
+status: fixed
 priority: normal
 provenance: agent
 source_ref: taskfleet:01m8tgeazxcec80x9ve2vg5ytp/finding:parentless-run-context
@@ -11,6 +11,7 @@ originating_run_kind: spinoff
 lane: parentless-context
 lane_seq: 1
 preparation: ready
+closed: 2026-12-02
 ---
 
 # Run context tells a parentless run to ask and wait for a parent that does not exist
@@ -30,3 +31,9 @@ Homebase's Open Habitat upgrade program hands a stopped target to such a run. In
 ## Direction
 
 Generate the "Decisions and live replies" and "your parent pushes" passages from what the run actually has. For a run without a parent: say that nobody answers questions, that the brief and repository policy are the authority for decisions, that undecidable security or authority questions end in a `success: false` report, and that the merge lands locally and is not pushed by anyone unless the creator does it. Alternatively let the creator declare who decides (`--decider none|parent`), and print that.
+
+## Resolution
+
+### 2026-12-02T07:43:22Z · @issuectl
+
+Fixed by an explicit create-time declaration, 'run create --no-parent', rather than by inferring a missing parent: a conductor that answers questions may record no parent run, creating run, or creator session, so those nulls cannot tell. With the flag the generated context says nobody answers, the brief and repository policy decide, an undecidable security or authority question ends in a success:false report, and the merge lands locally with nobody pushing; 'node ask' refuses at once with error.code no_parent and records nothing. The fact is manifest.no_parent. Without the flag the context is unchanged. A program that creates unattended runs must pass --no-parent to get this.
