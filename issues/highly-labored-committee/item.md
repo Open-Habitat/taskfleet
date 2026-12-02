@@ -2,12 +2,15 @@
 created: 2026-12-02
 updated: 2026-12-02
 type: bug
-status: untriaged
+status: open
 priority: normal
 provenance: agent
 source_ref: taskfleet:01m8tgeazxcec80x9ve2vg5ytp/finding:parentless-run-context
 originating_run: 01m8tgeazxcec80x9ve2vg5ytp
 originating_run_kind: spinoff
+lane: parentless-context
+lane_seq: 1
+preparation: ready
 ---
 
 # Run context tells a parentless run to ask and wait for a parent that does not exist
