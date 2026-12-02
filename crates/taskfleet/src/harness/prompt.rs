@@ -173,7 +173,7 @@ safe default already authorized by the brief or repository policy.
 "#;
 
 /// Decision path of a run created with `--no-parent` (`Decider::Nobody`).
-const DECISIONS_NOBODY_TEMPLATE: &str = r#"## Decisions
+const DECISIONS_NOBODY_TEMPLATE: &str = r"## Decisions
 
 This run was created with `--no-parent`. No parent agent and no person is
 watching it: nobody answers questions and no reply of any kind arrives, by
@@ -194,7 +194,7 @@ with `success: false` and the decision in `discussion_items` to
 Whoever created the run reads that report and can respawn with the answer and
 the preserved work.
 
-"#;
+";
 
 /// The pi research-worker operating-note template. Rendered by
 /// [`worker_prompt_preamble`], which substitutes [`RUN_ID_SENTINEL`] with the run
