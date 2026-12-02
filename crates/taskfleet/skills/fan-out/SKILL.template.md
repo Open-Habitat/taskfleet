@@ -488,8 +488,9 @@ on the target before presenting it as delivered. Retained work is not disposable
   driver. Read `data.runs[]`, never a top-level `data.status`, and branch on
   `status`, not `lifecycle`, which is a fixed category that never matches a
   terminal value.
-- `taskfleet run cancel <child-run-id>` — unblocks one stuck unit without
-  killing the batch; the child's branch and worktree are preserved when they
+- `taskfleet run cancel <child-run-id> [--reason "<why>"]` — unblocks one
+  stuck unit without killing the batch, recording the reason as the run's
+  `cancel_reason`; the child's branch and worktree are preserved when they
   hold unmerged commits or uncommitted changes. The driver sees it settle as
   `cancelled` and treats it as a failed attempt.
 - `taskfleet run reattach <driver-run-id>` — restarts the driver's

@@ -393,6 +393,10 @@ pub struct RunSummary {
     /// Omitted for ordinary runs.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub resident: Option<crate::run::resident::ResidentView>,
+    /// The operator's reason from `run cancel --reason` (or `--note`) on a
+    /// cancelled run. Omitted when none was given or the run is not cancelled.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cancel_reason: Option<String>,
 }
 
 impl RunSummary {
@@ -578,6 +582,7 @@ impl From<&Manifest> for RunSummary {
             open_ask: None,
             last_ask: None,
             resident: None,
+            cancel_reason: m.cancel_reason.clone(),
         }
     }
 }
@@ -620,6 +625,7 @@ mod tests {
             parent_node_id: None,
             resident: None,
             no_parent: false,
+            cancel_reason: None,
         }
     }
 

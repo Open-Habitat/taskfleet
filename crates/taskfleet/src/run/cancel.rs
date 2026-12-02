@@ -323,6 +323,24 @@ fn cancel_caller(
     emit(run_id, &outcome, spec, warnings)
 }
 
+/// `--reason` and `--note` name the same record (clap refuses both at once).
+/// A blank `--reason` is refused like `run discard`'s; a blank `--note` keeps
+/// its older meaning of "no note".
+pub fn reason_or_note<'a>(
+    reason: Option<&'a str>,
+    note: Option<&'a str>,
+) -> Result<Option<&'a str>, CliError> {
+    match reason {
+        Some(r) if r.trim().is_empty() => Err(CliError::user(
+            "invalid_reason",
+            "--reason must contain non-whitespace text",
+        )
+        .with_invalid_value(r)),
+        Some(r) => Ok(Some(r)),
+        None => Ok(note),
+    }
+}
+
 fn shell_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
 }

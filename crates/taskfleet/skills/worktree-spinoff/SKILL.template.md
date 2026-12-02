@@ -90,7 +90,7 @@ stall, awaiting-input, a worker's question, or a startup-blocked or
 `no_progress` means the live worker has written nothing to its transcript
 since `no_progress_detail.last_progress_at`: look with `run attach`, then
 steer it with `run message`, end a resident's round with `run interrupt`, or
-`run cancel` it; a long tool call can look the same, so look before acting. Resolve that condition; a question (`asked: true`) is answered
+`run cancel --reason "<what you saw>"` it; a long tool call can look the same, so look before acting. Resolve that condition; a question (`asked: true`) is answered
 with `taskfleet run answer <run-id> --ask <open_ask.ask_id> --choice <option>`
 (or `--text`) before waiting again. Start that wait only after `run answer` has
 returned, not in the same batch of parallel tool calls: a wait started alongside

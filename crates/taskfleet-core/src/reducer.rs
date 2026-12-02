@@ -585,6 +585,7 @@ fn reduce_run_created(paths: &RunPaths, ev: &Event) -> Result<Vec<ProjectionOp>>
         parent_node_id: opt_node_id(&events_path, ev, d, "parent_node_id")?,
         resident: resident_policy_from_data(&events_path, ev, d)?,
         no_parent: d.get("no_parent").and_then(Value::as_bool).unwrap_or(false),
+        cancel_reason: None,
     };
     Ok(vec![ProjectionOp::Manifest(m)])
 }
@@ -633,6 +634,16 @@ fn reduce_run_status(paths: &RunPaths, ev: &Event) -> Result<Vec<ProjectionOp>> 
     }
     m.status = new_status;
     m.updated_at = ev.ts;
+    if new_status == Status::Cancelled {
+        // The operator's reason travels as `note` on the cancelling event.
+        m.cancel_reason = ev
+            .data
+            .get("note")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+    }
     Ok(vec![ProjectionOp::Manifest(m)])
 }
 

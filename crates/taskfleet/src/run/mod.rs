@@ -454,6 +454,14 @@ pub enum RunAction {
         /// separate runs: cancel one with `run cancel <child-run-id>`.
         #[arg(long)]
         node: Option<String>,
+        /// Why the run (or node) is being cancelled, e.g. "worker hung 90 min
+        /// in one tool call". Recorded as `reason` on each cancelled node's
+        /// report and shown as `cancel_reason` in `run show` / `run list`.
+        /// Must contain non-whitespace text.
+        #[arg(long, conflicts_with = "note")]
+        reason: Option<String>,
+        /// Same record as `--reason`, except that a blank value is ignored
+        /// instead of refused. Caller-owned cancellation requires it.
         #[arg(long)]
         note: Option<String>,
         /// Stable operation key required for caller-owned cancellation.
@@ -1018,12 +1026,13 @@ pub fn dispatch(action: RunAction, spec: &OutputSpec, warnings: &[String]) -> Re
         RunAction::Cancel {
             run_id,
             node,
+            reason,
             note,
             settlement_key,
         } => cancel::run(
             &resident::canonical_run_arg(run_id)?,
             node.as_deref(),
-            note.as_deref(),
+            cancel::reason_or_note(reason.as_deref(), note.as_deref())?,
             settlement_key.as_deref(),
             spec,
             warnings,

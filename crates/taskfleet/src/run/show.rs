@@ -464,6 +464,9 @@ pub fn run(run_id: &str, spec: &OutputSpec, warnings: &[String]) -> Result<(), C
                 output::escape_one_line(payload.manifest.title)
             );
             println!("status:        {}", payload.manifest.status);
+            if let Some(reason) = &payload.summary.cancel_reason {
+                println!("cancel-reason: {}", output::escape_one_line(reason));
+            }
             if payload.summary.stalled {
                 let idle =
                     stalled_idle_min.map_or_else(String::new, |m| format!(" (idle {m} min)"));

@@ -20,6 +20,7 @@ unreadable record is not proof that a run never existed.
 | Identity, status, lifecycle, attention, creator associations, source repository/branch, created time | `data.runs[]` in list; `data` in show |
 | Last run update time | show `data.manifest.updated_at` |
 | Default worker's terminal result/failure summary | show `data.report` (`summary`, `reason` when supplied) |
+| Operator's reason for cancelling the run (`run cancel --reason`) | `cancel_reason` in a list row and in show `data`; absent when none was given |
 | Landing verdict and verification method | show `data.landed`, `data.landed_method` |
 | Currently preserved Git resources | show `data.preserved_work[]` |
 | Per-node transcript discovery | list row/show `node_transcripts[]` |

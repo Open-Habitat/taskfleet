@@ -355,7 +355,10 @@ Reading is free. The follow-up verbs differ in what they put at risk, and that,
 rather than their category, decides how much care each deserves.
 
 - `run cancel <run-id>` stops a run and preserves both committed and
-  uncommitted work. A stuck unit of a bundled fan-out is its own run and is
+  uncommitted work. Add `--reason "<why>"` (for example a hang you observed)
+  so a later reader can tell why it ended: it is recorded as `reason` on each
+  cancelled node's report and shown as `cancel_reason` in `run show` and
+  `run list`. A stuck unit of a bundled fan-out is its own run and is
   cancelled by its own run id; the driver sees it settle as `cancelled`. The
   `--node <id>` form cancels one live node of a multi-node run, preserving its
   branch, while the run stays live until every sibling settles.

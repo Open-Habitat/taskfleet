@@ -750,6 +750,12 @@ pub struct Manifest {
     /// only makes `node ask` wait out its timeout again.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub no_parent: bool,
+    /// The operator's stated reason from `run cancel --reason` (or `--note`),
+    /// folded from the `note` of the `run.status: cancelled` event that
+    /// terminalized the run. Absent when none was given. Informational: no
+    /// decision reads it, and the event log keeps it if a writer drops it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cancel_reason: Option<String>,
 }
 
 /// Create-time policy of a named resident run (ADR 0003): a worker that works

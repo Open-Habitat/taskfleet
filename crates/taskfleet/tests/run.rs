@@ -1641,6 +1641,126 @@ fn cancel_does_not_over_report_already_terminal_node() {
     );
 }
 
+// --- `run cancel --reason` ---------------------------------------------------
+
+#[test]
+fn cancel_reason_is_recorded_on_run_and_nodes_and_shown() {
+    let home = TestHome::new();
+    let run_id = create(&home, "spinoff", "hung");
+    add_node(&home, &run_id, "n-0001");
+    let reason = "worker hung 90 min in a 10 s bash call";
+
+    run_ok(bin(&home).args([
+        "--output", "json", "run", "cancel", &run_id, "--reason", reason,
+    ]));
+
+    let v = run_ok(bin(&home).args(["--output", "json", "run", "show", &run_id]));
+    assert_eq!(v["data"]["manifest"]["status"], "cancelled");
+    assert_eq!(v["data"]["cancel_reason"], reason);
+    assert_eq!(v["data"]["report"]["reason"], reason);
+
+    let v = run_ok(bin(&home).args(["--output", "json", "node", "show", &run_id, "n-0001"]));
+    assert_eq!(v["data"]["report"]["reason"], reason);
+
+    let v = run_ok(bin(&home).args(["--output", "json", "run", "list"]));
+    let row = v["data"]["runs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["run_id"] == run_id.as_str())
+        .expect("run listed");
+    assert_eq!(row["cancel_reason"], reason);
+
+    let text = bin(&home)
+        .args(["--output", "text", "run", "show", &run_id])
+        .output()
+        .unwrap();
+    assert!(
+        String::from_utf8_lossy(&text.stdout).contains(&format!("cancel-reason: {reason}")),
+        "text show names the reason"
+    );
+}
+
+#[test]
+fn cancel_without_reason_exposes_no_cancel_reason() {
+    let home = TestHome::new();
+    let run_id = create(&home, "spinoff", "plain");
+    add_node(&home, &run_id, "n-0001");
+
+    run_ok(bin(&home).args(["--output", "json", "run", "cancel", &run_id]));
+
+    let v = run_ok(bin(&home).args(["--output", "json", "run", "show", &run_id]));
+    assert!(v["data"].get("cancel_reason").is_none());
+    assert_eq!(v["data"]["report"]["reason"], "cancelled by user");
+    let v = run_ok(bin(&home).args(["--output", "json", "run", "list"]));
+    assert!(v["data"]["runs"][0].get("cancel_reason").is_none());
+}
+
+#[test]
+fn cancel_node_reason_is_recorded_on_that_node() {
+    let home = TestHome::new();
+    let run_id = create(&home, "fan-out", "batch");
+    add_node(&home, &run_id, "n-0001");
+    add_node(&home, &run_id, "n-0002");
+
+    run_ok(bin(&home).args([
+        "--output", "json", "run", "cancel", &run_id, "--node", "n-0002", "--reason", "stuck",
+    ]));
+
+    let v = run_ok(bin(&home).args(["--output", "json", "node", "show", &run_id, "n-0002"]));
+    assert_eq!(v["data"]["report"]["reason"], "stuck");
+    // The run itself was not cancelled, so it carries no run-level reason.
+    let v = run_ok(bin(&home).args(["--output", "json", "run", "show", &run_id]));
+    assert!(v["data"].get("cancel_reason").is_none());
+}
+
+#[test]
+fn cancel_blank_reason_is_refused_before_side_effects() {
+    let home = TestHome::new();
+    let run_id = create(&home, "spinoff", "blank");
+    add_node(&home, &run_id, "n-0001");
+
+    let (code, v) = run_fail(bin(&home).args([
+        "--output", "json", "run", "cancel", &run_id, "--reason", "  ",
+    ]));
+    assert_eq!(code, 1);
+    assert_eq!(v["error"]["code"], "invalid_reason");
+
+    let v = run_ok(bin(&home).args(["--output", "json", "run", "show", &run_id]));
+    assert_ne!(v["data"]["manifest"]["status"], "cancelled");
+}
+
+#[test]
+fn cancel_reason_and_note_together_are_refused() {
+    let home = TestHome::new();
+    let run_id = create(&home, "spinoff", "both");
+    let out = bin(&home)
+        .args([
+            "--output", "json", "run", "cancel", &run_id, "--reason", "a", "--note", "b",
+        ])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+}
+
+#[test]
+fn cancel_note_is_shown_as_the_same_cancel_reason() {
+    let home = TestHome::new();
+    let run_id = create(&home, "spinoff", "note");
+    add_node(&home, &run_id, "n-0001");
+    run_ok(bin(&home).args([
+        "--output",
+        "json",
+        "run",
+        "cancel",
+        &run_id,
+        "--note",
+        "superseded",
+    ]));
+    let v = run_ok(bin(&home).args(["--output", "json", "run", "show", &run_id]));
+    assert_eq!(v["data"]["cancel_reason"], "superseded");
+}
+
 // --- per-node `run cancel --node <id>` (fan-out selectivity) ---------------
 
 /// Read one node's status from disk via `node show`.

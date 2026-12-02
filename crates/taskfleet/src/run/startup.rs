@@ -352,6 +352,7 @@ mod tests {
             parent_node_id: None,
             resident: None,
             no_parent: false,
+            cancel_reason: None,
         }
     }
 

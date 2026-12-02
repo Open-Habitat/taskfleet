@@ -3693,6 +3693,7 @@ expression: value
                 "long": "note",
                 "long_aliases": [],
                 "short_aliases": [],
+                "help": "Same record as `--reason`, except that a blank value is ignored instead of refused. Caller-owned cancellation requires it",
                 "value_names": [
                   "NOTE"
                 ],
@@ -3741,6 +3742,37 @@ expression: value
                 ],
                 "accepts_file_paths": true,
                 "conflicts_with": [],
+                "requires": [],
+                "required_unless_present": [],
+                "arity": {
+                  "min": 1,
+                  "max": 1,
+                  "repeated": false,
+                  "multi_value": false,
+                  "require_equals": false
+                }
+              },
+              {
+                "name": "reason",
+                "long": "reason",
+                "long_aliases": [],
+                "short_aliases": [],
+                "help": "Why the run (or node) is being cancelled, e.g. \"worker hung 90 min in one tool call\". Recorded as `reason` on each cancelled node's report and shown as `cancel_reason` in `run show` / `run list`. Must contain non-whitespace text",
+                "value_names": [
+                  "REASON"
+                ],
+                "takes_value": true,
+                "multiple": false,
+                "required": false,
+                "is_global": false,
+                "hidden": false,
+                "deprecated": false,
+                "defaults": [],
+                "accepted_values": [],
+                "accepts_file_paths": false,
+                "conflicts_with": [
+                  "note"
+                ],
                 "requires": [],
                 "required_unless_present": [],
                 "arity": {

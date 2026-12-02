@@ -9,6 +9,8 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- `run cancel <run-id> --reason <text>` records why a run was cancelled (`run-cancel-reason`). The text becomes `reason` on each cancelled node's report and `cancel_reason` on the run, shown in `run show` (`data.cancel_reason`, and a `cancel-reason:` text line) and in each `run list --json` row. A blank `--reason` is refused with `invalid_reason`, as in `run discard`. `--note`, which already wrote the same record, keeps working and now surfaces as `cancel_reason` too; the two flags conflict. Without either flag nothing changes and the key is absent. With `--node`, the reason is on that node's report only, since the run itself was not cancelled.
+
 ### Changed
 
 ### Fixed
