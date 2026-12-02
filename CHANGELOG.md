@@ -9,6 +9,15 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+### Changed
+
+### Fixed
+<!-- oss-changelog:unreleased-end -->
+
+## [0.23.4] - 2026-12-02
+
+### Added
+
 - `run create --no-parent` declares that nobody answers the run's questions or pushes its landing, for a run created by a program with no agent waiting on it (`highly-labored-committee`). The generated worker context is then written for that: nobody answers, the brief and repository policy decide, a security or authority question they do not settle ends in a `success: false` report with work preserved, and the merge lands locally with nobody pushing it. `node ask` in such a run refuses at once with `error.code: "no_parent"` (exit 1) and records nothing, instead of waiting out its timeout. The fact is recorded on `run.created` and shown as `manifest.no_parent: true`; the key is absent on every other run. `--no-parent` conflicts with `--parent-run-id` and `--resident`. Without the flag nothing changes: the context still tells the worker to ask its parent. Taskfleet does not infer a missing parent from absent parent or creator ids, because a conductor that does answer may record none of them, so a program that creates unattended runs passes the flag.
 
 ### Changed
@@ -16,7 +25,8 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Release binaries are built with cargo-dist 0.34.0 (was 0.33.0). The release targets and the self-hosted macOS build are unchanged.
 
 ### Fixed
-<!-- oss-changelog:unreleased-end -->
+
+- Run context tells a parentless run to ask and wait for a parent that does not exist (`highly-labored-committee`).
 
 ## [0.23.3] - 2026-12-01
 
