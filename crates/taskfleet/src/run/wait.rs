@@ -73,6 +73,19 @@
 //! start), grades as an error under `--fail-on-error`, never changes the
 //! run's status, and `--terminal` ignores it.
 //!
+//! ## Workers stopped on an errored turn
+//!
+//! A live autonomous Pi worker whose last model turn ended in an error (a
+//! provider refusal, overload past Pi's retries, transport failure, or a
+//! provider rate limit) and that started no new turn within the grace
+//! ([`crate::run::turn_error`]) settles a default wait with
+//! `turn_error: true` and `turn_error_detail` carrying `kind`
+//! (`model_error` or `rate_limit`), the error message, the provider's reset
+//! text when it gave one, and a `run message` resume hint. It ranks below
+//! startup-blocked and suppresses `no_progress`, is anchored like it, grades
+//! as an error under `--fail-on-error`, never changes the run's status, and
+//! `--terminal` ignores it.
+//!
 //! ## Exit codes
 //!
 //! By default, a run counts as *settled* when it reaches a terminal status OR when it is
@@ -273,6 +286,18 @@ struct RunOutcome {
     /// True only when the no-progress hint itself satisfied the wait.
     #[serde(skip)]
     settled_no_progress: bool,
+    /// Computed hint (never persisted): the live Pi worker's last model turn
+    /// ended in an error or a provider rate limit and no new turn started
+    /// within the grace (see [`crate::run::turn_error`]). Visible whenever it
+    /// holds; it wakes a default wait at most once per wait.
+    turn_error: bool,
+    /// Context for [`Self::turn_error`]: `kind`, the error message, the
+    /// provider's reset text when known, and the `run message` resume hint.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    turn_error_detail: Option<crate::run::turn_error::TurnErrorView>,
+    /// True only when the turn-error hint itself satisfied the wait.
+    #[serde(skip)]
+    settled_turn_error: bool,
     /// Resume context for an attention-required run — worktree path, source
     /// branch, worker pid, pending age, and a one-line resume hint — so an AI
     /// caller that unblocks on `attention_required` can drive `run merge` from the
@@ -517,6 +542,9 @@ pub fn run(args: Args<'_>) -> Result<(), CliError> {
             if let Some(hint) = latched.no_progress.as_mut() {
                 hint.woke = false;
             }
+            if let Some(hint) = latched.turn_error.as_mut() {
+                hint.woke = false;
+            }
         }
         let mut outcome = read_outcome(run_id, paths, latched)?;
         if args.check_in.is_some() {
@@ -584,6 +612,7 @@ type ProgressKey = (
     Option<u64>,
     bool,
     bool,
+    bool,
 );
 
 fn wait_loop(
@@ -636,6 +665,7 @@ fn wait_loop(
                 startup: settle.startup.clone(),
                 startup_woke: settle.startup_woke,
                 no_progress: settle.no_progress.clone(),
+                turn_error: settle.turn_error.clone(),
             };
             // A run is settled when it reaches a terminal status, OR when it is
             // stalled (a supervisor that died — before creating any node, or
@@ -653,6 +683,7 @@ fn wait_loop(
                         || settle.ask.is_some()
                         || settle.startup_woke
                         || settle.no_progress.as_ref().is_some_and(|h| h.woke)
+                        || settle.turn_error.as_ref().is_some_and(|h| h.woke)
                         || settle.awaiting_input.is_some()
                         || settle
                             .caller
@@ -674,6 +705,7 @@ fn wait_loop(
                 settle.ask,
                 settle.startup.is_some(),
                 settle.no_progress.is_some(),
+                settle.turn_error.is_some(),
             );
             if progress && prev[i] != Some(key) {
                 emit_progress(run_id, &settle);
@@ -779,8 +811,19 @@ struct Settle {
     /// Whether that hint wakes this wait now ([`crate::run::startup::wakes_wait`]).
     startup_woke: bool,
     /// The live worker has made no observable progress for the interval (see
-    /// [`crate::run::no_progress`]); below startup-blocked.
+    /// [`crate::run::no_progress`]); below startup-blocked and turn-error.
     no_progress: Option<NoProgress>,
+    /// The live worker stopped on an errored model turn (see
+    /// [`crate::run::turn_error`]); below startup-blocked.
+    turn_error: Option<TurnError>,
+}
+
+/// A visible turn-error hint and whether it wakes this wait now
+/// ([`crate::run::turn_error::wakes_wait`]).
+#[derive(Clone)]
+struct TurnError {
+    view: crate::run::turn_error::TurnErrorView,
+    woke: bool,
 }
 
 /// A visible no-progress hint and whether it wakes this wait now
@@ -809,6 +852,7 @@ struct LatchedSettle {
     startup: Option<crate::run::startup::StartupBlockedView>,
     startup_woke: bool,
     no_progress: Option<NoProgress>,
+    turn_error: Option<TurnError>,
 }
 
 /// Read a run's [`Settle`] snapshot under the shared lock. `None` when the run
@@ -906,8 +950,30 @@ fn current_settle(
         let startup = startup_since.zip(node.as_ref()).map(|(since, n)| {
             crate::run::startup::StartupBlockedView::build(m.run_id.as_str(), n, since, now)
         });
+        // Turn error: the same exclusions as startup-blocked, and never
+        // alongside it.
+        let errored = node.as_ref().and_then(|n| {
+            crate::run::turn_error::detect(
+                paths,
+                &m,
+                n,
+                attention
+                    || stall.is_some()
+                    || !supervisor.presumed_working()
+                    || round.is_some()
+                    || caller.is_some()
+                    || startup_since.is_some(),
+                now,
+            )
+        });
+        let turn_error = errored
+            .zip(node.as_ref())
+            .map(|((since, error), n)| TurnError {
+                view: crate::run::turn_error::TurnErrorView::build(&m, n, &error, now),
+                woke: crate::run::turn_error::wakes_wait(since, wait_started_at, now),
+            });
         // No progress, lowest precedence of all: the same exclusions as
-        // startup-blocked, and never alongside it.
+        // startup-blocked, and never alongside it or a turn error.
         let silent_since = node.as_ref().and_then(|n| {
             crate::run::no_progress::detect(
                 paths,
@@ -918,7 +984,8 @@ fn current_settle(
                     || !supervisor.presumed_working()
                     || round.is_some()
                     || caller.is_some()
-                    || startup_since.is_some(),
+                    || startup_since.is_some()
+                    || turn_error.is_some(),
                 now,
             )
         });
@@ -941,6 +1008,7 @@ fn current_settle(
             startup,
             startup_woke,
             no_progress,
+            turn_error,
         }))
     })
     .map_err(from_core)
@@ -1119,6 +1187,10 @@ fn read_outcome(
         Some(hint) if !status.is_terminal() => (Some(hint.view.clone()), hint.woke),
         _ => (None, false),
     };
+    let (turn_error_detail, settled_turn_error) = match &latched.turn_error {
+        Some(hint) if !status.is_terminal() => (Some(hint.view.clone()), hint.woke),
+        _ => (None, false),
+    };
     // `error` explains a non-`done` settle. For failed/cancelled the §7.3 report
     // has no dedicated error field, so surface the cancel `reason` when present;
     // for a stalled settle (a `pending`/`running` run graded as a failure under
@@ -1147,6 +1219,8 @@ fn read_outcome(
         Some(crate::run::awaiting_input::AWAITING_INPUT_REASON.to_string())
     } else if settled_startup_blocked {
         Some(crate::run::startup::REASON.to_string())
+    } else if let Some(detail) = turn_error_detail.as_ref().filter(|_| settled_turn_error) {
+        Some(detail.reason.to_string())
     } else if settled_no_progress {
         Some(crate::run::no_progress::REASON.to_string())
     } else if matches!(status, Status::Failed | Status::Cancelled) {
@@ -1221,6 +1295,9 @@ fn read_outcome(
         no_progress: no_progress_detail.is_some(),
         no_progress_detail,
         settled_no_progress,
+        turn_error: turn_error_detail.is_some(),
+        turn_error_detail,
+        settled_turn_error,
         attention,
         summary,
         error,
@@ -1302,6 +1379,7 @@ fn any_settled_error(outcomes: &[RunOutcome], terminal_only: bool) -> bool {
             || o.settled_awaiting_input
             || o.settled_startup_blocked
             || o.settled_no_progress
+            || o.settled_turn_error
             || o.caller_agent.as_ref().is_some_and(|v| v.settled_generation.is_some() && !matches!(o.status, "done" | "failed" | "cancelled"))
             // A confirmed merge may still be in the supervisor's teardown window.
             // A report-only success has no merge authority and must be reviewed.
@@ -1322,6 +1400,7 @@ fn emit_progress(run_id: &str, settle: &Settle) {
     let awaiting_input = settle.awaiting_input.is_some();
     let startup_blocked = settle.startup.is_some();
     let no_progress = settle.no_progress.is_some();
+    let turn_error = settle.turn_error.as_ref().map(|h| h.view.kind);
     let ask = settle.ask;
     let caller = settle
         .caller
@@ -1335,7 +1414,11 @@ fn emit_progress(run_id: &str, settle: &Settle) {
         "awaiting_input": awaiting_input,
         "startup_blocked": startup_blocked,
         "no_progress": no_progress,
+        "turn_error": turn_error.is_some(),
     });
+    if let Some(kind) = turn_error {
+        event["turn_error_kind"] = serde_json::json!(kind);
+    }
     if let Some(ask_id) = ask {
         event["ask_id"] = serde_json::json!(ask_id);
     }
@@ -1465,6 +1548,20 @@ fn emit(data: &WaitData, spec: &OutputSpec, warnings: &[String]) -> Result<(), C
                     print!(
                         "  startup_blocked=true (`run attach {id}` to see the prompt, \
                          or `run cancel {id}`)",
+                        id = r.run_id
+                    );
+                }
+                if let Some(err) = &r.turn_error_detail {
+                    let resets = err
+                        .resets_hint
+                        .as_deref()
+                        .map_or_else(String::new, |r| format!("; resets {r}"));
+                    print!(
+                        "  turn_error=true (kind={kind}, error: {msg}{resets}; \
+                         `run message {id} <text>` to resume it, or `run cancel {id}`)",
+                        kind = err.kind.wire(),
+                        msg = output::escape_one_line(&err.error_message),
+                        resets = output::escape_one_line(&resets),
                         id = r.run_id
                     );
                 }
@@ -1640,6 +1737,9 @@ mod tests {
             no_progress: false,
             no_progress_detail: None,
             settled_no_progress: false,
+            turn_error: false,
+            turn_error_detail: None,
+            settled_turn_error: false,
             attention: None,
             summary: None,
             error: None,

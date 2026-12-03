@@ -258,6 +258,18 @@ pub fn run(args: Args<'_>) -> Result<(), CliError> {
                     now,
                 )
             });
+            let turn_error = diagnostic_node.and_then(|n| {
+                crate::run::turn_error::view(
+                    &paths,
+                    &m,
+                    n,
+                    attention.is_some()
+                        || stillborn
+                        || !supervisor.presumed_working()
+                        || startup_blocked.is_some(),
+                    now,
+                )
+            });
             let no_progress = diagnostic_node.and_then(|n| {
                 crate::run::no_progress::view(
                     &paths,
@@ -266,7 +278,8 @@ pub fn run(args: Args<'_>) -> Result<(), CliError> {
                     attention.is_some()
                         || stillborn
                         || !supervisor.presumed_working()
-                        || startup_blocked.is_some(),
+                        || startup_blocked.is_some()
+                        || turn_error.is_some(),
                     now,
                 )
             });
@@ -281,6 +294,7 @@ pub fn run(args: Args<'_>) -> Result<(), CliError> {
                 resident,
                 ask_views,
                 startup_blocked,
+                turn_error,
                 no_progress,
             )))
         })
@@ -296,6 +310,7 @@ pub fn run(args: Args<'_>) -> Result<(), CliError> {
             resident,
             ask_views,
             startup_blocked,
+            turn_error,
             no_progress,
         ) = match scanned {
             Some(v) => v,
@@ -319,6 +334,7 @@ pub fn run(args: Args<'_>) -> Result<(), CliError> {
             .with_awaiting_input(awaiting_input)
             .with_ask(ask_views)
             .with_startup_blocked(startup_blocked)
+            .with_turn_error(turn_error)
             .with_no_progress(no_progress)
             .with_resident(resident);
         // Filter the exact DTO values while still avoiding telemetry I/O for
@@ -507,6 +523,17 @@ fn emit(runs: Vec<RunSummary>, spec: &OutputSpec, warnings: &[String]) -> Result
                     // A live worker that never reached its first turn: likely
                     // stopped at an interactive startup prompt (`run attach`).
                     format!("{} (startup-blocked)", r.status)
+                } else if let Some(err) = &r.turn_error_detail {
+                    // A live worker whose last model turn ended in an error
+                    // or a rate limit; it waits at its prompt.
+                    match err.kind {
+                        crate::run::turn_error::TurnErrorKind::RateLimit => {
+                            format!("{} (rate-limited)", r.status)
+                        }
+                        crate::run::turn_error::TurnErrorKind::ModelError => {
+                            format!("{} (turn-error)", r.status)
+                        }
+                    }
                 } else if r.no_progress {
                     // A live worker past its first turn whose transcript has
                     // been silent for the no-progress interval.

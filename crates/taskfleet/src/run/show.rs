@@ -236,8 +236,22 @@ pub fn run(run_id: &str, spec: &OutputSpec, warnings: &[String]) -> Result<(), C
                 now,
             )
         });
+        // Turn error (`crate::run::turn_error`): below startup-blocked and
+        // above no-progress, which it explains more precisely.
+        let turn_error = node.as_ref().and_then(|n| {
+            crate::run::turn_error::view(
+                &paths,
+                &manifest,
+                n,
+                attention.is_some()
+                    || stall.is_some()
+                    || !supervisor.presumed_working()
+                    || startup_blocked.is_some(),
+                now,
+            )
+        });
         // No progress (`crate::run::no_progress`): lowest precedence of all,
-        // below startup-blocked, from the same snapshot.
+        // below startup-blocked and turn-error, from the same snapshot.
         let no_progress = node.as_ref().and_then(|n| {
             crate::run::no_progress::view(
                 &paths,
@@ -246,7 +260,8 @@ pub fn run(run_id: &str, spec: &OutputSpec, warnings: &[String]) -> Result<(), C
                 attention.is_some()
                     || stall.is_some()
                     || !supervisor.presumed_working()
-                    || startup_blocked.is_some(),
+                    || startup_blocked.is_some()
+                    || turn_error.is_some(),
                 now,
             )
         });
@@ -273,6 +288,7 @@ pub fn run(run_id: &str, spec: &OutputSpec, warnings: &[String]) -> Result<(), C
             awaiting_input,
             ask_views,
             startup_blocked,
+            turn_error,
             no_progress,
             landing,
             nodes,
@@ -292,6 +308,7 @@ pub fn run(run_id: &str, spec: &OutputSpec, warnings: &[String]) -> Result<(), C
         awaiting_input,
         ask_views,
         startup_blocked,
+        turn_error,
         no_progress,
         landing,
         nodes,
@@ -371,6 +388,7 @@ pub fn run(run_id: &str, spec: &OutputSpec, warnings: &[String]) -> Result<(), C
         .with_awaiting_input(awaiting_input)
         .with_ask(ask_views)
         .with_startup_blocked(startup_blocked)
+        .with_turn_error(turn_error)
         .with_no_progress(no_progress)
         .with_resident(crate::run::resident::view(
             &manifest,
@@ -552,6 +570,25 @@ pub fn run(run_id: &str, spec: &OutputSpec, warnings: &[String]) -> Result<(), C
                     age = blocked.pending_age_secs,
                     grace = blocked.grace_secs,
                     hint = blocked.resume_hint,
+                );
+            }
+            if let Some(err) = &payload.summary.turn_error_detail {
+                let pid = err
+                    .worker_pid
+                    .map_or_else(|| "?".to_string(), |p| p.to_string());
+                let resets = err
+                    .resets_hint
+                    .as_deref()
+                    .map_or_else(String::new, |r| format!(", resets {r}"));
+                println!(
+                    "turn-error:    true — {reason} (worker pid {pid}, error: {msg}{resets}; \
+                     idle {idle} s, grace {grace} s). {hint}",
+                    reason = err.reason,
+                    msg = output::escape_one_line(&err.error_message),
+                    resets = output::escape_one_line(&resets),
+                    idle = err.idle_secs,
+                    grace = err.grace_secs,
+                    hint = err.resume_hint,
                 );
             }
             if let Some(silent) = &payload.summary.no_progress_detail {

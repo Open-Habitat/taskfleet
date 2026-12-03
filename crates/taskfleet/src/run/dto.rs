@@ -370,12 +370,25 @@ pub struct RunSummary {
     /// interval, so it may be hung (see [`crate::run::no_progress`]). It only
     /// informs: look with `run attach`, steer with `run message`, or
     /// `run cancel`. Never set together with `attention_required`, `stalled`,
-    /// `startup_blocked`, an open request, or an open question.
+    /// `startup_blocked`, `turn_error`, an open request, or an open question.
     pub no_progress: bool,
     /// Context for [`Self::no_progress`], including since when no progress
     /// has been seen; omitted unless it is true.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub no_progress_detail: Option<crate::run::no_progress::NoProgressView>,
+    /// Computed hint (never persisted): the live Pi worker's last model turn
+    /// ended in an error (a provider refusal, overload, transport failure, or
+    /// rate limit) and no new turn started within the grace, so it is waiting
+    /// at its prompt (see [`crate::run::turn_error`]). The remedy is
+    /// `run message` to resume it, or `run cancel` and a retry elsewhere.
+    /// Never set together with `attention_required`, `stalled`,
+    /// `startup_blocked`, `no_progress`, an open request, or an open question.
+    pub turn_error: bool,
+    /// Context for [`Self::turn_error`]: `kind` (`model_error` or
+    /// `rate_limit`), the error message, and the provider's reset text when it
+    /// gave one; omitted unless it is true.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub turn_error_detail: Option<crate::run::turn_error::TurnErrorView>,
     /// Full question/options/default context, omitted when no request is open.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub awaiting_input_detail: Option<crate::run::awaiting_input::AwaitingInputView>,
@@ -534,6 +547,18 @@ impl RunSummary {
         self
     }
 
+    /// Attach the turn-error hint. The caller computes it only when no
+    /// higher-precedence verdict holds.
+    #[must_use]
+    pub fn with_turn_error(
+        mut self,
+        detail: Option<crate::run::turn_error::TurnErrorView>,
+    ) -> Self {
+        self.turn_error = detail.is_some();
+        self.turn_error_detail = detail;
+        self
+    }
+
     /// Attach the no-progress hint. The caller computes it only when no
     /// higher-precedence verdict holds.
     #[must_use]
@@ -578,6 +603,8 @@ impl From<&Manifest> for RunSummary {
             startup_blocked_detail: None,
             no_progress: false,
             no_progress_detail: None,
+            turn_error: false,
+            turn_error_detail: None,
             awaiting_input_detail: None,
             open_ask: None,
             last_ask: None,
@@ -702,6 +729,7 @@ mod tests {
                 "open_discussion_count": 0,
                 "startup_blocked": false,
                 "no_progress": false,
+                "turn_error": false,
                 "telemetry_available": false,
                 "telemetry_counts": {
                     "absent": 0,

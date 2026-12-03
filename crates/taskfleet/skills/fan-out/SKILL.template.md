@@ -284,6 +284,11 @@ The driver brief is the whole operating manual of the batch. It contains:
   `run attach <child-run-id>`; a `no_progress` child is alive but has
   written nothing to its transcript for the interval: attach to look, and
   cancel it as a failed attempt if it is hung rather than in a long build;
+  a `turn_error` child is alive at its prompt after its last model turn
+  ended in an error: resume it with `run message <child-run-id> <text>`, or
+  cancel it and respawn the unit on another profile; when
+  `turn_error_detail.kind` is `rate_limit`, wait for `resets_hint` before
+  resuming it with `run message` (or respawn it on a profile with quota);
   a child that exited cleanly without
   `run merge` is a failed attempt, cancelled with `run cancel <child-run-id>`
   so its branch is preserved; a child awaiting input in an autonomous batch

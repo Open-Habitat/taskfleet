@@ -85,8 +85,14 @@ Absent telemetry or prompt evidence is unknown, not health. This remains a plain
 blocking command and requires no desktop or host-specific wake extension.
 
 Read `data.outcome` and `data.runs[]`: timeout is not completion, and attention,
-stall, awaiting-input, a worker's question, or a startup-blocked or
-`no_progress` worker can settle a wait without a terminal success.
+stall, awaiting-input, a worker's question, or a startup-blocked,
+`turn_error`, or `no_progress` worker can settle a wait without a terminal
+success. `turn_error` means the worker's last model turn ended in an error
+and it waits at its prompt; `turn_error_detail` carries the error message.
+Resume it with `run message <run-id> <text>`, or cancel it and respawn on
+another profile. When `turn_error_detail.kind` is `rate_limit`, a message
+before `resets_hint` hits the same limit: resume it with `run message` once
+the limit has reset, or respawn it on a profile that has quota.
 `no_progress` means the live worker has written nothing to its transcript
 since `no_progress_detail.last_progress_at`: look with `run attach`, then
 steer it with `run message`, end a resident's round with `run interrupt`, or

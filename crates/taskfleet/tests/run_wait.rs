@@ -1545,3 +1545,253 @@ fn no_progress_never_applies_before_the_first_turn() {
     );
     assert_eq!(quiet["data"]["runs"][0]["no_progress"], false);
 }
+
+/// Scrubbed records in the shape a real Pi session writes: a user turn, a tool
+/// call, a failed tool result inside the continuing turn, and (optionally) an
+/// assistant message that ended the turn with `stopReason: "error"`.
+const PI_USER: &str = r#"{"type":"message","id":"u1","parentId":"h","timestamp":"2026-12-02T07:33:31.430Z","message":{"role":"user","content":[{"type":"text","text":"task"}],"timestamp":1796196811427}}"#;
+const PI_TOOL_USE: &str = r#"{"type":"message","id":"a1","parentId":"u1","timestamp":"2026-12-02T07:33:36.463Z","message":{"role":"assistant","content":[{"type":"toolCall","id":"c1","name":"bash","arguments":{"command":"ls"}}],"stopReason":"toolUse","timestamp":1796196811433}}"#;
+const PI_TOOL_ERROR: &str = r#"{"type":"message","id":"r1","parentId":"a1","timestamp":"2026-12-02T07:33:36.470Z","message":{"role":"toolResult","toolCallId":"c1","toolName":"bash","content":[{"type":"text","text":"exit 2"}],"isError":true,"timestamp":1796196816470}}"#;
+const PI_MODEL_ERROR: &str = r#"{"type":"message","id":"a2","parentId":"r1","timestamp":"2026-12-02T07:33:42.004Z","message":{"role":"assistant","content":[],"stopReason":"error","errorMessage":"Codex error: This content was flagged for possible cybersecurity risk.","timestamp":1796196816471}}"#;
+const PI_RATE_LIMIT: &str = r#"{"type":"message","id":"a3","parentId":"r1","timestamp":"2026-11-29T20:24:56.300Z","message":{"role":"assistant","content":[{"type":"text","text":"You've hit your weekly limit"}],"stopReason":"error","errorMessage":"Claude quota exceeded — rate limit (seven_day) — resets 7:00:00 AM: You've hit your weekly limit · resets Dec 1, 7am (Europe/Helsinki)","timestamp":1795983893148}}"#;
+
+fn append_lines(path: &std::path::Path, lines: &[&str]) {
+    let mut bytes = std::fs::read(path).unwrap();
+    for line in lines {
+        bytes.extend_from_slice(line.as_bytes());
+        bytes.push(b'\n');
+    }
+    std::fs::write(path, bytes).unwrap();
+}
+
+fn show_turn_error(home: &TempDir, run: &str, grace: &str) -> Value {
+    run_ok(
+        bin(home)
+            .env("TASKFLEET_TURN_ERROR_GRACE_SECS", grace)
+            .env("TASKFLEET_NO_PROGRESS_GRACE_SECS", "300")
+            .env("TASKFLEET_STARTUP_BLOCKED_GRACE_SECS", "100000")
+            .args(["--output", "json", "run", "show", run]),
+    )
+}
+
+/// A live Pi worker whose last model turn ended in an error and started no
+/// new turn within the grace is a read-time `turn_error` hint carrying the
+/// error message; it outranks `no_progress`, wakes a default wait once
+/// without terminalizing anything, and clears when a new turn starts.
+#[test]
+fn errored_turn_is_surfaced_once_and_clears_on_a_new_turn() {
+    let home = TestHome::new();
+    let run = pending_run(&home, "turn-error");
+    let (_stand_in, transcript) = forge_live_pi_worker(&home, &run, false);
+    append_lines(
+        &transcript,
+        &[PI_USER, PI_TOOL_USE, PI_TOOL_ERROR, PI_MODEL_ERROR],
+    );
+    age_file(&transcript, 600);
+
+    // Within the grace (Pi may still be retrying): nothing yet, and the
+    // no-progress hint keeps its own, longer interval.
+    let quiet = show_turn_error(&home, &run, "3600");
+    assert_eq!(quiet["data"]["turn_error"], false, "{quiet}");
+    assert!(quiet["data"].get("turn_error_detail").is_none());
+
+    let show = show_turn_error(&home, &run, "300");
+    let data = &show["data"];
+    assert_eq!(data["turn_error"], true, "{data}");
+    assert_eq!(
+        data["no_progress"], false,
+        "turn_error outranks no_progress"
+    );
+    assert_eq!(data["status"], "pending");
+    assert_eq!(data["stalled"], false);
+    assert_eq!(data["attention_required"], false);
+    let detail = &data["turn_error_detail"];
+    assert_eq!(detail["kind"], "model_error", "{detail}");
+    assert_eq!(
+        detail["error_message"],
+        "Codex error: This content was flagged for possible cybersecurity risk."
+    );
+    assert_eq!(detail["errored_at"], "2026-12-02T07:33:42.004Z");
+    assert!(detail.get("resets_hint").is_none(), "{detail}");
+    assert_eq!(detail["grace_secs"], 300);
+    let idle = detail["idle_secs"].as_i64().unwrap();
+    assert!((600..700).contains(&idle), "{detail}");
+    let hint = detail["resume_hint"].as_str().unwrap();
+    assert!(
+        hint.contains(&format!("taskfleet run message '{run}'")),
+        "{hint}"
+    );
+    assert!(hint.contains(&format!("run cancel '{run}'")), "{hint}");
+
+    let list = run_ok(
+        bin(&home)
+            .env("TASKFLEET_TURN_ERROR_GRACE_SECS", "300")
+            .args(["--output", "json", "run", "list"]),
+    );
+    let row = list["data"]["runs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["run_id"] == run)
+        .unwrap();
+    assert_eq!(row["turn_error"], true, "{row}");
+    assert_eq!(row["turn_error_detail"]["kind"], "model_error", "{row}");
+
+    // A default wait wakes once its own grace has passed, grading as exit 3
+    // under --fail-on-error without terminalizing the run.
+    let start = std::time::Instant::now();
+    let woke = run_exit(
+        bin(&home)
+            .env("TASKFLEET_TURN_ERROR_GRACE_SECS", "1")
+            .args([
+                "--output",
+                "json",
+                "run",
+                "wait",
+                &run,
+                "--timeout",
+                "30s",
+                "--fail-on-error",
+            ]),
+        3,
+    );
+    let elapsed = start.elapsed();
+    assert!(
+        elapsed >= std::time::Duration::from_secs(1)
+            && elapsed < std::time::Duration::from_secs(10),
+        "wait must wake one grace after it began, took {elapsed:?}"
+    );
+    let r = &woke["data"]["runs"][0];
+    assert_eq!(woke["data"]["outcome"], "condition-met");
+    assert_eq!(r["status"], "pending", "{r}");
+    assert_eq!(r["turn_error"], true, "{r}");
+    assert_eq!(r["no_progress"], false, "{r}");
+    assert_eq!(
+        r["error"],
+        "worker's last model turn ended in an error and no new turn has started; it is waiting for input"
+    );
+    assert_eq!(r["turn_error_detail"]["kind"], "model_error");
+
+    // Once per wait: a re-wait does not return at once; --terminal ignores it.
+    for extra in [&[][..], &["--terminal"][..]] {
+        let again = run_exit(
+            bin(&home)
+                .env("TASKFLEET_TURN_ERROR_GRACE_SECS", "2")
+                .args([
+                    "--output",
+                    "json",
+                    "run",
+                    "wait",
+                    &run,
+                    "--timeout",
+                    "600ms",
+                ])
+                .args(extra),
+            2,
+        );
+        let r = &again["data"]["runs"][0];
+        assert_eq!(r["turn_error"], true, "{r}");
+        assert!(r["error"].is_null(), "{r}");
+    }
+
+    // A new turn (the parent's `run message` arrives as a user message)
+    // clears the hint, even once the file is old again.
+    append_lines(&transcript, &[PI_USER]);
+    age_file(&transcript, 600);
+    let resumed = show_turn_error(&home, &run, "0");
+    assert_eq!(resumed["data"]["turn_error"], false, "{resumed}");
+    assert!(resumed["data"].get("turn_error_detail").is_none());
+}
+
+/// A failed tool call inside a turn that is still going is not a turn error,
+/// however long the transcript has been quiet.
+#[test]
+fn tool_error_inside_a_continuing_turn_is_not_a_turn_error() {
+    let home = TestHome::new();
+    let run = pending_run(&home, "tool-error");
+    let (_stand_in, transcript) = forge_live_pi_worker(&home, &run, false);
+    append_lines(&transcript, &[PI_USER, PI_TOOL_USE, PI_TOOL_ERROR]);
+    age_file(&transcript, 600);
+    let show = run_ok(
+        bin(&home)
+            .env("TASKFLEET_TURN_ERROR_GRACE_SECS", "0")
+            .env("TASKFLEET_NO_PROGRESS_GRACE_SECS", "100000")
+            .args(["--output", "json", "run", "show", &run]),
+    );
+    assert_eq!(show["data"]["turn_error"], false, "{show}");
+    let quiet = run_exit(
+        bin(&home)
+            .env("TASKFLEET_TURN_ERROR_GRACE_SECS", "0")
+            .env("TASKFLEET_NO_PROGRESS_GRACE_SECS", "100000")
+            .args([
+                "--output",
+                "json",
+                "run",
+                "wait",
+                &run,
+                "--timeout",
+                "600ms",
+            ]),
+        2,
+    );
+    assert_eq!(quiet["data"]["runs"][0]["turn_error"], false);
+}
+
+/// A provider rate limit is the same transcript signal, classified as
+/// `rate_limit` with its own reason, the provider's reset text, and a
+/// `run message` resume hint.
+#[test]
+fn rate_limited_turn_carries_its_reset_text() {
+    let home = TestHome::new();
+    let run = pending_run(&home, "rate-limited");
+    let (_stand_in, transcript) = forge_live_pi_worker(&home, &run, false);
+    append_lines(
+        &transcript,
+        &[PI_USER, PI_TOOL_USE, PI_TOOL_ERROR, PI_RATE_LIMIT],
+    );
+    age_file(&transcript, 600);
+
+    let show = show_turn_error(&home, &run, "300");
+    let detail = &show["data"]["turn_error_detail"];
+    assert_eq!(show["data"]["turn_error"], true, "{show}");
+    assert_eq!(detail["kind"], "rate_limit", "{detail}");
+    assert_eq!(detail["resets_hint"], "Dec 1, 7am (Europe/Helsinki)");
+    assert_eq!(
+        detail["reason"],
+        "worker's last model turn hit a provider rate limit and no new turn has started; it is waiting for input"
+    );
+    let hint = detail["resume_hint"].as_str().unwrap();
+    assert!(hint.contains("after the limit resets"), "{hint}");
+    assert!(
+        hint.contains(&format!("taskfleet run message '{run}'")),
+        "{hint}"
+    );
+
+    let woke = run_exit(
+        bin(&home)
+            .env("TASKFLEET_TURN_ERROR_GRACE_SECS", "0")
+            .args(["--output", "json", "run", "wait", &run, "--timeout", "30s"]),
+        0,
+    );
+    let r = &woke["data"]["runs"][0];
+    assert_eq!(r["turn_error"], true, "{r}");
+    assert_eq!(r["error"], detail["reason"], "{r}");
+    assert_eq!(r["turn_error_detail"]["resets_hint"], detail["resets_hint"]);
+
+    // The human list marks the run.
+    let human = bin(&home)
+        .env("TASKFLEET_TURN_ERROR_GRACE_SECS", "300")
+        .args(["--output", "text", "run", "list"])
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&human.stdout);
+    assert!(stdout.contains("pending (rate-limited)"), "{stdout}");
+    let human = bin(&home)
+        .env("TASKFLEET_TURN_ERROR_GRACE_SECS", "300")
+        .args(["--output", "text", "run", "show", &run])
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&human.stdout);
+    assert!(stdout.contains("turn-error:    true"), "{stdout}");
+    assert!(stdout.contains("resets Dec 1, 7am"), "{stdout}");
+}

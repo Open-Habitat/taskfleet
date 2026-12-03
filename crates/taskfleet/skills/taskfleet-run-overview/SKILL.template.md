@@ -134,6 +134,7 @@ identically from both verbs.
   "open_discussion_count": 0,
   "startup_blocked": false,
   "no_progress": false,
+  "turn_error": false,
   "telemetry_available": true,
   "telemetry_counts": { ... }
 }
@@ -213,7 +214,22 @@ each has a different remedy:
   `run interrupt <name>`, or lay it to rest with `run cancel` (unmerged work is
   preserved). It only informs: nothing is killed or failed, it clears by itself
   as soon as the transcript is written again, it never appears beside the
-  shapes above or `startup_blocked`, and Claude workers have no such signal.
+  shapes above, `startup_blocked`, or `turn_error`, and Claude workers have no
+  such signal.
+- `turn_error` — a live autonomous Pi worker's last model turn ended in an
+  error (a provider refusal, overload past Pi's own retries, a dropped
+  connection, or a rate limit) and no new turn started within a short grace
+  (five minutes, `TASKFLEET_TURN_ERROR_GRACE_SECS`). Pi is alive, waiting at
+  its prompt, and will not continue by itself. `turn_error_detail` carries
+  `kind` (`model_error` or `rate_limit`), `error_message`, `errored_at`, the
+  provider's `resets_hint` text for a rate limit when it gave one (display
+  text, never parsed), and a `resume_hint`. Remedy: resume it with
+  `run message <run-id> <text>` (for a rate limit, only after the limit has
+  reset, or the message hits it again), or `run cancel` (unmerged work is
+  preserved) and respawn on another profile. A failed tool call inside a
+  continuing turn is not a turn error. It only informs, clears as soon as a
+  new turn starts, outranks `no_progress`, and never appears beside the
+  shapes above or `startup_blocked`; Claude workers have no such signal.
 - `open_ask` — the worker asked its parent a blocking question with
   `taskfleet node ask` (ADR 0004) and waits for the answer; present only while
   one is open, and never on a run created with `--no-parent`
@@ -293,9 +309,9 @@ Waiting can cover several ids, so its shape differs from `run show`:
 `data.outcome` is `condition-met`, `timed-out`, or `check-in`, and per-run results are in
 `data.runs[]` (`run_id`, `status`, `merged`, `report_only`, `landed`,
 `landed_method`, `stalled`, `attention_required`, `awaiting_input`,
-`startup_blocked`, `no_progress`, `preserved_work`, plus `summary`, `error`,
-`attention`, `awaiting_input_detail`, `startup_blocked_detail`,
-`no_progress_detail`, `asked`, `open_ask`, `last_ask`, and
+`startup_blocked`, `turn_error`, `no_progress`, `preserved_work`, plus
+`summary`, `error`, `attention`, `awaiting_input_detail`,
+`startup_blocked_detail`, `turn_error_detail`, `no_progress_detail`, `asked`, `open_ask`, `last_ask`, and
 `recoverable_work` when present). There
 is no `data.status`; read the runs array. Read `outcome` first: `timed-out` is
 not completion, and the field is authoritative even when a pipeline swallowed
@@ -323,7 +339,9 @@ so waiting again after a wake does not return at once; it grades as an
 error under `--fail-on-error`. A `no_progress` worker settles a default wait
 the same way, once the interval has passed since the later of its last
 transcript write and the wait's own start; a re-wait in the same silence is
-woken again only after another full interval. An open worker question settles it at once, with no grace:
+woken again only after another full interval. A `turn_error` worker settles
+a default wait the same way after its short grace (five minutes), with
+`error` naming whether it was a model error or a rate limit. An open worker question settles it at once, with no grace:
 `asked: true` and `open_ask` say what to answer. That is not an error and
 never trips `--fail-on-error`; answer it (or escalate it) and wait again. An
 escalated or expired question does not settle the wait. A named resident run also settles, at once, when its worker
