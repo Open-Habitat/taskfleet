@@ -1,11 +1,13 @@
 ---
 created: 2026-12-02
-updated: 2026-12-02
+updated: 2026-12-03
 type: bug
 reporter: jari
 status: open
 priority: normal
 provenance: chat
+lane: worker-health
+lane_seq: 1
 ---
 
 # A Pi worker whose turn ended in a model error stays pending and 'progressing'

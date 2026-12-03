@@ -1,10 +1,12 @@
 ---
 created: 2026-12-01
-updated: 2026-12-01
+updated: 2026-12-03
 type: bug
 reporter: jari
-status: untriaged
+status: open
 priority: normal
+lane: worker-health
+lane_seq: 2
 ---
 
 # A worker blocked on a provider rate limit looks like a healthy pending run
