@@ -2182,7 +2182,7 @@ mod tests {
 
     fn fresh_run(tmp: &TempDir) -> RunPaths {
         let run_id = "01jxsnap000000000000000000";
-        let dir = tmp.path().join(run_id);
+        let dir = tmp.path().join("runs").join(run_id);
         std::fs::create_dir_all(&dir).unwrap();
         RunPaths::new(dir, run_id).unwrap()
     }

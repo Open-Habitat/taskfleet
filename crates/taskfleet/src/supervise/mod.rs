@@ -3913,7 +3913,7 @@ mod tests {
 
         // A real parent run dir so the `child.spawn_failed` append lands.
         let parent_id = "01jxsnap000000000000000000";
-        let parent_dir = root.join(parent_id);
+        let parent_dir = root.join("runs").join(parent_id);
         std::fs::create_dir_all(&parent_dir).unwrap();
         let parent_paths = RunPaths::new(parent_dir, parent_id).unwrap();
         append_and_apply_event(
@@ -4141,7 +4141,7 @@ mod tests {
         let root = tmp.path().to_path_buf();
 
         let parent_id = "01jxsnap000000000000000000";
-        let parent_dir = root.join(parent_id);
+        let parent_dir = root.join("runs").join(parent_id);
         std::fs::create_dir_all(&parent_dir).unwrap();
         let parent_paths = RunPaths::new(parent_dir, parent_id).unwrap();
         append_and_apply_event(
@@ -4378,7 +4378,11 @@ mod tests {
         lifecycle: &str,
     ) -> RunPaths {
         let run_id = "01jxwd0000000000000000000w";
-        let dir = tmp.path().join(run_id);
+        // Published layout `<state root>/runs/<id>`: the supervisor derives
+        // the state root (Pi session staging, message adapters) from the
+        // run root's grandparent, which must be this test's own tempdir and
+        // never the shared `$TMPDIR` other tests use with the same run id.
+        let dir = tmp.path().join("runs").join(run_id);
         std::fs::create_dir_all(&dir).unwrap();
         let paths = RunPaths::new(dir, run_id).unwrap();
         append_and_apply_event(

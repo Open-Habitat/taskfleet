@@ -46,6 +46,15 @@ test -z "$(git status --porcelain --untracked-files=all)" || {
   exit 2
 }
 
+test_tmp=""
+# A leaked test fixture may hold read-only directories (a Go module cache).
+remove_test_tmp() {
+  [[ -n "$test_tmp" && -d "$test_tmp" ]] || return 0
+  chmod -R u+w "$test_tmp" 2>/dev/null || true
+  rm -rf "$test_tmp"
+}
+trap remove_test_tmp EXIT
+
 run() {
   printf '\n==> %s\n' "$*"
   "$@"
@@ -55,7 +64,19 @@ run ./scripts/shipshape-release.sh check-tool
 run ./scripts/test-build-script-relocation.sh
 run cargo fmt --all --check
 run cargo clippy --locked --workspace --all-targets -- -D warnings
-run cargo nextest run --locked --release --workspace
+# Tests run under a private TMPDIR whose `.creating` is a read-only file. A
+# test whose run state root resolves to the shared TMPDIR rather than its own
+# tempdir would stage `.creating/pi-sessions/<id>` there and race every other
+# test using the same fixed run id; the tripwire turns that rare collision
+# into a deterministic failure on every gate run.
+test_tmp="$(mktemp -d "${TMPDIR:-/tmp}/tft.XXXXXX")"
+: >"$test_tmp/.creating"
+chmod 0400 "$test_tmp/.creating"
+run env TMPDIR="$test_tmp" cargo nextest run --locked --release --workspace
+[[ -f "$test_tmp/.creating" && ! -L "$test_tmp/.creating" && ! -s "$test_tmp/.creating" ]] || {
+  echo "a test replaced the shared \$TMPDIR/.creating tripwire; give it a private state root" >&2
+  exit 1
+}
 run cargo test --locked --release --workspace --doc
 printf '\n==> cargo doc --locked --workspace --no-deps\n'
 RUSTDOCFLAGS="-D warnings" cargo doc --locked --workspace --no-deps
@@ -86,7 +107,10 @@ run ./scripts/publish-crates.sh package
 
 run "$dist_bin" generate --check
 dist_plan="$(mktemp "${TMPDIR:-/tmp}/taskfleet-dist-plan.XXXXXX.json")"
-cleanup() { rm -f "$dist_plan"; }
+cleanup() {
+  rm -f "$dist_plan"
+  remove_test_tmp
+}
 trap cleanup EXIT
 printf '\n==> %s plan --output-format=json\n' "$dist_bin"
 "$dist_bin" plan --output-format=json >"$dist_plan"

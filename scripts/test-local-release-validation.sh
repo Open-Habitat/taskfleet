@@ -38,6 +38,9 @@ run_missing 'local release validation prerequisite missing: cargo-dist 0.34.0'
 
 grep -F 'rustup run stable cargo --version' "$repo_root/scripts/validate-local-release.sh" >/dev/null
 grep -F 'export RUSTUP_TOOLCHAIN=stable' "$repo_root/scripts/validate-local-release.sh" >/dev/null
+# The shared-TMPDIR tripwire must stay on the test step (see the gate).
+grep -F 'run env TMPDIR="$test_tmp" cargo nextest run' "$repo_root/scripts/validate-local-release.sh" >/dev/null
+grep -F ': >"$test_tmp/.creating"' "$repo_root/scripts/validate-local-release.sh" >/dev/null
 if grep -Eq 'rustup run [0-9]' "$repo_root/scripts/validate-local-release.sh"; then
   echo 'local release validation still selects a frozen Rust toolchain' >&2
   exit 1

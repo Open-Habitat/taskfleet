@@ -505,7 +505,7 @@ mod tests {
     /// Build a terminal single-node run with a `node.report` summary. Returns
     /// the run's `RunPaths`. The manifest ends up `done`.
     fn terminal_run(tmp: &TempDir, summary: &str) -> RunPaths {
-        let dir = tmp.path().join(RID);
+        let dir = tmp.path().join("runs").join(RID);
         std::fs::create_dir_all(&dir).unwrap();
         let paths = RunPaths::new(dir, RID).unwrap();
         append_and_apply_event(
@@ -610,7 +610,7 @@ mod tests {
     #[test]
     fn awaiting_input_hook_fires_after_grace_and_dedups_generation() {
         let tmp = TempDir::new().unwrap();
-        let dir = tmp.path().join(RID);
+        let dir = tmp.path().join("runs").join(RID);
         std::fs::create_dir_all(&dir).unwrap();
         let paths = RunPaths::new(dir, RID).unwrap();
         append_and_apply_event(
