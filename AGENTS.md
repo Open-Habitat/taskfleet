@@ -373,7 +373,11 @@ publishing may already be underway: resume and verify the existing run
 rather than retagging or publishing by hand. If local validation finds a
 defect in the bump commit, abandon the run
 (`shipshape release abandon <run-id> --reason <reason>`), remove the local
-tag, fix forward, and plan a new cut. The workflow's `scripts/publish-crates.sh`
+tag, fix forward, and plan a new cut. A gate failure that is not a defect of
+the bump commit (a flaky test, an environment problem) is not a reason to
+abandon: fix the cause outside the repository if needed and run the wrapper's
+`resume <run-id>`, which re-runs the local gate on the same bump commit before
+the tag push. The workflow's `scripts/publish-crates.sh`
 owns crates.io reconciliation and the wrapper's `verify` owns cross-leg
 verification; a hand-rolled crates.io probe without a meaningful `User-Agent`
 once raised a false alarm. Local validation on macOS does not prove Linux
