@@ -68,8 +68,9 @@ run cargo clippy --locked --workspace --all-targets -- -D warnings
 # test whose run state root resolves to the shared TMPDIR rather than its own
 # tempdir would stage `.creating/pi-sessions/<id>` there and race every other
 # test using the same fixed run id; the tripwire turns that rare collision
-# into a deterministic failure on every gate run.
-test_tmp="$(mktemp -d "${TMPDIR:-/tmp}/tft.XXXXXX")"
+# into a deterministic failure on every gate run. The directory name is kept
+# short because tests derive Unix socket paths from TMPDIR.
+test_tmp="$(mktemp -d "${TMPDIR:-/tmp}/t.XXXXXX")"
 : >"$test_tmp/.creating"
 chmod 0400 "$test_tmp/.creating"
 run env TMPDIR="$test_tmp" cargo nextest run --locked --release --workspace
