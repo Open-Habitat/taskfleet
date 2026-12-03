@@ -1745,7 +1745,7 @@ fn unchecked_source_moved_while_waiting_refuses_merge() {
     forge_worker_node(&home, &run_id, "spinoff", &wt, "wt/foo");
     let lock = repo.join(".git/worktree-merge.lock");
     std::fs::create_dir(&lock).unwrap();
-    let mut child = bin(&home)
+    let child = bin(&home)
         .args(["--output", "json", "run", "merge", &run_id])
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())

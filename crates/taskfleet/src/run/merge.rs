@@ -1239,17 +1239,13 @@ fn validate_dry_run_target(
         Some(false) => Err(merge_failed(
             branch,
             format!(
-                "Error: Uncommitted tracked changes in target worktree ({})\n\
-                 Please commit or stash tracked changes in the target before merging",
-                target_path
+                "Error: Uncommitted tracked changes in target worktree ({target_path})\n\
+                 Please commit or stash tracked changes in the target before merging"
             ),
         )),
         None => Err(merge_failed(
             branch,
-            format!(
-                "Error: could not inspect target worktree status ({})",
-                target_path
-            ),
+            format!("Error: could not inspect target worktree status ({target_path})"),
         )),
     }
 }
