@@ -69,8 +69,13 @@ run cargo clippy --locked --workspace --all-targets -- -D warnings
 # tempdir would stage `.creating/pi-sessions/<id>` there and race every other
 # test using the same fixed run id; the tripwire turns that rare collision
 # into a deterministic failure on every gate run. The directory name is kept
-# short because tests derive Unix socket paths from TMPDIR.
-test_tmp="$(mktemp -d "${TMPDIR:-/tmp}/t.XXXXXX")"
+# short because tests derive Unix socket paths from TMPDIR; a long caller
+# TMPDIR (macOS's /var/folders/..., a per-task scratch directory) would push
+# them past the socket path limit, so the tripwire then lives under /tmp.
+test_tmp_base="${TMPDIR:-/tmp}"
+test_tmp_base="${test_tmp_base%/}"
+(( ${#test_tmp_base} <= 24 )) || test_tmp_base=/tmp
+test_tmp="$(mktemp -d "$test_tmp_base/t.XXXXXX")"
 : >"$test_tmp/.creating"
 chmod 0400 "$test_tmp/.creating"
 run env TMPDIR="$test_tmp" cargo nextest run --locked --release --workspace
