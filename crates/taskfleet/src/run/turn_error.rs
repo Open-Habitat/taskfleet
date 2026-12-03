@@ -46,7 +46,7 @@
 //! as `Claude quota exceeded — rate limit (seven_day) — resets 7:00:00 AM:
 //! You've hit your weekly limit · resets Dec 1, 7am (Europe/Helsinki)`. The
 //! terminal warning Pi prints ("... rate limit reached ... — resets at
-//! <time>") reaches only the pane log, which is a terminal byte stream and not
+//! `<time>`") reaches only the pane log, which is a terminal byte stream and not
 //! a reliable source, so it is not read. The message text is classified
 //! ([`TurnErrorKind::RateLimit`]) and the text after its last `resets` is kept
 //! verbatim as `resets_hint`. That text is provider prose in an unknown time
