@@ -13,6 +13,8 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- `run merge` no longer requires the run's source branch to be checked out in some worktree (`merge-unchecked-source`). When no worktree has it checked out, the worker is still rebased in its own worktree, and the source is then fast-forwarded by moving `refs/heads/<source>` alone with an atomic compare-and-swap from the source tip recorded when the merge started, under the same merge lock; no files are checked out anywhere. A conductor can keep its own checkout on `main` while workers merge into feature branches. A source that moved meanwhile still fails with `merge_source_moved`, and a source branch that does not exist now fails with `merge_failed` naming it. The same applies to the worker's own merge, `--dry-run`, `run salvage`, `run land`, and crash recovery. With no recorded or given source, `run merge` falls back from a `main`/`master` checkout to an existing local `main`/`master` branch. When the source branch is checked out, nothing changes. Caller-owned runs still require their source branch checked out in the recorded source repository.
+
 ### Fixed
 <!-- oss-changelog:unreleased-end -->
 

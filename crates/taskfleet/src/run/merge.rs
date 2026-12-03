@@ -10,8 +10,11 @@
 //!
 //!   1. **Merge mechanics** — resolve exact registered worktrees, serialize in
 //!      the shared git directory, then rebase and fast-forward through Git
-//!      subprocesses. Only the supervisor tears down worktrees and windows
-//!      (state-integrity invariant #5).
+//!      subprocesses. The fast-forward happens in the worktree that has the
+//!      source branch checked out; when none has, it is an atomic
+//!      compare-and-swap of `refs/heads/<source>` alone (issue
+//!      `merge-unchecked-source`). Only the supervisor tears down worktrees and
+//!      windows (state-integrity invariant #5).
 //!   2. **Terminal report** — on a clean merge, append a `node.report`
 //!      with `via: "explicit-merge"`. That flag is the signal the
 //!      supervisor's cleanup gate checks to extend teardown to
@@ -676,18 +679,17 @@ fn execute_with(args: &Args<'_>, on_conflict: OnRebaseConflict) -> Result<MergeO
 
     // Resolve the merge target: explicit `--source` wins, else the
     // manifest's source_branch (the integration branch for an orchestrated
-    // child, `main` for a code worktree), else discover a registered main/master checkout.
+    // child, `main` for a code worktree), else a registered main/master
+    // checkout, else an existing local main/master branch.
     let effective_source = source
         .clone()
         .or_else(|| manifest.source_branch.clone())
         .or_else(|| {
-            Git::with_bin(git_bin())
-                .worktree_registrations(worktree_path)?
-                .into_iter()
-                .find_map(|row| match row.branch.as_deref() {
-                    Some("main" | "master") => row.branch,
-                    _ => None,
-                })
+            let g = Git::with_bin(git_bin());
+            let rows = g.worktree_registrations(worktree_path)?;
+            resolve_merge_target(&g, worktree_path, &rows, None, branch)
+                .ok()
+                .map(|t| t.branch().to_string())
         });
 
     // Build the terminal report up front — BEFORE the merge — so a malformed
@@ -1207,10 +1209,11 @@ fn execute_caller_merge(
 
 /// Perform the read-only part of merge target eligibility for `--dry-run`.
 ///
-/// Target resolution mirrors the real driver: an explicit/resolved source names the
-/// checked-out branch, while an absent source auto-detects the first main/master
-/// worktree. The real operation repeats cleanliness under its merge lock; this
-/// preview intentionally does not acquire that mkdir lock because dry-run has a
+/// Target resolution is the real driver's ([`resolve_merge_target`]): the
+/// worktree that has the source checked out, else the bare local branch ref,
+/// which needs no cleanliness check because no files follow it. The real
+/// operation repeats cleanliness under its merge lock; this preview
+/// intentionally does not acquire that mkdir lock because dry-run has a
 /// no-write contract.
 fn validate_dry_run_target(
     worktree_path: &str,
@@ -1222,44 +1225,30 @@ fn validate_dry_run_target(
         .worktree_registrations(worktree_path)
         .ok_or_else(|| merge_failed(branch, "Error: could not inspect registered worktrees"))?;
 
-    let target = if let Some(source) = source {
-        registrations
-            .iter()
-            .find(|row| row.branch.as_deref() == Some(source))
-            .ok_or_else(|| {
-                merge_failed(
-                    branch,
-                    format!(
-                        "Error: target branch '{source}' is not checked out in any worktree\n\
-                         /orchestrate keeps its own worktree alive as the merge parent; ensure it still exists."
-                    ),
-                )
-            })?
-    } else {
-        registrations
-            .iter()
-            .find(|row| matches!(row.branch.as_deref(), Some("main" | "master")))
-            .ok_or_else(|| merge_failed(branch, "Error: Could not find main worktree"))?
-    };
+    let target_path =
+        match resolve_merge_target(&git, worktree_path, &registrations, source, branch)? {
+            MergeTarget::Checkout { path, .. } => path,
+            MergeTarget::RefOnly { .. } => return Ok(()),
+        };
 
     // Untracked target files do not make a fast-forward unsafe by themselves.
     // Git checks for collisions at the actual merge; the preview cannot reserve
     // that result, so it only refuses tracked/staged edits here.
-    match git.worktree_tracked_clean(&target.path, true) {
+    match git.worktree_tracked_clean(&target_path, true) {
         Some(true) => Ok(()),
         Some(false) => Err(merge_failed(
             branch,
             format!(
                 "Error: Uncommitted tracked changes in target worktree ({})\n\
                  Please commit or stash tracked changes in the target before merging",
-                target.path
+                target_path
             ),
         )),
         None => Err(merge_failed(
             branch,
             format!(
                 "Error: could not inspect target worktree status ({})",
-                target.path
+                target_path
             ),
         )),
     }
@@ -1482,7 +1471,15 @@ pub(crate) fn record_merge_start(
         )
     })?;
     let expected_source_oid = merge_recovery::read_oid(git, worktree_path, source_branch)
-        .ok_or_else(|| merge_failed(worker_branch, "cannot resolve source ref for transaction"))?;
+        .ok_or_else(|| {
+            merge_failed(
+                worker_branch,
+                format!(
+                    "target branch '{source_branch}' does not exist or cannot be resolved; \
+                     cannot record the merge transaction"
+                ),
+            )
+        })?;
     let worker_oid = merge_recovery::read_oid(git, worktree_path, worker_branch)
         .ok_or_else(|| merge_failed(worker_branch, "cannot resolve worker ref for transaction"))?;
     let pid = std::process::id();
@@ -1763,24 +1760,9 @@ pub(crate) fn run_git_merge(
             "worker checkout is not a registered worktree for this repository",
         ));
     }
-    let target = if let Some(source) = source {
-        rows.iter()
-            .find(|r| r.branch.as_deref() == Some(source))
-            .ok_or_else(|| {
-                merge_failed(
-                    branch,
-                    format!("target branch '{source}' is not checked out in any worktree"),
-                )
-            })?
-    } else {
-        rows.iter()
-            .find(|r| matches!(r.branch.as_deref(), Some("main" | "master")))
-            .ok_or_else(|| merge_failed(branch, "Could not find main worktree"))?
-    };
-    let source = target
-        .branch
-        .as_deref()
-        .expect("selected branch registration");
+    let probe_dir = worktree_path.to_str().unwrap_or_default();
+    let target = resolve_merge_target(&g, probe_dir, &rows, source, branch)?;
+    let source = target.branch();
     if branch == source {
         return Err(merge_failed(
             branch,
@@ -1833,26 +1815,53 @@ pub(crate) fn run_git_merge(
             }
         }
     };
-    let target_path = Path::new(&target.path);
-    if g.head_branch(&target.path).as_deref() != Some(source) {
-        return Err(merge_failed(branch, "target worktree changed branch"));
-    }
-    // Preserve the tracked-dirty guard after acquiring the merge lock. Untracked
-    // paths may belong to another session; Git's final FF refuses collisions.
-    if g.worktree_tracked_clean(&target.path, false) != Some(true) {
+    // Whether the source is checked out may have changed while we waited for
+    // the lock. Re-resolve under it: a branch checked out meanwhile must take
+    // the worktree fast-forward (so its files follow), and a checkout removed
+    // meanwhile must not be fast-forwarded through a stale path.
+    let fresh_rows = g
+        .worktree_registrations(probe_dir)
+        .ok_or_else(|| merge_failed(branch, "could not inspect registered worktrees"))?;
+    if resolve_merge_target(&g, probe_dir, &fresh_rows, Some(source), branch)? != target {
         return Err(merge_failed(
             branch,
             format!(
-                "Uncommitted tracked changes in target worktree ({}) (or status unavailable)",
-                target.path
+                "the checkout of target branch '{source}' changed while waiting for the merge \
+                 lock; retry"
             ),
         ));
     }
+    // Git commands that read refs run in the target checkout when there is one
+    // (unchanged behaviour) and otherwise in the worker checkout, which shares
+    // the repository's refs. Without a checkout the source is always named by
+    // its exact `refs/heads/` ref, so a same-named tag can never stand in.
+    let (ref_dir, source_rev) = match &target {
+        MergeTarget::Checkout { path, .. } => {
+            if g.head_branch(path).as_deref() != Some(source) {
+                return Err(merge_failed(branch, "target worktree changed branch"));
+            }
+            // Preserve the tracked-dirty guard after acquiring the merge lock.
+            // Untracked paths may belong to another session; Git's final FF
+            // refuses collisions.
+            if g.worktree_tracked_clean(path, false) != Some(true) {
+                return Err(merge_failed(
+                    branch,
+                    format!(
+                        "Uncommitted tracked changes in target worktree ({path}) (or status unavailable)"
+                    ),
+                ));
+            }
+            (path.clone(), source.to_string())
+        }
+        MergeTarget::RefOnly { .. } => (probe_dir.to_string(), format!("refs/heads/{source}")),
+    };
+    let ref_dir = ref_dir.as_str();
+    let source_rev = source_rev.as_str();
     // The source OID was recorded before the lock. Refuse if another writer
     // advanced it while we waited. Check again just before the FF below.
     let check_source = || -> Result<(), CliError> {
         if let Some(expected) = expected_source_oid {
-            let actual = merge_recovery::read_oid(&git, &target.path, source)
+            let actual = merge_recovery::read_oid(&git, ref_dir, source_rev)
                 .ok_or_else(|| merge_failed(branch, "could not resolve target branch for CAS"))?;
             if actual != expected {
                 return Err(CliError::user("merge_source_moved", format!(
@@ -1867,16 +1876,16 @@ pub(crate) fn run_git_merge(
     // submit a report, and `on_conflict` decides whether the stopped rebase is
     // left for the worker or aborted.
     // An already integrated branch needs no rebase (idempotent retry).
-    let worker_oid = merge_recovery::read_oid(&git, &target.path, branch)
+    let worker_oid = merge_recovery::read_oid(&git, ref_dir, branch)
         .ok_or_else(|| merge_failed(branch, "could not resolve worker branch"))?;
-    let source_oid = merge_recovery::read_oid(&git, &target.path, source)
+    let source_oid = merge_recovery::read_oid(&git, ref_dir, source_rev)
         .ok_or_else(|| merge_failed(branch, "could not resolve source branch"))?;
     if worker_oid != source_oid {
         before_mutation()?;
         // Only a rebase this call started may be aborted, so note whether one
         // was already in progress (the branch check above makes that unlikely).
         let preexisting = rebase_in_progress(&git, worktree_path);
-        if let Err(e) = git_output(&git, worktree_path, &["rebase", "--", source], branch) {
+        if let Err(e) = git_output(&git, worktree_path, &["rebase", "--", source_rev], branch) {
             if on_conflict == OnRebaseConflict::Abort
                 && !preexisting
                 && rebase_in_progress(&git, worktree_path)
@@ -1894,22 +1903,140 @@ pub(crate) fn run_git_merge(
         }
     }
     check_source()?;
-    let integrated_oid = merge_recovery::read_oid(&git, &target.path, branch)
+    let integrated_oid = merge_recovery::read_oid(&git, ref_dir, branch)
         .ok_or_else(|| merge_failed(branch, "could not resolve rebased worker tip"))?;
     before_ref_move(&integrated_oid)?;
     before_mutation()?;
-    // --no-overwrite-ignore extends Git's collision protection to ignored
-    // untracked files too; by default merge silently overwrites those paths.
     // No separate shell driver survives us. A git child may survive a SIGKILL
     // between this point and wait(), as in the old script's final merge call;
     // the recorded OIDs allow recovery to decide whether the ref moved.
-    git_output(
-        &git,
-        target_path,
-        &["merge", "--ff-only", "--no-overwrite-ignore", "--", branch],
-        branch,
-    )?;
+    match &target {
+        MergeTarget::Checkout { path, .. } => {
+            // --no-overwrite-ignore extends Git's collision protection to
+            // ignored untracked files too; by default merge silently
+            // overwrites those paths.
+            git_output(
+                &git,
+                Path::new(path),
+                &["merge", "--ff-only", "--no-overwrite-ignore", "--", branch],
+                branch,
+            )?;
+        }
+        MergeTarget::RefOnly { .. } => {
+            // No checkout follows the ref, so the fast-forward is a pure ref
+            // move: refuse anything that is not one, then compare-and-swap the
+            // ref from the recorded source OID in a single atomic update.
+            let old = expected_source_oid.unwrap_or(&source_oid);
+            if !g.is_ancestor(ref_dir, old, &integrated_oid) {
+                return Err(merge_failed(
+                    branch,
+                    format!("rebased {branch} is not a fast-forward of '{source}'"),
+                ));
+            }
+            let refname = format!("refs/heads/{source}");
+            let reason = format!("taskfleet run merge: fast-forward {source} to {branch}");
+            if let Err(e) = git_output(
+                &git,
+                worktree_path,
+                &["update-ref", "-m", &reason, &refname, &integrated_oid, old],
+                branch,
+            ) {
+                return Err(match merge_recovery::read_oid(&git, ref_dir, source_rev) {
+                    Some(actual) if actual != old => CliError::user(
+                        "merge_source_moved",
+                        format!(
+                            "target branch '{source}' moved from expected {old} to {actual}; \
+                             rebase and retry"
+                        ),
+                    ),
+                    _ => e,
+                });
+            }
+        }
+    }
     Ok(())
+}
+
+/// Where a merge's fast-forward lands.
+#[derive(Debug, PartialEq, Eq)]
+enum MergeTarget {
+    /// The source branch is checked out in this worktree: fast-forward there,
+    /// so its files follow the ref and its tracked-dirty guard applies.
+    Checkout { path: String, branch: String },
+    /// The source branch exists but no worktree has it checked out: the
+    /// fast-forward is a compare-and-swap of `refs/heads/<branch>` alone.
+    RefOnly { branch: String },
+}
+
+impl MergeTarget {
+    fn branch(&self) -> &str {
+        match self {
+            Self::Checkout { branch, .. } | Self::RefOnly { branch } => branch,
+        }
+    }
+}
+
+/// Resolve the merge target from the registered worktrees. A named source is
+/// the worktree that has it checked out, else its bare local branch ref. With
+/// no source, `main`/`master` is looked up the same way, checkouts first: run
+/// state records a source as a short local branch name, so an existing
+/// `main`/`master` ref is the same kind of target a recorded source would be.
+fn resolve_merge_target(
+    g: &Git,
+    probe_dir: &str,
+    rows: &[crate::git::repo::WorktreeRegistration],
+    source: Option<&str>,
+    branch: &str,
+) -> Result<MergeTarget, CliError> {
+    let checkout = |name: &str| {
+        rows.iter()
+            .find(|r| r.branch.as_deref() == Some(name))
+            .map(|r| MergeTarget::Checkout {
+                path: r.path.clone(),
+                branch: name.to_string(),
+            })
+    };
+    let ref_only = |name: &str| -> Result<Option<MergeTarget>, CliError> {
+        match g.branch_exists(probe_dir, name) {
+            Some(true) => Ok(Some(MergeTarget::RefOnly {
+                branch: name.to_string(),
+            })),
+            Some(false) => Ok(None),
+            None => Err(merge_failed(
+                branch,
+                format!("could not inspect target branch '{name}'"),
+            )),
+        }
+    };
+    if let Some(source) = source {
+        if let Some(t) = checkout(source) {
+            return Ok(t);
+        }
+        return ref_only(source)?.ok_or_else(|| {
+            merge_failed(
+                branch,
+                format!(
+                    "target branch '{source}' does not exist (no local branch refs/heads/{source})"
+                ),
+            )
+        });
+    }
+    if let Some(name) = rows.iter().find_map(|r| {
+        r.branch
+            .as_deref()
+            .filter(|b| matches!(*b, "main" | "master"))
+    }) {
+        return Ok(checkout(name).expect("registration found above"));
+    }
+    for name in ["main", "master"] {
+        if let Some(t) = ref_only(name)? {
+            return Ok(t);
+        }
+    }
+    Err(merge_failed(
+        branch,
+        "no source branch given and no local main or master branch exists",
+    ))
 }
 
 fn rebase_in_progress(git: &str, worktree: &Path) -> bool {

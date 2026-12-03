@@ -476,7 +476,8 @@ pub enum RunAction {
     Merge {
         run_id: String,
         /// Merge target branch. Defaults to the run's recorded
-        /// `source_branch`, then to main/master auto-detection.
+        /// `source_branch`, then to main/master auto-detection. It need not
+        /// be checked out: without a checkout its ref is fast-forwarded alone.
         #[arg(long)]
         source: Option<String>,
         /// Reporting node id (defaults to `n-0001`).

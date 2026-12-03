@@ -127,9 +127,10 @@ agent judgment in them is a shell loop, not a fan-out.
 ## What is at stake
 
 **The branch the units merge into.** Every child's `run merge` modifies the
-branch recorded as its `source_branch`, in the worktree where that branch is
-checked out, and refuses if that worktree has uncommitted or untracked
-changes. If the children merge straight into the user's `main`, every one of N
+branch recorded as its `source_branch`. Where a worktree has that branch
+checked out, the merge fast-forwards it there and refuses if that worktree
+has uncommitted tracked changes; where none does, it moves the branch ref
+alone. If the children merge straight into the user's `main`, every one of N
 merges depends on the user's own worktree being clean at that moment, and the
 source moves N times. The default here is therefore an integration branch: the
 driver's own branch. Children are created from inside the driver's worktree

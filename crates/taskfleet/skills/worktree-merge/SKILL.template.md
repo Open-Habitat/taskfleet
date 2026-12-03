@@ -47,9 +47,12 @@ to satisfy a skill reference.
 
 **The source branch.** The merge target is the branch the run was spawned from,
 recorded as the run's `source_branch` (usually `main`; an integration branch for
-a fan-out unit). That branch is modified in place, in the worktree where it is
-checked out, so it has to be checked out somewhere and clean; a colleague's
-uncommitted edit there blocks the merge rather than being swept into it.
+a fan-out unit). When a worktree has that branch checked out, the merge
+fast-forwards it there, so that worktree has to be clean; a colleague's
+uncommitted edit there blocks the merge rather than being swept into it. When
+no worktree has it checked out, the merge moves the branch ref alone, with a
+compare-and-swap from the source tip recorded when the merge started, and no
+files are touched anywhere.
 
 **Your work.** Every merge failure leaves the node live and submits no report,
 so a failed `run merge` costs nothing but a retry. The supervisor's teardown
@@ -209,15 +212,16 @@ below no report was submitted and the node is still live, so the same command
 can be re-run once the cause is fixed.
 
 - `merge_failed` — the backend refused or the rebase conflicted; the message
-  carries its stderr. Uncommitted changes in the worker tree or in the target
-  worktree, the target branch not checked out in any worktree (a parent
-  worktree was removed; recreate it or correct `--source`), or conflicts to
-  resolve, with `/complex-rebase` for a deeply diverged pair.
+  carries its stderr. Uncommitted changes in the worker tree or in the
+  worktree that has the target branch checked out, a target branch that does
+  not exist (correct `--source`), or conflicts to resolve, with
+  `/complex-rebase` for a deeply diverged pair.
 - `merge_in_progress` — another merge into the same target held the lock past
   the timeout, or another `run merge` is driving this node. Retry; if nothing is
   running, the message names the stale lock directory.
 - `merge_source_moved` — the source tip moved between recording the transaction
-  and taking the lock. Rebase onto the new tip and re-run.
+  and moving it, whether or not the branch is checked out. Rebase onto the new
+  tip and re-run.
 - `run_already_terminal` — the run is already done or failed and its worktree
   is gone, or the run was cancelled; a cancelled run is refused whether or not
   its worktree survives, even under `--dry-run`. If teardown looks incomplete,

@@ -1537,3 +1537,306 @@ exec "{git_path}" "$@"
         "only the supervisor may tear down the checkout"
     );
 }
+
+/// A repo whose primary checkout stays on `main` while the worker branches
+/// from `feature`, which no worktree has checked out — the conductor shape of
+/// issue `merge-unchecked-source`. Returns `(repo, worker worktree)`.
+fn init_repo_with_unchecked_source(tmp: &Path) -> (std::path::PathBuf, std::path::PathBuf) {
+    let repo = tmp.join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    git(&repo, &["init", "-q", "-b", "main"]);
+    git(&repo, &["config", "user.email", "t@example.com"]);
+    git(&repo, &["config", "user.name", "t"]);
+    std::fs::write(repo.join("README"), "x").unwrap();
+    git(&repo, &["add", "-A"]);
+    git(&repo, &["commit", "-qm", "init"]);
+    git(&repo, &["branch", "feature"]);
+    // `feature` moves past `main` so the test can tell the two refs apart.
+    git(&repo, &["checkout", "-q", "feature"]);
+    std::fs::write(repo.join("FEATURE"), "f").unwrap();
+    git(&repo, &["add", "FEATURE"]);
+    git(&repo, &["commit", "-qm", "feature base"]);
+    git(&repo, &["checkout", "-q", "main"]);
+    let wt = tmp.join("wt");
+    git(
+        &repo,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "wt/foo",
+            wt.to_str().unwrap(),
+            "feature",
+        ],
+    );
+    (repo, wt)
+}
+
+fn create_run_with_source(home: &TempDir, title: &str, source: &str) -> String {
+    run_ok(bin(home).args([
+        "--output",
+        "json",
+        "run",
+        "create",
+        "--kind",
+        "spinoff",
+        "--title",
+        title,
+        "--source-branch",
+        source,
+    ]))["data"]["run_id"]
+        .as_str()
+        .unwrap()
+        .to_string()
+}
+
+fn status_porcelain(repo: &Path) -> String {
+    let out = Command::new("git")
+        .current_dir(repo)
+        .args(["status", "--porcelain"])
+        .output()
+        .expect("spawn git status");
+    String::from_utf8(out.stdout).unwrap()
+}
+
+/// The worker's own `run merge <id>` (recorded source, no `--source`) lands
+/// on a source branch that no worktree has checked out by moving the ref, and
+/// leaves the conductor's `main` checkout and its files alone.
+#[test]
+fn recorded_source_not_checked_out_merges_by_ref_update() {
+    let home = TestHome::new();
+    let root = TempDir::new().unwrap();
+    let (repo, wt) = init_repo_with_unchecked_source(root.path());
+    commit_worker_change(&wt);
+    let main_before = oid(&repo, "main");
+    let run_id = create_run_with_source(&home, "unchecked-source", "feature");
+    forge_worker_node(&home, &run_id, "spinoff", &wt, "wt/foo");
+
+    let v = run_ok(bin(&home).args(["--output", "json", "run", "merge", &run_id]));
+    assert_eq!(v["data"]["merged"], true);
+    assert_eq!(v["data"]["source"], "feature");
+    assert_eq!(oid(&repo, "feature"), oid(&wt, "HEAD"));
+    assert_eq!(oid(&repo, "main"), main_before, "main must not move");
+    assert_eq!(oid(&repo, "HEAD"), main_before, "conductor stays on main");
+    assert!(!repo.join("WORKER.txt").exists(), "no files checked out");
+    assert_eq!(status_porcelain(&repo), "");
+    let reports = node_reports(&run_dir(&home, &run_id).join("events.jsonl"));
+    assert_eq!(reports.len(), 1);
+    assert_eq!(reports[0]["data"]["via"], "explicit-merge");
+}
+
+/// A worker behind the source is rebased in its own worktree first, so the
+/// ref move is still a fast-forward that keeps the source's newer commit.
+#[test]
+fn unchecked_source_ahead_of_worker_is_rebased_then_moved() {
+    let home = TestHome::new();
+    let root = TempDir::new().unwrap();
+    let (repo, wt) = init_repo_with_unchecked_source(root.path());
+    commit_worker_change(&wt);
+    // Another landing on `feature` after the worker branched.
+    let other = root.path().join("other");
+    git(
+        &repo,
+        &["worktree", "add", "-q", other.to_str().unwrap(), "feature"],
+    );
+    std::fs::write(other.join("OTHER"), "o").unwrap();
+    git(&other, &["add", "OTHER"]);
+    git(&other, &["commit", "-qm", "other landing"]);
+    git(&repo, &["worktree", "remove", other.to_str().unwrap()]);
+    let landed = oid(&repo, "feature");
+    let run_id = create_run(&home, "spinoff", "unchecked-rebase");
+    forge_worker_node(&home, &run_id, "spinoff", &wt, "wt/foo");
+
+    let v = run_ok(bin(&home).args([
+        "--output", "json", "run", "merge", &run_id, "--source", "feature",
+    ]));
+    assert_eq!(v["data"]["merged"], true);
+    let tip = oid(&repo, "feature");
+    assert_eq!(tip, oid(&wt, "HEAD"));
+    assert_eq!(
+        oid(&repo, "feature^"),
+        landed,
+        "fast-forward over the other landing"
+    );
+}
+
+/// `--dry-run` accepts a source that is not checked out, without moving it.
+#[test]
+fn dry_run_accepts_unchecked_source() {
+    let home = TestHome::new();
+    let root = TempDir::new().unwrap();
+    let (repo, wt) = init_repo_with_unchecked_source(root.path());
+    commit_worker_change(&wt);
+    let before = oid(&repo, "feature");
+    let run_id = create_run_with_source(&home, "unchecked-dry", "feature");
+    forge_worker_node(&home, &run_id, "spinoff", &wt, "wt/foo");
+
+    let v = run_ok(bin(&home).args(["--output", "json", "run", "merge", &run_id, "--dry-run"]));
+    assert_eq!(v["data"]["dry_run"], true);
+    assert_eq!(v["data"]["source"], "feature");
+    assert_eq!(oid(&repo, "feature"), before);
+    assert_eq!(
+        node_reports(&run_dir(&home, &run_id).join("events.jsonl")).len(),
+        0
+    );
+}
+
+/// A source branch that does not exist fails with an error naming it, for the
+/// real merge and the preview alike, and nothing is reported.
+#[test]
+fn missing_source_branch_is_named() {
+    let home = TestHome::new();
+    let root = TempDir::new().unwrap();
+    let (_repo, wt) = init_repo_with_unchecked_source(root.path());
+    commit_worker_change(&wt);
+    let run_id = create_run(&home, "spinoff", "missing-source");
+    forge_worker_node(&home, &run_id, "spinoff", &wt, "wt/foo");
+    for extra in [&[][..], &["--dry-run"][..]] {
+        let out = bin(&home)
+            .args([
+                "--output", "json", "run", "merge", &run_id, "--source", "nope",
+            ])
+            .args(extra)
+            .output()
+            .unwrap();
+        assert!(!out.status.success());
+        let err: Value = serde_json::from_slice(&out.stderr).expect("stderr envelope");
+        assert_eq!(err["error"]["code"], "merge_failed");
+        let msg = err["error"]["message"].as_str().unwrap();
+        assert!(
+            msg.contains("'nope'") && msg.contains("does not exist"),
+            "{msg}"
+        );
+    }
+    assert_eq!(
+        node_reports(&run_dir(&home, &run_id).join("events.jsonl")).len(),
+        0
+    );
+}
+
+/// With no recorded or given source and no main/master checkout, an existing
+/// local `main` branch is the target, moved by ref like a recorded source.
+#[test]
+fn auto_detect_falls_back_to_unchecked_main_ref() {
+    let home = TestHome::new();
+    let root = TempDir::new().unwrap();
+    let (repo, wt) = init_repo_with_worktree(root.path());
+    git(&repo, &["checkout", "-q", "--detach"]);
+    commit_worker_change(&wt);
+    let run_id = create_run(&home, "spinoff", "auto-main-ref");
+    forge_worker_node(&home, &run_id, "spinoff", &wt, "wt/foo");
+
+    let v = run_ok(bin(&home).args(["--output", "json", "run", "merge", &run_id]));
+    assert_eq!(v["data"]["merged"], true);
+    assert_eq!(v["data"]["source"], "main");
+    assert_eq!(oid(&repo, "main"), oid(&wt, "HEAD"));
+}
+
+/// The compare-and-swap still holds without a checkout: a source ref moved
+/// while the merge waited on the lock is not overwritten.
+#[test]
+fn unchecked_source_moved_while_waiting_refuses_merge() {
+    let home = TestHome::new();
+    let root = TempDir::new().unwrap();
+    let (repo, wt) = init_repo_with_unchecked_source(root.path());
+    commit_worker_change(&wt);
+    let run_id = create_run_with_source(&home, "unchecked-cas", "feature");
+    forge_worker_node(&home, &run_id, "spinoff", &wt, "wt/foo");
+    let lock = repo.join(".git/worktree-merge.lock");
+    std::fs::create_dir(&lock).unwrap();
+    let mut child = bin(&home)
+        .args(["--output", "json", "run", "merge", &run_id])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let events = run_dir(&home, &run_id).join("events.jsonl");
+    for _ in 0..250 {
+        if read_events(&events)
+            .iter()
+            .any(|event| event["kind"] == "merge.started")
+        {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert!(read_events(&events)
+        .iter()
+        .any(|event| event["kind"] == "merge.started"));
+    // Another writer advances `feature` without checking it out.
+    let out = Command::new("git")
+        .current_dir(&repo)
+        .args([
+            "commit-tree",
+            "-p",
+            "feature",
+            "-m",
+            "other writer",
+            "feature^{tree}",
+        ])
+        .output()
+        .unwrap();
+    let moved = String::from_utf8(out.stdout).unwrap().trim().to_string();
+    git(&repo, &["update-ref", "refs/heads/feature", &moved]);
+    std::fs::remove_dir(&lock).unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(!out.status.success());
+    let err: Value = serde_json::from_slice(&out.stderr).expect("stderr envelope");
+    assert_eq!(err["error"]["code"], "merge_source_moved");
+    assert_eq!(oid(&repo, "feature"), moved);
+    assert_eq!(node_reports(&events).len(), 0);
+    assert!(read_events(&events)
+        .iter()
+        .any(|event| event["kind"] == "merge.aborted"));
+}
+
+/// A driver killed right after the ref-only update leaves a pending
+/// transaction that the retry resolves from the recorded OIDs.
+#[cfg(target_os = "linux")]
+#[test]
+fn killed_driver_after_unchecked_ref_update_is_recovered() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let home = TestHome::new();
+    let root = TempDir::new().unwrap();
+    let (repo, wt) = init_repo_with_unchecked_source(root.path());
+    commit_worker_change(&wt);
+    let worker_oid = oid(&wt, "HEAD");
+    let run_id = create_run_with_source(&home, "unchecked-crash", "feature");
+    forge_worker_node(&home, &run_id, "spinoff", &wt, "wt/foo");
+
+    let git_path = fixture_git_binary().display().to_string();
+    let shim = root.path().join("git-crash-shim");
+    // No untrusted argv reaches this fixture; it only intercepts the ref move.
+    std::fs::write(
+        &shim,
+        format!(
+            r#"#!/bin/sh
+case " $* " in
+  *" update-ref "*)
+    "{git_path}" "$@" || exit $?
+    kill -9 "$PPID"
+    exit 0 ;;
+esac
+exec "{git_path}" "$@"
+"#
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&shim, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let out = bin(&home)
+        .env("GIT_BIN", &shim)
+        .args(["--output", "json", "run", "merge", &run_id])
+        .output()
+        .unwrap();
+    assert!(!out.status.success(), "the fixture must kill the driver");
+    assert_eq!(oid(&repo, "feature"), worker_oid);
+    let events = run_dir(&home, &run_id).join("events.jsonl");
+    assert_eq!(node_reports(&events).len(), 0);
+    let recovered = run_ok(bin(&home).args(["--output", "json", "run", "merge", &run_id]));
+    assert_eq!(recovered["data"]["merged"], true);
+    assert_eq!(oid(&repo, "feature"), worker_oid);
+    let reports = node_reports(&events);
+    assert_eq!(reports.len(), 1);
+    assert_eq!(reports[0]["data"]["origin"]["kind"], "run-merge");
+}

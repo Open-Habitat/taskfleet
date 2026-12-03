@@ -47,7 +47,9 @@
 //! is resolved by aborting the dangling transaction, not by a dead completion).
 //!
 //! Known residuals (deferred to the 0.2.1 operation lease, design §2.7): the CAS
-//! is check-then-FF under the merge lock, not a single atomic ref update, so a
+//! is check-then-FF under the merge lock, not a single atomic ref update, when the
+//! source is checked out (a source with no checkout is moved by one atomic
+//! `update-ref` compare-and-swap instead), so a
 //! non-cooperating writer between the check and the FF — or a force-push between
 //! this classify and the append — is not defended; and the orphan-child window is
 //! bounded, not closed.
