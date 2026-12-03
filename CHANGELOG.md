@@ -9,7 +9,18 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+### Changed
+
+### Fixed
+<!-- oss-changelog:unreleased-end -->
+
+## [0.24.0] - 2026-12-03
+
+### Added
+
 - `run cancel <run-id> --reason <text>` records why a run was cancelled (`run-cancel-reason`). The text becomes `reason` on each cancelled node's report and `cancel_reason` on the run, shown in `run show` (`data.cancel_reason`, and a `cancel-reason:` text line) and in each `run list --json` row. A blank `--reason` is refused with `invalid_reason`, as in `run discard`. `--note`, which already wrote the same record, keeps working and now surfaces as `cancel_reason` too; the two flags conflict. Without either flag nothing changes and the key is absent. With `--node`, the reason is on that node's report only, since the run itself was not cancelled.
+- run cancel takes no --reason, unlike run discard (`run-cancel-reason`).
+- run merge into a source branch that is not checked out (`merge-unchecked-source`).
 
 ### Changed
 
@@ -18,7 +29,8 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ### Fixed
 
 - A live autonomous Pi worker whose last model turn ended in an error is now surfaced instead of reading as a healthy pending run for hours (`pi-turn-error-not-surfaced`, `worker-rate-limit-silent`). When the attempt's native transcript ends in an assistant message with `stopReason: "error"` (a provider refusal, overload past Pi's own retries, a dropped connection, or a rate limit) and has not been written for five minutes (`TASKFLEET_TURN_ERROR_GRACE_SECS` overrides the grace), `run show`, `run list` and `run wait` report `turn_error: true` with a `turn_error_detail` carrying `kind` (`model_error` or `rate_limit`), the provider's `error_message`, `errored_at`, and for a rate limit the provider's reset text as `resets_hint` when it gave one (verbatim display text, never parsed into a time). The resume hint names `run message` to resume the worker, after the limit resets for a rate limit, or `run cancel` and a retry on another profile; the bundled `taskfleet-run-overview`, `worktree-spinoff` and `fan-out` skills say the same. A default `run wait` wakes on it with `error` naming the model-error or rate-limit reason, anchored like `no_progress` (once per wait, after the grace from the later of the last transcript write and the wait's start); it grades as an error under `--fail-on-error` and `--terminal` ignores it. `run list` marks such a run `(turn-error)` or `(rate-limited)`. It outranks `no_progress`, only informs (no event, nothing killed, status unchanged), and clears as soon as a new turn starts. A failed tool call inside a continuing turn and a turn the user aborted do not trigger it. Claude workers, caller-owned runs and interactive runs have no such signal.
-<!-- oss-changelog:unreleased-end -->
+- A Pi worker whose turn ended in a model error stays pending and 'progressing' (`pi-turn-error-not-surfaced`).
+- A worker blocked on a provider rate limit looks like a healthy pending run (`worker-rate-limit-silent`).
 
 ## [0.23.4] - 2026-12-02
 
