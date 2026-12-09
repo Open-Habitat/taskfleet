@@ -379,10 +379,14 @@ pub enum RunAction {
         dry_run: bool,
     },
     /// Answer a worker's open question (`node ask`, ADR 0004) and release it.
-    /// Exactly one of --text, --body-file, --choice. A question that is no
-    /// longer open is refused (`ask_closed`) with how it ended and the default
-    /// the worker took; an identical repeat of the recorded answer is a replay.
-    /// Example: taskfleet run answer <run-id> --ask 42 --choice drop --json
+    /// Use --choice, --text, or --body-file. If the option asks for a value,
+    /// pass --choice and --text together: the worker receives one text answer
+    /// (a `Choice: <option>` line, a blank line, then the supplied text), not a
+    /// separate choice. The complete answer is limited to 16 KiB.
+    /// A closed question is refused (`ask_closed`) with how it ended and any
+    /// default the worker took; repeating the same recorded answer with the
+    /// same --decided-by is a replay.
+    /// Example: taskfleet run answer <run-id> --ask 42 --choice 'Add an alias (name it)' --text example --json
     Answer {
         /// Run id, unambiguous prefix, or resident name (this repository).
         run_id: String,
@@ -391,10 +395,10 @@ pub enum RunAction {
         ask_id: u64,
         #[arg(long, default_value = "n-0001")]
         node: String,
-        /// Free-text answer (at most 16 KiB).
-        #[arg(long, required_unless_present_any = ["body_file", "choice"], conflicts_with_all = ["body_file", "choice"])]
+        /// Free-text answer, or the value for --choice (16 KiB total including the choice line).
+        #[arg(long, required_unless_present_any = ["body_file", "choice"], conflicts_with = "body_file")]
         text: Option<String>,
-        /// UTF-8 file holding the answer.
+        /// UTF-8 file holding the answer; use by itself.
         #[arg(long, conflicts_with = "choice")]
         body_file: Option<std::path::PathBuf>,
         /// One of the question's options.
@@ -987,10 +991,11 @@ pub fn dispatch(action: RunAction, spec: &OutputSpec, warnings: &[String]) -> Re
                 (Some(t), None, None) => ask::Reply::Text(t),
                 (None, Some(path), None) => ask::Reply::Text(read_answer_file(&path)?),
                 (None, None, Some(c)) => ask::Reply::Choice(c),
+                (Some(text), None, Some(choice)) => ask::Reply::ChoiceWithText { choice, text },
                 _ => {
                     return Err(CliError::user(
                         "invalid_answer",
-                        "pass exactly one of --text, --body-file, --choice",
+                        "pass --text, --body-file, --choice, or --choice with --text",
                     ))
                 }
             };

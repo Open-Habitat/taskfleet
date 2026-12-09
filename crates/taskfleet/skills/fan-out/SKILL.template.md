@@ -91,7 +91,8 @@ Read `data.outcome` and `data.runs[]`: timeout is not completion, and attention,
 stall, awaiting-input, or a worker's question can settle a wait without a
 terminal success. Resolve that condition; a question (`asked: true`) is answered
 with `taskfleet run answer <run-id> --ask <open_ask.ask_id> --choice <option>`
-(or `--text`) before waiting again. Start that wait only after `run answer` has
+(or `--text`). If the option asks for a value, add `--text <value>` to the
+same `--choice` command. Start the next wait only after `run answer` has
 returned, not in the same batch of parallel tool calls: a wait started alongside
 it reads the question before the answer lands and returns it again as open.
 `--terminal` waits for the eventual terminal result but answers no decision. Then read `taskfleet run show <run-id> --output json` for the full
@@ -296,8 +297,9 @@ The driver brief is the whole operating manual of the batch. It contains:
   slot free. A child that asks the driver a question (`asked: true`, ADR 0004)
   is different: it is blocked on you, not stuck. Answer `open_ask` within the
   batch brief's authority with `taskfleet run answer <child-run-id> --ask
-  <open_ask.ask_id> --choice <option>` (or `--text`) and keep it in the live
-  set; a question outside that authority is answered with the unit's stated
+  <open_ask.ask_id> --choice <option>` (or `--text`), adding `--text <value>`
+  to `--choice` when the option asks for a value, and keep it in the live set.
+  A question outside that authority is answered with the unit's stated
   default or escalated to the caller, never guessed.
 - **The retry budget**: a finite whole-unit count, stated as total attempts
   or as retries after the first, each attempt with a fresh idempotency key.

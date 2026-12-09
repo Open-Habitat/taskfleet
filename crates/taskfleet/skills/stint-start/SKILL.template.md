@@ -73,7 +73,8 @@ Read `data.outcome` and `data.runs[]`: timeout is not completion, and attention,
 stall, awaiting-input, or a worker's question can settle a wait without a
 terminal success. Resolve that condition; a question (`asked: true`) is answered
 with `taskfleet run answer <run-id> --ask <open_ask.ask_id> --choice <option>`
-(or `--text`) before waiting again. Start that wait only after `run answer` has
+(or `--text`). If the option asks for a value, add `--text <value>` to the
+same `--choice` command. Start the next wait only after `run answer` has
 returned, not in the same batch of parallel tool calls: a wait started alongside
 it reads the question before the answer lands and returns it again as open.
 `--terminal` waits for the eventual terminal result but answers no decision. Then read `taskfleet run show <run-id> --output json` for the full
@@ -89,7 +90,8 @@ Codex workers alike. Your default `run wait` returns at once with
 `asked: true` and `open_ask` (question, options, the worker's default, deadline,
 and an `answer_hint`). Decide within the authority the user gave you and answer
 with `taskfleet run answer <run-id> --ask <open_ask.ask_id> --choice <option>`
-(or `--text`), then wait again once it has returned. When the decision is the user's, ask them in
+(or `--text`), adding `--text <value>` to `--choice` when the option asks for
+a value. Then wait again once it has returned. When the decision is the user's, ask them in
 this conversation and run `taskfleet run escalate <run-id> --ask <id> --extend
 <duration>` first: the question stays open, its deadline moves later, and it
 stops returning `run wait`, so you can keep waiting on the rest of the round.

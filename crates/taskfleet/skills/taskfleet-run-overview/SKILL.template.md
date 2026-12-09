@@ -65,7 +65,8 @@ Read `data.outcome` and `data.runs[]`: timeout is not completion, and attention,
 stall, awaiting-input, or a worker's question can settle a wait without a
 terminal success. Resolve that condition; a question (`asked: true`) is answered
 with `taskfleet run answer <run-id> --ask <open_ask.ask_id> --choice <option>`
-(or `--text`) before waiting again. Start that wait only after `run answer` has
+(or `--text`). If the option asks for a value, add `--text <value>` to the
+same `--choice` command. Start the next wait only after `run answer` has
 returned, not in the same batch of parallel tool calls: a wait started alongside
 it reads the question before the answer lands and returns it again as open.
 `--terminal` waits for the eventual terminal result but answers no decision. Then read `taskfleet run show <run-id> --output json` for the full
@@ -241,7 +242,11 @@ each has a different remedy:
   `answer_hint`. The answer belongs to the parent agent, not to the person
   directly: `run answer <run-id> --ask <ask_id> --choice <option>` (or
   `--text` / `--body-file`, with `--decided-by person` when the person decided)
-  releases the worker; `run escalate <run-id> --ask <ask_id> --extend 4h`
+  releases the worker. Use `--choice <option> --text <value>` in one call when
+  the option asks for a value: `node ask` returns both in `data.take` and
+  `data.answer` as `Choice: <option>`, a blank line, then the supplied text.
+  There is no separate `data.choice` for this reply. Use `--body-file` by itself.
+  `run escalate <run-id> --ask <ask_id> --extend 4h`
   keeps it open longer while you ask. A question is not `awaiting_input`.
 - `last_ask` — how the most recent question ended: `outcome` `answered`,
   `timed_out` (`took_default: true`: the worker continued on its default), or

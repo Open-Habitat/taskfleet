@@ -29,10 +29,11 @@ The parent is whoever waits on the run. Its default `run wait` returns at once
 for a new question with `asked: true` and `open_ask` (id, question, options,
 default, deadline, and a copyable `answer_hint`). Answer with
 `taskfleet run answer <run-id> --ask <open_ask.ask_id> --choice <option>` (or
-`--text` / `--body-file`; add `--decided-by person` when the person you work
-with made the call), then wait again once it has returned. When you have to take the question to the
-person and that will take a while, `taskfleet run escalate <run-id> --ask <id>
---extend 4h` keeps it open, moves its deadline later, and stops it from
+`--text` / `--body-file`), then wait again once it has returned. For an option
+that asks for a value, pass `--choice` and `--text` together. Add
+`--decided-by person` when the person you work with made the call. When you
+need time to take the question to the person, `taskfleet run escalate <run-id>
+--ask <id> --extend 4h` keeps it open, moves its deadline later, and stops it from
 returning `run wait`. The person never talks to the worker; you relay. An answer
 after the deadline is refused and names the default the worker took.
 

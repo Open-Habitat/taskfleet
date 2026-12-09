@@ -98,7 +98,8 @@ since `no_progress_detail.last_progress_at`: look with `run attach`, then
 steer it with `run message`, end a resident's round with `run interrupt`, or
 `run cancel --reason "<what you saw>"` it; a long tool call can look the same, so look before acting. Resolve that condition; a question (`asked: true`) is answered
 with `taskfleet run answer <run-id> --ask <open_ask.ask_id> --choice <option>`
-(or `--text`) before waiting again. Start that wait only after `run answer` has
+(or `--text`). If the option asks for a value, add `--text <value>` to the
+same `--choice` command. Start the next wait only after `run answer` has
 returned, not in the same batch of parallel tool calls: a wait started alongside
 it reads the question before the answer lands and returns it again as open.
 `--terminal` waits for the eventual terminal result but answers no decision. Then read `taskfleet run show <run-id> --output json` for the full
@@ -455,10 +456,11 @@ The parent is whoever waits on the run. Its default `run wait` returns at once
 for a new question with `asked: true` and `open_ask` (id, question, options,
 default, deadline, and a copyable `answer_hint`). Answer with
 `taskfleet run answer <run-id> --ask <open_ask.ask_id> --choice <option>` (or
-`--text` / `--body-file`; add `--decided-by person` when the person you work
-with made the call), then wait again once it has returned. When you have to take the question to the
-person and that will take a while, `taskfleet run escalate <run-id> --ask <id>
---extend 4h` keeps it open, moves its deadline later, and stops it from
+`--text` / `--body-file`), then wait again once it has returned. For an option
+that asks for a value, pass `--choice` and `--text` together. Add
+`--decided-by person` when the person you work with made the call. When you
+need time to take the question to the person, `taskfleet run escalate <run-id>
+--ask <id> --extend 4h` keeps it open, moves its deadline later, and stops it from
 returning `run wait`. The person never talks to the worker; you relay. An answer
 after the deadline is refused and names the default the worker took.
 

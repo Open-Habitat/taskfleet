@@ -88,7 +88,8 @@ Read `data.outcome` and `data.runs[]`: timeout is not completion, and attention,
 stall, awaiting-input, or a worker's question can settle a wait without a
 terminal success. Resolve that condition; a question (`asked: true`) is answered
 with `taskfleet run answer <run-id> --ask <open_ask.ask_id> --choice <option>`
-(or `--text`) before waiting again. Start that wait only after `run answer` has
+(or `--text`). If the option asks for a value, add `--text <value>` to the
+same `--choice` command. Start the next wait only after `run answer` has
 returned, not in the same batch of parallel tool calls: a wait started alongside
 it reads the question before the answer lands and returns it again as open.
 `--terminal` waits for the eventual terminal result but answers no decision. Then read `taskfleet run show <run-id> --output json` for the full

@@ -291,6 +291,74 @@ fn worker_asks_parent_waits_answers_and_worker_continues() {
     assert_eq!(listed["data"]["runs"][0]["last_ask"]["ask_id"], ask_id);
 }
 
+#[test]
+fn choice_with_text_delivers_one_schema_1_answer() {
+    let home = TestHome::new();
+    let id = pending_run(home.path());
+    let option = "Add an alias (name it)";
+    let worker = ask(
+        home.path(),
+        &id,
+        "alias",
+        &["--option", option, "--wait", "30s"],
+    )
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped())
+    .spawn()
+    .unwrap();
+    let ask_id = wait_for_open_ask(home.path(), &id);
+    let answer = |choice: &str, text: &str, code| {
+        run_exit(
+            bin(home.path()).args([
+                "--json",
+                "run",
+                "answer",
+                &id,
+                "--ask",
+                &ask_id.to_string(),
+                "--choice",
+                choice,
+                "--text",
+                text,
+            ]),
+            code,
+        )
+    };
+    let value = "example\nOn both platforms.";
+    for (choice, text, error) in [
+        ("unknown", value, "invalid_choice"),
+        (option, " \n", "invalid_answer"),
+        (option, &"x".repeat(16 * 1024), "invalid_answer"),
+    ] {
+        assert_eq!(answer(choice, text, 1)["error"]["code"], error);
+    }
+    assert_eq!(count(home.path(), &id, "node.answered"), 0);
+
+    let expected = format!("Choice: {option}\n\n{value}");
+    let first = answer(option, value, 0);
+    assert_eq!(first["data"]["answer"], expected);
+    assert_eq!(first["data"]["replayed"], false);
+    let out = finish(worker, 0);
+    assert_eq!(out["data"]["take"], expected);
+    assert_eq!(out["data"]["answer"], expected);
+    assert!(out["data"].get("choice").is_none());
+
+    let replay = answer(option, value, 0);
+    assert_eq!(replay["data"]["replayed"], true);
+    assert_eq!(replay["data"]["event_seq"], first["data"]["event_seq"]);
+    assert_eq!(
+        answer(option, "different", 1)["error"]["code"],
+        "ask_closed"
+    );
+    let logged: Vec<_> = events(home.path(), &id)
+        .into_iter()
+        .filter(|e| e["kind"] == "node.answered")
+        .collect();
+    assert_eq!(logged.len(), 1);
+    assert_eq!(logged[0]["data"]["answer"], expected);
+    assert!(logged[0]["data"].get("choice").is_none());
+}
+
 /// `--wait` bounds one invocation (exit 4, pending); re-running with the same
 /// key attaches without moving the deadline. A different question while one
 /// is open is refused, as is reusing the key for a different question.

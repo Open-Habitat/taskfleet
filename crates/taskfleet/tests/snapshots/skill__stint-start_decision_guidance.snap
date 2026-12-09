@@ -1,5 +1,6 @@
 ---
 source: crates/taskfleet/tests/skill.rs
+assertion_line: 1918
 expression: decision
 ---
 
@@ -9,7 +10,8 @@ Codex workers alike. Your default `run wait` returns at once with
 `asked: true` and `open_ask` (question, options, the worker's default, deadline,
 and an `answer_hint`). Decide within the authority the user gave you and answer
 with `taskfleet run answer <run-id> --ask <open_ask.ask_id> --choice <option>`
-(or `--text`), then wait again once it has returned. When the decision is the user's, ask them in
+(or `--text`), adding `--text <value>` to `--choice` when the option asks for
+a value. Then wait again once it has returned. When the decision is the user's, ask them in
 this conversation and run `taskfleet run escalate <run-id> --ask <id> --extend
 <duration>` first: the question stays open, its deadline moves later, and it
 stops returning `run wait`, so you can keep waiting on the rest of the round.

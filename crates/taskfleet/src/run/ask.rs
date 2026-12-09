@@ -259,6 +259,7 @@ pub(crate) fn time_out_if_expired(
 pub enum Reply {
     Text(String),
     Choice(String),
+    ChoiceWithText { choice: String, text: String },
 }
 
 pub struct AnswerArgs<'a> {
@@ -398,9 +399,31 @@ fn not_open(t: &Target, node: &Node, ended: Option<&str>, ask_id: u64) -> CliErr
 
 pub fn answer(args: AnswerArgs<'_>) -> Result<(), CliError> {
     let t = target(&args.run_id, &args.node_id)?;
-    let (answer, choice) = match args.reply {
-        Reply::Text(text) => (Some(text), None),
-        Reply::Choice(c) => (None, Some(c)),
+    let (answer, choice, annotated_choice) = match args.reply {
+        Reply::Text(text) => (Some(text), None, None),
+        Reply::Choice(c) => (None, Some(c), None),
+        Reply::ChoiceWithText { choice, text } => {
+            // The schema-1 reducer rejects events with both fields. Encode a
+            // single text answer so old reducers and workers get the same reply.
+            if !taskfleet_core::reducer::valid_ask_option(&choice) {
+                return Err(CliError::user(
+                    "invalid_choice",
+                    format!("{choice:?} is not a valid question option"),
+                )
+                .with_invalid_value(choice));
+            }
+            if text.trim().is_empty() {
+                return Err(CliError::user(
+                    "invalid_answer",
+                    "--text must be nonblank when supplied with --choice",
+                ));
+            }
+            (
+                Some(format!("Choice: {choice}\n\n{text}")),
+                None,
+                Some(choice),
+            )
+        }
     };
     if let Some(text) = &answer {
         if !taskfleet_core::reducer::valid_ask_text(
@@ -472,7 +495,7 @@ pub fn answer(args: AnswerArgs<'_>) -> Result<(), CliError> {
         return Err(not_open(&t, &node, ended, args.ask_id));
     }
     let open = node.open_ask.as_deref().expect("checked open above");
-    if let Some(c) = &choice {
+    if let Some(c) = choice.as_ref().or(annotated_choice.as_ref()) {
         if !open.options.iter().any(|o| o == c) {
             let err = if open.options.is_empty() {
                 CliError::user(
