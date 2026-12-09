@@ -382,10 +382,35 @@ fn resolve_with(
             capability: profile.capability.as_str().to_string(),
             residency: profile.residency.as_str().to_string(),
             requested_harness: requested.harness_alias.then(|| requested.name.to_string()),
+            model_fallback: None,
             selected,
             fallback,
         }),
     })
+}
+
+/// Resolve the workspace default once, without affecting candidate eligibility.
+/// Retry and resident resume both launch the recorded argv, not current defaults.
+pub fn apply_model_fallback(
+    selection: &mut AgentSelection,
+    raw: &str,
+    provider: &str,
+    model: &str,
+) {
+    selection.model_fallback = Some(raw.into());
+    let candidate = &mut selection.selected;
+    let (value, selectors): (&str, &[&str]) = match candidate.harness.as_str() {
+        "pi" => (raw, &["--model", "--provider", "--models"]),
+        "claude" if matches!(provider, "anthropic" | "claude-bridge") => (model, &["--model"]),
+        _ => return,
+    };
+    let selects_model = candidate.command.iter().skip(1).any(|arg| {
+        let flag = arg.split_once('=').map_or(arg.as_str(), |(name, _)| name);
+        selectors.contains(&flag)
+    });
+    if !selects_model {
+        candidate.command.extend(["--model".into(), value.into()]);
+    }
 }
 
 fn skip_reason(
@@ -460,6 +485,30 @@ mod tests {
     use crate::config::{
         AgentProfile, ProfileCapability, ProfileResidency, ProfileSelectionConfig,
     };
+
+    #[test]
+    fn workspace_default_does_not_replace_a_model_selector_or_cross_harnesses() {
+        for (harness, provider, argv) in [
+            ("pi", "fixture", vec!["--model", "pinned"]),
+            ("pi", "fixture", vec!["--model=pinned"]),
+            ("pi", "fixture", vec!["--models", "pinned*"]),
+            ("pi", "fixture", vec!["--provider=fixture"]),
+            ("claude", "anthropic", vec!["--model", "pinned"]),
+            ("claude", "claude-bridge", vec!["--model=pinned"]),
+            ("claude", "fixture", vec![]),
+        ] {
+            let mut selection = crate::run::spawn::builtin_agent_selection(harness, true);
+            selection
+                .selected
+                .command
+                .extend(argv.into_iter().map(String::from));
+            let expected = selection.selected.clone();
+            let raw = format!("{provider}/workspace-model");
+            apply_model_fallback(&mut selection, &raw, provider, "workspace-model");
+            assert_eq!(selection.selected, expected);
+            assert_eq!(selection.model_fallback.as_deref(), Some(raw.as_str()));
+        }
+    }
 
     fn candidate(harness: &str, executable: &str, telemetry: Option<&str>) -> AgentCandidate {
         AgentCandidate {

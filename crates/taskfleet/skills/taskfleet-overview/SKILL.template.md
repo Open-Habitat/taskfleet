@@ -87,6 +87,10 @@ to satisfy a skill reference.
   `run reattach` restarts a dead one. Agents rarely invoke it directly.
 - **Profile** — a named, user-owned executable definition (harness plus argv)
   in the taskfleet home's `config.toml`, selected with `run create --profile`.
+  A caller that knows the workspace default can pass `--model-fallback
+  <provider/model>` to `run create`. The selected command's model takes
+  precedence, then the compatible workspace default, then the harness's native
+  defaults. See `taskfleet-spawn-spinoff` for the supported model forms.
 - **Report** — the structured terminal document a worker submits to end its
   node. It is usually submitted through `run merge`, not directly.
 

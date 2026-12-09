@@ -100,6 +100,8 @@ pub struct Args<'a> {
     pub harness: Option<String>,
     /// User-owned executable profile requested by `--profile`.
     pub profile: Option<String>,
+    /// Workspace model default supplied explicitly by the creator.
+    pub model_fallback: Option<String>,
     /// Mark the run **interactive** (`--interactive`). Sets the run's how-run
     /// [`Lifecycle`] to [`Lifecycle::Interactive`], recorded on `run.created`, so
     /// the supervisor waits for an explicit `run merge` / `run cancel` and never
@@ -214,10 +216,33 @@ struct SpawnResult {
     agent_pid: i32,
 }
 
+fn parse_model_fallback(raw: &str) -> Result<(&str, &str, &str), CliError> {
+    if let Some((provider, model)) = raw.split_once('/').filter(|(provider, model)| {
+        raw.len() <= 4096
+            && !raw.chars().any(|c| c.is_whitespace() || c.is_control())
+            && raw.split('/').all(|part| !part.is_empty())
+            && !provider.starts_with('-')
+            && !model.starts_with('-')
+    }) {
+        return Ok((raw, provider, model));
+    }
+    Err(CliError::user(
+        "invalid_model_fallback",
+        format!(
+            "--model-fallback must be in provider/model form (at most 4096 bytes); got {raw:?}"
+        ),
+    ))
+}
+
 pub fn run(args: Args<'_>) -> Result<(), CliError> {
     if args.agent_owner == AgentOwner::Caller {
         return super::caller_create::run(&args);
     }
+    let model_fallback = args
+        .model_fallback
+        .as_deref()
+        .map(parse_model_fallback)
+        .transpose()?;
     let title = require_nonempty(&args.title, "title")?;
     // Admission precedes all idempotency paths, including replay repair and
     // reclaim. Never wait for this gate while holding a per-run lock.
@@ -319,9 +344,27 @@ pub fn run(args: Args<'_>) -> Result<(), CliError> {
     // Native launch always has an exact candidate, including the built-in
     // no-profile compatibility path. Record it so retries never re-resolve from
     // current configuration or infer an executable from process names.
-    let recorded_selection = resolution.selection.clone().unwrap_or_else(|| {
+    let mut recorded_selection = resolution.selection.clone().unwrap_or_else(|| {
         spawn::builtin_agent_selection(&harness.name, explicit_interaction == Lifecycle::Autonomous)
     });
+    if let Some((raw, provider, model)) = model_fallback {
+        crate::harness::profile::apply_model_fallback(
+            &mut recorded_selection,
+            raw,
+            provider,
+            model,
+        );
+        // Adding argv must not exceed the durable selection's bounds. Reject
+        // before any materialization, including in dry-run.
+        recorded_selection.validate().map_err(|reason| {
+            CliError::user(
+                "invalid_model_fallback",
+                format!(
+                    "cannot record --model-fallback {raw:?} with the selected command: {reason}"
+                ),
+            )
+        })?;
+    }
     let agent_selection = Some(&recorded_selection);
 
     // Validate the optional completion hook up front (fail fast, before we

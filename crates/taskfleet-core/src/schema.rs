@@ -481,6 +481,9 @@ pub struct AgentSelection {
     /// Legacy harness alias requested at the winning layer, when applicable.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub requested_harness: Option<String>,
+    /// Requested workspace default, even if the selected candidate did not use it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_fallback: Option<String>,
     /// First statically eligible candidate.
     pub selected: SelectedAgentCandidate,
     /// Earlier candidates and their single deterministic skip reasons.
@@ -495,7 +498,7 @@ pub struct SelectedAgentCandidate {
     pub candidate_index: u8,
     /// Selected harness (`pi` or `claude`).
     pub harness: String,
-    /// Exact user-owned argv; never a shell string.
+    /// Exact launch argv, including an applied workspace default; never a shell string.
     pub command: Vec<String>,
     /// Declared telemetry adapter protocol, when configured.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1978,6 +1981,7 @@ mod agent_selection_validation_tests {
             capability: "capable".into(),
             residency: "remote".into(),
             requested_harness: None,
+            model_fallback: None,
             selected: SelectedAgentCandidate {
                 candidate_index: 1,
                 harness: "pi".into(),

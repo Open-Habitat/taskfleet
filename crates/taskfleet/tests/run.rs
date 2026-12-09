@@ -145,6 +145,91 @@ fn profile_resolution_matches_dry_run_persisted_create_and_show() {
 }
 
 #[test]
+fn malformed_workspace_model_default_is_rejected_before_profile_resolution() {
+    let home = TestHome::new();
+    for value in [
+        "",
+        "model",
+        "provider/",
+        "/model",
+        "provider/-model",
+        "provider/two words",
+    ] {
+        let output = bin(&home)
+            .args([
+                "--output",
+                "json",
+                "run",
+                "create",
+                "--kind",
+                "spinoff",
+                "--title",
+                "fallback",
+                "--dry-run",
+                "--model-fallback",
+                value,
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(1));
+        let error: Value = serde_json::from_slice(&output.stderr).unwrap();
+        assert_eq!(
+            error["error"]["code"], "invalid_model_fallback",
+            "{value:?}"
+        );
+    }
+}
+
+#[test]
+fn workspace_model_fallback_is_recorded_and_shown() {
+    let home = TestHome::new();
+    write_profiles(&home);
+    let mut create = bin(&home);
+    create.args([
+        "--output",
+        "json",
+        "run",
+        "create",
+        "--kind",
+        "spinoff",
+        "--title",
+        "fallback",
+        "--model-fallback",
+        "anthropic/fixture-model",
+    ]);
+    let dry = run_ok(create.args(["--dry-run"]));
+    let created = run_ok(bin(&home).args([
+        "--output",
+        "json",
+        "run",
+        "create",
+        "--kind",
+        "spinoff",
+        "--title",
+        "fallback",
+        "--model-fallback",
+        "anthropic/fixture-model",
+    ]));
+    let selection = &created["data"]["selection"];
+    assert_eq!(dry["data"]["selection"], *selection);
+    assert_eq!(selection["model_fallback"], "anthropic/fixture-model");
+    assert_eq!(
+        selection["selected"]["command"],
+        json!(["/bin/sh", "--model", "fixture-model"])
+    );
+    let run_id = created["data"]["run_id"].as_str().unwrap();
+    let shown = run_ok(bin(&home).args(["--output", "json", "run", "show", run_id]));
+    assert_eq!(shown["data"]["manifest"]["selection"], *selection);
+    let text = bin(&home)
+        .args(["run", "show", run_id, "--output", "text"])
+        .output()
+        .unwrap();
+    assert!(text.status.success());
+    assert!(String::from_utf8_lossy(&text.stdout)
+        .contains("model-fallback: anthropic/fixture-model (requested)"));
+}
+
+#[test]
 fn telemetry_requirement_and_support_come_only_from_recorded_policy() {
     let home = TestHome::new();
     write_profiles(&home);

@@ -136,6 +136,7 @@ pub fn builtin_agent_selection(harness: &str, autonomous: bool) -> taskfleet_cor
         capability: "capable".into(),
         residency: "local".into(),
         requested_harness: Some(harness.into()),
+        model_fallback: None,
         selected: taskfleet_core::SelectedAgentCandidate {
             candidate_index: 0,
             harness: harness.into(),

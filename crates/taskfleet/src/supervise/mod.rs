@@ -4834,10 +4834,15 @@ EOF
             capability: "capable".into(),
             residency: "remote".into(),
             requested_harness: None,
+            model_fallback: Some("fixture/retry-model".into()),
             selected: taskfleet_core::SelectedAgentCandidate {
                 candidate_index: 0,
                 harness: "pi".into(),
-                command: vec![worker.display().to_string()],
+                command: vec![
+                    worker.display().to_string(),
+                    "--model".into(),
+                    "fixture/retry-model".into(),
+                ],
                 telemetry: Some("worker-v1".into()),
             },
             fallback: Vec::new(),
@@ -4906,7 +4911,10 @@ EOF
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
         let observed = std::fs::read_to_string(observed).unwrap();
-        let expected_prefix = format!("{}\nn-0001\n3\n7\n--extension\n", manifest.run_id);
+        let expected_prefix = format!(
+            "{}\nn-0001\n3\n9\n--model\nfixture/retry-model\n--extension\n",
+            manifest.run_id
+        );
         assert!(
             observed.starts_with(&expected_prefix),
             "observed={observed:?}"

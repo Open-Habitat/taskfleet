@@ -667,6 +667,9 @@ pub fn run(run_id: &str, spec: &OutputSpec, warnings: &[String]) -> Result<(), C
                         "agent:         candidate {} / {}",
                         selection.selected.candidate_index, selection.selected.harness
                     );
+                    if let Some(model_fallback) = selection.model_fallback.as_deref() {
+                        println!("model-fallback: {model_fallback} (requested)");
+                    }
                     for skipped in &selection.fallback {
                         println!(
                             "skipped:       candidate {} / {} — {}",

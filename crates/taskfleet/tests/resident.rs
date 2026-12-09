@@ -253,8 +253,9 @@ fn flag_value<'a>(argv: &'a [String], flag: &str) -> &'a str {
 #[test]
 fn pi_resident_reports_lands_rebases_and_resumes_the_same_session() {
     let f = Fixture::new("pi");
-    let id = f.create("proto", &[]);
+    let id = f.create("proto", &["--model-fallback", "fixture/vendor/model"]);
     let first = f.argv(0);
+    assert_eq!(flag_value(&first, "--model"), "fixture/vendor/model");
     let session = flag_value(&first, "--session").to_string();
     assert!(first
         .iter()
@@ -362,6 +363,7 @@ fn pi_resident_reports_lands_rebases_and_resumes_the_same_session() {
         "main was rebased into the worker tree"
     );
     let second = f.argv(1);
+    assert_eq!(flag_value(&second, "--model"), "fixture/vendor/model");
     assert_eq!(
         flag_value(&second, "--session"),
         session,
@@ -519,8 +521,12 @@ fn failed_one_shot_pi_run_leaves_no_message_adapter() {
 #[test]
 fn claude_resident_resumes_by_session_id_and_refuses_mid_round_messages() {
     let f = Fixture::new("claude");
-    let id = f.create("review-fix", &[]);
+    let id = f.create(
+        "review-fix",
+        &["--model-fallback", "claude-bridge/fixture-model"],
+    );
     let first = f.argv(0);
+    assert_eq!(flag_value(&first, "--model"), "fixture-model");
     let session = flag_value(&first, "--session-id").to_string();
     assert!(first.iter().any(|a| a == "--print"));
     assert_eq!(f.node(&id)["claude_session_id"], session);
@@ -538,6 +544,7 @@ fn claude_resident_resumes_by_session_id_and_refuses_mid_round_messages() {
     let msg = f.ok(&["run", "message", &id, "check the fix", "--json"]);
     assert_eq!(msg["data"]["resumed"]["rebase"]["state"], "up-to-date");
     let second = f.argv(1);
+    assert_eq!(flag_value(&second, "--model"), "fixture-model");
     assert_eq!(flag_value(&second, "--resume"), session);
     assert!(!second.iter().any(|a| a == "--session-id"));
     assert!(second.iter().any(|a| a == "--settings"));

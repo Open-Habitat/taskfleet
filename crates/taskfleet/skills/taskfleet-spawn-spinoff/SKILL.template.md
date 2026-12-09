@@ -314,6 +314,7 @@ taskfleet run create \
   --task "<self-contained brief>" \
   [--source-branch <branch>] \
   [--profile <name>] \
+  [--model-fallback <provider/model>] \
   [--headless] \
   [--notify <cmd>] \
   [--no-parent] \
@@ -344,6 +345,16 @@ not permission to start unrelated services or implement another supervisor.
   only the real call, with `base_ref_not_found`. An unknown explicit profile
   stops creation; do not replace it or infer defaults from an empty error list.
   Omitting the flag uses the configured default.
+- `--model-fallback <provider/model>` passes a known workspace default to a
+  Taskfleet-owned worker. Never derive it from the creating session's active
+  model. It applies after candidate selection and does not change the selected
+  harness. A profile's `--model` wins (as do Pi's `--provider` or `--models`
+  selectors). Pi receives `provider/model` as-is; Claude receives the model
+  part for `anthropic` and `claude-bridge` only. If omitted or incompatible,
+  native defaults remain in effect when the profile does not select a model.
+  `run show --json` exposes the request in `data.manifest.selection.model_fallback`
+  and the resolved argv in `data.manifest.selection.selected.command`. Retries
+  and resident resumes reuse the recorded command.
 - `--idempotency-key` makes the call safe to repeat after a transient error:
   the same key returns the original run with `idempotent_replay: true`
   instead of spawning twice.

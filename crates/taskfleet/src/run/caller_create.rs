@@ -139,6 +139,7 @@ pub(super) fn run(args: &Args<'_>) -> Result<(), CliError> {
         || args.idempotency_key.is_none()
         || args.prompt_file.is_some()
         || args.profile.is_some()
+        || args.model_fallback.is_some()
         || args.harness.is_some()
         || args.layout.is_some()
         || args.no_hooks
