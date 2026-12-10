@@ -9,12 +9,16 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
-- Set an unattended Pi worker's per-run trust default with `run create --pi-trust-default approve|no-approve` or `TASKFLEET_PI_TRUST_DEFAULT`. The default applies only when the source has no saved decision; an unreadable or invalid store still fails closed. `run show` reports what decided the latest launch.
-
 ### Changed
 
 ### Fixed
 <!-- oss-changelog:unreleased-end -->
+
+## [0.26.0] - 2026-12-10
+
+### Added
+
+- Set an unattended Pi worker's per-run trust default with `run create --pi-trust-default approve|no-approve` or `TASKFLEET_PI_TRUST_DEFAULT`. The default applies only when the source has no saved decision; an unreadable or invalid store still fails closed. `run show` reports what decided the latest launch.
 
 ## [0.25.0] - 2026-12-10
 
