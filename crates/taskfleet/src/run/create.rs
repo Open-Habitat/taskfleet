@@ -102,6 +102,7 @@ pub struct Args<'a> {
     pub profile: Option<String>,
     /// Workspace model default supplied explicitly by the creator.
     pub model_fallback: Option<String>,
+    pub pi_trust_default: Option<taskfleet_core::schema::PiTrustDefault>,
     /// Mark the run **interactive** (`--interactive`). Sets the run's how-run
     /// [`Lifecycle`] to [`Lifecycle::Interactive`], recorded on `run.created`, so
     /// the supervisor waits for an explicit `run merge` / `run cancel` and never
@@ -234,7 +235,10 @@ fn parse_model_fallback(raw: &str) -> Result<(&str, &str, &str), CliError> {
     ))
 }
 
-pub fn run(args: Args<'_>) -> Result<(), CliError> {
+pub fn run(mut args: Args<'_>) -> Result<(), CliError> {
+    if args.pi_trust_default.is_none() {
+        args.pi_trust_default = crate::home::pi_trust_default()?;
+    }
     if args.agent_owner == AgentOwner::Caller {
         return super::caller_create::run(&args);
     }
@@ -875,6 +879,15 @@ pub fn run(args: Args<'_>) -> Result<(), CliError> {
             serde_json::to_value(selection).expect("agent selection serializes"),
         );
     }
+    let pi_trust_agent_dir = args.pi_trust_default.and_then(|_| {
+        crate::harness::pi_trust::configured_agent_dir()?
+            .to_str()
+            .map(str::to_owned)
+    });
+    if let Some(value) = args.pi_trust_default {
+        data.insert("pi_trust_default".into(), json!(value));
+        data.insert("pi_trust_agent_dir".into(), json!(pi_trust_agent_dir));
+    }
     if let Some(v) = args.task.as_deref() {
         data.insert("task".into(), Value::String(v.into()));
     }
@@ -1010,6 +1023,8 @@ pub fn run(args: Args<'_>) -> Result<(), CliError> {
                 && launcher_selection.selected.harness == "pi")
                 .then(|| super::resident::round_marker_path(&root, &run_id, 0)),
             trust_source: materialization_repo.as_deref().map(PathBuf::from),
+            pi_trust_default: args.pi_trust_default,
+            pi_trust_agent_dir,
         },
     )?;
     let agent_override = agent_launcher.path().to_str().ok_or_else(|| {
@@ -1124,6 +1139,7 @@ pub fn run(args: Args<'_>) -> Result<(), CliError> {
         "pi_session_cwd": outcome.pi_session_cwd,
         // The launcher-assigned Claude session, so a resident round can resume it.
         "claude_session_id": agent_launcher.claude_session_id(),
+        "pi_trust": agent_launcher.pi_trust(),
         "attempt": 0,
         "agent_pid": outcome.agent_pid_hint,
         "agent_pid_start_time": jiff::Timestamp::new(

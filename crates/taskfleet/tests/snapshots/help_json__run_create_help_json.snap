@@ -617,6 +617,35 @@ expression: value
         }
       },
       {
+        "name": "pi_trust_default",
+        "long": "pi-trust-default",
+        "long_aliases": [],
+        "short_aliases": [],
+        "help": "Trust default for unattended Pi only when the source has no saved decision (approve or no-approve). Overrides `TASKFLEET_PI_TRUST_DEFAULT`. An unreadable or invalid store still fails closed",
+        "value_names": [
+          "PI_TRUST_DEFAULT"
+        ],
+        "takes_value": true,
+        "multiple": false,
+        "required": false,
+        "is_global": false,
+        "hidden": false,
+        "deprecated": false,
+        "defaults": [],
+        "accepted_values": [],
+        "accepts_file_paths": false,
+        "conflicts_with": [],
+        "requires": [],
+        "required_unless_present": [],
+        "arity": {
+          "min": 1,
+          "max": 1,
+          "repeated": false,
+          "multi_value": false,
+          "require_equals": false
+        }
+      },
+      {
         "name": "profile",
         "long": "profile",
         "long_aliases": [],

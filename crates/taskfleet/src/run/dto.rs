@@ -199,6 +199,8 @@ pub struct ManifestView<'a> {
     pub updated_at: Timestamp,
     pub source_repo: Option<&'a str>,
     pub source_branch: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pi_trust_default: Option<taskfleet_core::schema::PiTrustDefault>,
     pub worktree_root: Option<&'a str>,
     /// The code-harness selected for this run's worker (`claude` | `pi` | …),
     /// recorded at `run create`. `null` for a legacy run created before harness
@@ -233,6 +235,7 @@ impl<'a> From<&'a Manifest> for ManifestView<'a> {
             updated_at: m.updated_at,
             source_repo: m.source_repo.as_deref(),
             source_branch: m.source_branch.as_deref(),
+            pi_trust_default: m.pi_trust_default,
             worktree_root: m.worktree_root.as_deref(),
             harness: m.harness.as_deref(),
             selection: m.agent_selection.as_ref().map_or(
@@ -645,6 +648,8 @@ mod tests {
             notify_cmd: None,
             harness: None,
             agent_selection: None,
+            pi_trust_default: None,
+            pi_trust_agent_dir: None,
             node_count: 0,
             created_by_run_id: None,
             created_by_session: None,

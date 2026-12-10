@@ -12,6 +12,25 @@ use crate::error::CliError;
 
 pub const HOME_ENV: &str = "TASKFLEET_HOME";
 pub const PROFILE_ENV: &str = "TASKFLEET_PROFILE";
+pub const PI_TRUST_DEFAULT_ENV: &str = "TASKFLEET_PI_TRUST_DEFAULT";
+
+pub fn pi_trust_default() -> Result<Option<taskfleet_core::schema::PiTrustDefault>, CliError> {
+    match std::env::var(PI_TRUST_DEFAULT_ENV) {
+        Ok(value) => crate::run::parse_pi_trust_default(&value)
+            .map(Some)
+            .map_err(|why| {
+                CliError::user(
+                    "invalid_pi_trust_default",
+                    format!("invalid {PI_TRUST_DEFAULT_ENV} {value:?}: {why}"),
+                )
+            }),
+        Err(std::env::VarError::NotPresent) => Ok(None),
+        Err(std::env::VarError::NotUnicode(_)) => Err(CliError::user(
+            "invalid_pi_trust_default",
+            format!("{PI_TRUST_DEFAULT_ENV} must be UTF-8"),
+        )),
+    }
+}
 pub const HARNESS_ENV: &str = "TASKFLEET_HARNESS";
 pub const LOG_ENV: &str = "TASKFLEET_LOG";
 

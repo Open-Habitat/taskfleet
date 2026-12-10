@@ -230,6 +230,44 @@ fn workspace_model_fallback_is_recorded_and_shown() {
 }
 
 #[test]
+fn pi_trust_default_is_recorded_with_flag_precedence_and_strict_values() {
+    let home = TestHome::new();
+    let args = [
+        "--json",
+        "run",
+        "create",
+        "--kind",
+        "spinoff",
+        "--title",
+        "Pi trust fixture",
+    ];
+    for (env, flag, expected) in [
+        (None, None, Value::Null),
+        (Some("approve"), None, json!("approve")),
+        (Some("approve"), Some("no-approve"), json!("no-approve")),
+        (Some("invalid"), Some("approve"), json!("approve")),
+    ] {
+        let mut cmd = bin(&home);
+        cmd.env_remove("TASKFLEET_PI_TRUST_DEFAULT").args(args);
+        if let Some(value) = env {
+            cmd.env("TASKFLEET_PI_TRUST_DEFAULT", value);
+        }
+        if let Some(value) = flag {
+            cmd.args(["--pi-trust-default", value]);
+        }
+        let created = run_ok(&mut cmd);
+        let run_id = created["data"]["run_id"].as_str().unwrap();
+        let shown = run_ok(bin(&home).args(["--json", "run", "show", run_id]));
+        assert_eq!(shown["data"]["manifest"]["pi_trust_default"], expected);
+        assert!(shown["data"].get("pi_trust").is_none()); // no materialized Pi worker
+    }
+    let (exit, _) = run_fail(bin(&home).args(args).env("TASKFLEET_PI_TRUST_DEFAULT", ""));
+    assert_eq!(exit, 1);
+    let (exit, _) = run_fail(bin(&home).args(args).args(["--pi-trust-default", "true"]));
+    assert_eq!(exit, 1);
+}
+
+#[test]
 fn telemetry_requirement_and_support_come_only_from_recorded_policy() {
     let home = TestHome::new();
     write_profiles(&home);

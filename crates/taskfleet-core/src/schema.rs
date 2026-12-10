@@ -10,6 +10,64 @@ pub const STATE_SCHEMA_VERSION: u32 = 1;
 /// All state-schema versions this crate can read.
 pub const SUPPORTED_STATE_SCHEMAS: &[u32] = &[1];
 
+/// One-time Pi trust choice, stored as a default or reported as an appended flag.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum PiTrustDefault {
+    /// Load trust-gated project resources.
+    Approve,
+    /// Do not load trust-gated project resources.
+    NoApprove,
+}
+
+impl PiTrustDefault {
+    /// CLI spelling, without the `--` prefix.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Approve => "approve",
+            Self::NoApprove => "no-approve",
+        }
+    }
+}
+
+/// Which layer decided trust at worker launch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PiTrustSource {
+    /// A saved decision for the source checkout or its ancestor.
+    Store,
+    /// An unattended launch with no saved decision used the recorded default.
+    CallerDefault,
+    /// An unattended launch failed closed.
+    Fallback,
+    /// The profile command already contains a trust flag.
+    Profile,
+    /// Taskfleet left the interactive decision to Pi.
+    Interactive,
+}
+
+impl PiTrustSource {
+    /// Human-readable source label.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Store => "store",
+            Self::CallerDefault => "caller default",
+            Self::Fallback => "fallback",
+            Self::Profile => "profile",
+            Self::Interactive => "interactive",
+        }
+    }
+}
+
+/// Observed trust resolution for a Pi attempt, not an input to future launches.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PiTrustDecision {
+    /// Taskfleet's appended flag, if any. None for profile/interactive.
+    pub flag: Option<PiTrustDefault>,
+    /// Winning layer.
+    pub source: PiTrustSource,
+}
+
 /// Crockford base32 alphabet in lowercase (excludes `i`, `l`, `o`, `u`). The
 /// charset for the bare ULID of a [`RunId`].
 const CROCKFORD_LOWER: &[u8] = b"0123456789abcdefghjkmnpqrstvwxyz";
@@ -728,6 +786,13 @@ pub struct Manifest {
     /// re-resolve current configuration.
     #[serde(default)]
     pub agent_selection: Option<AgentSelection>,
+    /// Caller's per-run choice for an unattended Pi launch with no saved decision.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pi_trust_default: Option<PiTrustDefault>,
+    /// Creator's Pi agent directory for launches using the per-run default.
+    /// Absent when it could not be resolved, which disables the default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pi_trust_agent_dir: Option<String>,
     /// Number of nodes created in this run (denormalized counter).
     pub node_count: u32,
     /// Exact owner of the worktree from which this run was created, if any.
@@ -1335,6 +1400,9 @@ pub struct Node {
     /// for runs created before the field existed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub claude_session_id: Option<String>,
+    /// Pi trust resolution at the latest recorded worker launch, not a live store lookup.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pi_trust: Option<PiTrustDecision>,
     /// Round state of a resident worker (ADR 0003); absent for ordinary runs
     /// and before the first round report.
     #[serde(default, skip_serializing_if = "Option::is_none")]

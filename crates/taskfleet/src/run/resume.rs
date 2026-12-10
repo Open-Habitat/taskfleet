@@ -377,6 +377,8 @@ pub(crate) fn resume(
             resume: Some(session),
             round_marker: marker,
             trust_source: Some(repo.clone()),
+            pi_trust_default: manifest.pi_trust_default,
+            pi_trust_agent_dir: manifest.pi_trust_agent_dir.clone(),
         },
     )?;
 
@@ -467,6 +469,7 @@ pub(crate) fn resume(
             .map(|e| e.original_cwd.clone())
             .or(outcome.pi_session_cwd.clone()),
         "claude_session_id": launcher.claude_session_id(),
+        "pi_trust": launcher.pi_trust(),
         "agent_pid": outcome.agent_pid_hint,
         "agent_pid_start_time": Timestamp::new(
             i64::try_from(outcome.agent_start_time).unwrap_or(i64::MAX),

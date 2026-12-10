@@ -30,6 +30,9 @@ struct ShowPayload<'a> {
     #[serde(flatten)]
     summary: crate::run::dto::RunSummary,
     manifest: ManifestView<'a>,
+    /// Effective trust resolution for the default worker's latest launch.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pi_trust: Option<taskfleet_core::schema::PiTrustDecision>,
     counts: Counts,
     attach: super::attach::Attachment,
     /// Per-node last-told activity and freshness. Observational only: every row
@@ -403,6 +406,10 @@ pub fn run(run_id: &str, spec: &OutputSpec, warnings: &[String]) -> Result<(), C
         attach,
         summary,
         manifest: ManifestView::from(&manifest),
+        pi_trust: nodes
+            .iter()
+            .find(|node| node.node_id.as_str() == DEFAULT_NODE_ID)
+            .and_then(|node| node.pi_trust),
         counts,
         telemetry,
         landed: signal.landed,
@@ -680,6 +687,18 @@ pub fn run(run_id: &str, spec: &OutputSpec, warnings: &[String]) -> Result<(), C
                 crate::run::dto::AgentSelectionView::Legacy(value) => {
                     println!("profile:       {value}");
                 }
+            }
+            if let Some(value) = payload.manifest.pi_trust_default {
+                println!("pi-trust-default: {}", value.as_str());
+            }
+            if let Some(trust) = payload.pi_trust {
+                println!(
+                    "pi-trust:      {} ({})",
+                    trust
+                        .flag
+                        .map_or("no flag appended", |value| value.as_str()),
+                    trust.source.as_str()
+                );
             }
             println!("created_at:    {}", payload.manifest.created_at);
             println!("updated_at:    {}", payload.manifest.updated_at);

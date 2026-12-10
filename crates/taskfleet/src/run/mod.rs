@@ -166,6 +166,9 @@ pub enum RunAction {
         /// run and shown by `run show`.
         #[arg(long, value_name = "PROVIDER/MODEL")]
         model_fallback: Option<String>,
+        /// Trust default for unattended Pi only when the source has no saved decision (approve or no-approve). Overrides `TASKFLEET_PI_TRUST_DEFAULT`. An unreadable or invalid store still fails closed.
+        #[arg(long, value_parser = parse_pi_trust_default)]
+        pi_trust_default: Option<taskfleet_core::schema::PiTrustDefault>,
         /// Mark this run **interactive** (human-driven). The supervisor then
         /// never auto-terminalizes or auto-tears-down from a dead pid or a worker
         /// exit — it waits for an explicit `run merge` (→ teardown) or `run
@@ -747,6 +750,17 @@ pub enum SessionAction {
     },
 }
 
+pub(crate) fn parse_pi_trust_default(
+    raw: &str,
+) -> Result<taskfleet_core::schema::PiTrustDefault, String> {
+    use taskfleet_core::schema::PiTrustDefault::{Approve, NoApprove};
+    match raw {
+        "approve" => Ok(Approve),
+        "no-approve" => Ok(NoApprove),
+        _ => Err("expected approve or no-approve".into()),
+    }
+}
+
 pub fn dispatch(action: RunAction, spec: &OutputSpec, warnings: &[String]) -> Result<(), CliError> {
     match action {
         RunAction::Create {
@@ -776,9 +790,11 @@ pub fn dispatch(action: RunAction, spec: &OutputSpec, warnings: &[String]) -> Re
             idempotency_key,
             dry_run,
             skip_materialize,
+            pi_trust_default,
         } => create::run(create::Args {
             agent_owner: agent_owner.into(),
             skip_materialize,
+            pi_trust_default,
             kind: kind.into(),
             title,
             source_repo,

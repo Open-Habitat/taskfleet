@@ -572,6 +572,8 @@ fn reduce_run_created(paths: &RunPaths, ev: &Event) -> Result<Vec<ProjectionOp>>
             .map(str::to_string),
         harness: d.get("harness").and_then(Value::as_str).map(str::to_string),
         agent_selection,
+        pi_trust_default: optional_value(&events_path, ev, d, "pi_trust_default")?,
+        pi_trust_agent_dir: optional_value(&events_path, ev, d, "pi_trust_agent_dir")?,
         node_count: 0,
         created_by_run_id: opt_run_id(&events_path, ev, d, "created_by_run_id")?,
         created_by_session: serde_json::from_value(
@@ -850,6 +852,23 @@ fn resident_policy_from_data(
     Ok(Some(policy))
 }
 
+fn optional_value<T: serde::de::DeserializeOwned>(
+    events_path: &Path,
+    ev: &Event,
+    d: &Value,
+    field: &str,
+) -> Result<Option<T>> {
+    d.get(field)
+        .filter(|value| !value.is_null())
+        .map(|value| {
+            serde_json::from_value(value.clone()).map_err(|e| Error::CorruptEventLog {
+                path: events_path.to_path_buf(),
+                reason: format!("event seq={} invalid `{field}`: {e}", ev.seq),
+            })
+        })
+        .transpose()
+}
+
 /// Parse an optional launcher-assigned Claude session id (lowercase UUID).
 fn claude_session_from_data(events_path: &Path, ev: &Event, d: &Value) -> Result<Option<String>> {
     let Some(raw) = d.get("claude_session_id").filter(|v| !v.is_null()) else {
@@ -941,6 +960,7 @@ fn reduce_node_created(paths: &RunPaths, ev: &Event) -> Result<Vec<ProjectionOp>
         open_ask: None,
         last_ask: None,
         claude_session_id: claude_session_from_data(&events_path, ev, d)?,
+        pi_trust: optional_value(&events_path, ev, d, "pi_trust")?,
         resident: None,
     };
     let mut ops = vec![ProjectionOp::Node(n)];
@@ -1218,6 +1238,7 @@ fn reduce_node_retry(paths: &RunPaths, ev: &Event) -> Result<Vec<ProjectionOp>> 
     n.tmux_identity = tmux_identity_from_data(d).map(Box::new);
     n.evidence = worker_evidence_from_spawn_data(&events_path, ev, d)?;
     n.claude_session_id = claude_session_from_data(&events_path, ev, d)?;
+    n.pi_trust = optional_value(&events_path, ev, d, "pi_trust")?;
     n.retained_display = None;
     n.retention_unavailable = None;
     n.agent_pid = optional_i32(d, "agent_pid", &events_path, ev)?;
@@ -2288,6 +2309,7 @@ fn reduce_node_resumed(paths: &RunPaths, ev: &Event) -> Result<Vec<ProjectionOp>
     }
     n.evidence = evidence;
     n.claude_session_id = claude_session_id;
+    n.pi_trust = optional_value(&events_path, ev, d, "pi_trust")?;
     n.agent_pid = optional_i32(d, "agent_pid", &events_path, ev)?;
     n.agent_pid_start_time = optional_ts(d, "agent_pid_start_time", &events_path, ev)?;
     n.agent_pid_start_identity = start_identity_from_data(d);

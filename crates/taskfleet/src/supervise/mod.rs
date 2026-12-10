@@ -2569,6 +2569,7 @@ fn reconcile_agent_retries(
             "pi_session_id": spawn.pi_session_id,
             "pi_session_path": spawn.pi_session_path,
             "pi_session_cwd": spawn.pi_session_cwd,
+            "pi_trust": spawn.pi_trust,
             "agent_pid": spawn.agent_pid,
             "agent_pid_start_time": spawn.agent_pid_start_time,
             "agent_pid_start_identity": spawn.agent_pid_start_identity,
@@ -2708,6 +2709,7 @@ struct RespawnOutcome {
     pi_session_id: Option<String>,
     pi_session_path: Option<String>,
     pi_session_cwd: Option<String>,
+    pi_trust: Option<taskfleet_core::schema::PiTrustDecision>,
     agent_pid: i64,
     agent_pid_start_time: Option<Timestamp>,
     agent_pid_start_identity: String,
@@ -2782,6 +2784,8 @@ fn respawn_agent(
         attempt,
         &crate::run::spawn::LaunchOptions {
             trust_source: source_repo.map(std::path::Path::to_path_buf),
+            pi_trust_default: manifest.pi_trust_default,
+            pi_trust_agent_dir: manifest.pi_trust_agent_dir.clone(),
             ..Default::default()
         },
     )?;
@@ -2842,6 +2846,7 @@ fn respawn_agent(
         pi_session_id: outcome.pi_session_id.clone(),
         pi_session_path: outcome.pi_session_path.clone(),
         pi_session_cwd: outcome.pi_session_cwd.clone(),
+        pi_trust: agent_launcher.pi_trust(),
         agent_pid: outcome.agent_pid_hint,
         agent_pid_start_time: Timestamp::new(
             i64::try_from(outcome.agent_start_time).unwrap_or(i64::MAX),
@@ -3879,6 +3884,7 @@ mod tests {
             open_ask: None,
             last_ask: None,
             claude_session_id: None,
+            pi_trust: None,
             resident: None,
         }
     }
@@ -4871,21 +4877,23 @@ EOF
         perms.set_mode(0o700);
         std::fs::set_permissions(&self_exe, perms).unwrap();
         let _self_exe = EnvGuard::set("TASKFLEET_TEST_SELF_EXE", self_exe.to_str().unwrap());
-        // The retry inherits Pi's trust decision for the recorded source
-        // checkout, read from a fixture store rather than the developer's.
+        // Retry uses the recorded default and agent directory, not the
+        // supervisor's ambient store, which intentionally has a denial.
+        use taskfleet_core::schema::{PiTrustDefault, PiTrustSource};
         let pi_agent = tmp.path().join("pi-agent");
         std::fs::create_dir_all(&pi_agent).unwrap();
-        let source = std::path::PathBuf::from(manifest.source_repo.clone().unwrap())
-            .canonicalize()
-            .unwrap();
-        std::fs::write(
-            pi_agent.join("trust.json"),
-            serde_json::json!({ source.to_str().unwrap(): true }).to_string(),
-        )
-        .unwrap();
-        let _pi_agent = EnvGuard::set("PI_CODING_AGENT_DIR", pi_agent.to_str().unwrap());
+        manifest.pi_trust_default = Some(PiTrustDefault::Approve);
+        manifest.pi_trust_agent_dir = Some(pi_agent.to_str().unwrap().into());
+        let ambient = tmp.path().join("ambient-pi-agent");
+        std::fs::create_dir_all(&ambient).unwrap();
+        std::fs::write(ambient.join("trust.json"), r#"{"/":false}"#).unwrap();
+        let _pi_agent = EnvGuard::set("PI_CODING_AGENT_DIR", ambient.to_str().unwrap());
 
         let spawned = respawn_agent(&paths, &node, &manifest, 3).unwrap();
+        assert_eq!(
+            spawned.pi_trust.unwrap().source,
+            PiTrustSource::CallerDefault
+        );
         let _agent = AgentPidGuard(spawned.agent_pid);
 
         // Deterministically hold the writer after a partial record exists. The

@@ -345,6 +345,8 @@ mod tests {
             notify_cmd: None,
             harness: Some("pi".into()),
             agent_selection: None,
+            pi_trust_default: None,
+            pi_trust_agent_dir: None,
             node_count: 1,
             created_by_run_id: None,
             created_by_session: None,
@@ -392,6 +394,7 @@ mod tests {
             open_ask: None,
             last_ask: None,
             claude_session_id: None,
+            pi_trust: None,
             resident: None,
         }
     }

@@ -83,7 +83,7 @@ pub(crate) fn service(unit: &str, kind: &str) -> Result<Command, CliError> {
         "--property=TimeoutStopSec=10",
         // Also remove a stale value from the shared manager's environment, not
         // merely the creating process. Workers have their own launcher guard.
-        "--property=UnsetEnvironment=TASKFLEET_CREATOR_SESSION",
+        "--property=UnsetEnvironment=TASKFLEET_CREATOR_SESSION TASKFLEET_PI_TRUST_DEFAULT",
     ]);
     for (key, value) in std::env::vars_os() {
         // The new service has its own identity and readiness endpoint.
@@ -97,6 +97,7 @@ pub(crate) fn service(unit: &str, kind: &str) -> Result<Command, CliError> {
                     | "TASKFLEET_READINESS_FD"
                     | "TASKFLEET_READINESS_FILE"
                     | "TASKFLEET_CREATOR_SESSION"
+                    | crate::home::PI_TRUST_DEFAULT_ENV
             )
         ) {
             continue;

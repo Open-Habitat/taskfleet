@@ -9,11 +9,12 @@ import time
 
 args = sys.argv[1:]
 assert "--user" in args and "--collect" in args, "must use a collected USER service"
-assert "--property=UnsetEnvironment=TASKFLEET_CREATOR_SESSION" in args
-assert not any(a.startswith("--setenv=TASKFLEET_CREATOR_SESSION=") for a in args)
+assert "--property=UnsetEnvironment=TASKFLEET_CREATOR_SESSION TASKFLEET_PI_TRUST_DEFAULT" in args
+assert not any(a.startswith(("--setenv=TASKFLEET_CREATOR_SESSION=", "--setenv=TASKFLEET_PI_TRUST_DEFAULT=")) for a in args)
 env = os.environ.copy()
 # A user manager can retain values unrelated to the current caller.
 env["TASKFLEET_CREATOR_SESSION"] = "pi:aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+env["TASKFLEET_PI_TRUST_DEFAULT"] = "approve"
 unset = []
 log = os.devnull
 assert "notify" not in args or "--property=ExitType=cgroup" in args, "notify hooks must survive main PID exit"

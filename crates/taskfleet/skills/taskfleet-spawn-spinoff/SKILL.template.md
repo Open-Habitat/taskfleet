@@ -317,6 +317,7 @@ taskfleet run create \
   [--source-branch <branch>] \
   [--profile <name>] \
   [--model-fallback <provider/model>] \
+  [--pi-trust-default no-approve] \
   [--headless] \
   [--notify <cmd>] \
   [--no-parent] \
@@ -357,6 +358,16 @@ not permission to start unrelated services or implement another supervisor.
   `run show --json` exposes the request in `data.manifest.selection.model_fallback`
   and the resolved argv in `data.manifest.selection.selected.command`. Retries
   and resident resumes reuse the recorded command.
+- `--pi-trust-default <approve|no-approve>` overrides the environment default
+  `TASKFLEET_PI_TRUST_DEFAULT`. Use `approve` only for sources you intend to
+  trust with Pi's project-local resources. Taskfleet records the choice for
+  unattended Pi launches, including retries and resident rounds. A profile
+  trust flag wins, followed by saved trust for the source checkout or, for
+  an undecided linked worktree, its main checkout. These launches keep the
+  creator's Pi agent directory so they consult the same store across rounds.
+  If the store cannot be read or parsed, Taskfleet does not apply the default. In
+  `run show --json`, `data.manifest.pi_trust_default` is the recorded request
+  and `data.pi_trust` describes the latest recorded launch, not the current store.
 - `--idempotency-key` makes the call safe to repeat after a transient error:
   the same key returns the original run with `idempotent_replay: true`
   instead of spawning twice.

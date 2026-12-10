@@ -11,15 +11,15 @@
 //! `--no-approve`, carrying the decision the person already made for the run's
 //! source checkout: Pi's nearest trust-store entry for that path, read with
 //! Pi's semantics (`ProjectTrustStore.get`). Nothing is written to the store,
-//! so removed worktrees leave no entries behind, and the worker is never
-//! trusted beyond what the person gave the same repository. A source with no
-//! decision, an unreadable or invalid store, or an unknown source resolves to
-//! `--no-approve` for an autonomous worker (nobody can answer the prompt) and
-//! to no flag for an interactive one, whose person answers Pi's prompt
-//! themselves. A trust flag already in the profile argv is the operator's
-//! explicit choice and stands.
+//! so removed worktrees leave no entries behind. An autonomous worker may
+//! use a recorded caller default only when the source has no saved decision.
+//! With no default, or if the store or source cannot be judged, unattended
+//! workers get `--no-approve`. Interactive workers still get no flag in those
+//! cases. A trust flag already in the profile argv stays in force.
 
 use std::path::{Component, Path, PathBuf};
+
+use taskfleet_core::schema::{PiTrustDecision, PiTrustDefault, PiTrustSource};
 
 /// Pi's trust-override words (Pi's `cli/args.js`).
 const TRUST_FLAGS: &[&str] = &["--approve", "-a", "--no-approve", "-na"];
@@ -35,8 +35,10 @@ pub enum PiTrust {
     /// The source checkout is not trusted, or the decision cannot be made for
     /// an unattended worker: `--no-approve`.
     NoApprove(NoApproveReason),
-    /// No flag: the profile argv already chooses, or an interactive worker's
-    /// person answers Pi's own prompt.
+    CallerDefault(PiTrustDefault),
+    /// No appended flag: the profile argv already chooses.
+    Profile,
+    /// No appended flag: keep Pi's interactive behavior.
     Unchanged,
 }
 
@@ -58,8 +60,27 @@ impl PiTrust {
         match self {
             Self::Approve => Some("--approve"),
             Self::NoApprove(_) => Some("--no-approve"),
-            Self::Unchanged => None,
+            Self::CallerDefault(value) => Some(match value {
+                PiTrustDefault::Approve => "--approve",
+                PiTrustDefault::NoApprove => "--no-approve",
+            }),
+            Self::Profile | Self::Unchanged => None,
         }
+    }
+
+    /// What to record for this attempt; never used to resolve future launches.
+    pub fn decision(self) -> PiTrustDecision {
+        use PiTrustDefault::{Approve, NoApprove};
+        use PiTrustSource::{CallerDefault, Fallback, Interactive, Profile, Store};
+        let (flag, source) = match self {
+            Self::Approve => (Some(Approve), Store),
+            Self::NoApprove(NoApproveReason::Distrusted) => (Some(NoApprove), Store),
+            Self::NoApprove(_) => (Some(NoApprove), Fallback),
+            Self::CallerDefault(value) => (Some(value), CallerDefault),
+            Self::Profile => (None, Profile),
+            Self::Unchanged => (None, Interactive),
+        };
+        PiTrustDecision { flag, source }
     }
 
     /// A short, path-free description for the generated launcher's comment.
@@ -76,53 +97,117 @@ impl PiTrust {
             Self::NoApprove(NoApproveReason::Unjudgeable) => {
                 "no-approve: Pi's trust store or the source checkout cannot be judged"
             }
-            Self::Unchanged => "unchanged",
+            Self::CallerDefault(PiTrustDefault::Approve) => "approve: caller default",
+            Self::CallerDefault(PiTrustDefault::NoApprove) => "no-approve: caller default",
+            Self::Profile => "unchanged: profile already chooses",
+            Self::Unchanged => "unchanged: interactive worker",
         }
     }
 }
 
-/// Resolve the trust flag for a Pi worker from the process environment.
+/// Resolve Pi trust at launch. An unattended run with a caller default uses
+/// its creator's recorded agent directory, not the current launcher environment.
 ///
 /// `command` is the selected candidate argv (its first word is the program),
 /// `source` the run's recorded source checkout, `autonomous` whether nobody
 /// is expected to answer the worker's terminal.
 #[must_use]
-pub fn resolve(command: &[String], source: Option<&Path>, autonomous: bool) -> PiTrust {
-    let home = std::env::var_os("HOME").map(PathBuf::from);
-    let agent_dir = std::env::var_os("PI_CODING_AGENT_DIR").map(PathBuf::from);
-    resolve_with(
-        command,
-        source,
-        autonomous,
-        home.as_deref(),
-        agent_dir.as_deref(),
-    )
-}
-
-/// [`resolve`] with the environment passed explicitly (for tests).
-#[must_use]
-pub fn resolve_with(
+pub fn resolve(
     command: &[String],
     source: Option<&Path>,
     autonomous: bool,
+    caller_default: Option<PiTrustDefault>,
+    recorded_agent_dir: Option<&Path>,
+) -> PiTrust {
+    let inherited;
+    let agent_dir = if autonomous && caller_default.is_some() {
+        recorded_agent_dir.filter(|p| p.is_absolute())
+    } else {
+        inherited = configured_agent_dir();
+        inherited.as_deref()
+    };
+    resolve_inner(
+        command,
+        source,
+        autonomous,
+        caller_default,
+        agent_dir,
+        main_checkout,
+    )
+}
+
+/// Resolve the creator's agent directory without opening its store.
+pub fn configured_agent_dir() -> Option<PathBuf> {
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let agent_dir = std::env::var_os("PI_CODING_AGENT_DIR").map(PathBuf::from);
+    agent_dir_path(home.as_deref(), agent_dir.as_deref())
+}
+
+fn main_checkout(source: &Path) -> Result<Option<PathBuf>, ()> {
+    let git = crate::git::repo::Git::with_bin(crate::supervise::cleanup::git_bin());
+    let main = git
+        .worktree_registrations(source.to_str().ok_or(())?)
+        .ok_or(())?;
+    let path = PathBuf::from(&main.first().ok_or(())?.path);
+    // The first entry is Git's main checkout (or the bare origin).
+    let main = std::fs::canonicalize(path).map_err(|_| ())?;
+    let source = std::fs::canonicalize(source).map_err(|_| ())?;
+    Ok((source != main).then_some(main))
+}
+
+/// [`resolve`] with the environment passed explicitly (for tests).
+#[cfg(test)]
+fn resolve_with(
+    command: &[String],
+    source: Option<&Path>,
+    autonomous: bool,
+    caller_default: Option<PiTrustDefault>,
     home: Option<&Path>,
     agent_dir_env: Option<&Path>,
+) -> PiTrust {
+    resolve_inner(
+        command,
+        source,
+        autonomous,
+        caller_default,
+        agent_dir_path(home, agent_dir_env).as_deref(),
+        |_| Ok(None),
+    )
+}
+
+fn resolve_inner(
+    command: &[String],
+    source: Option<&Path>,
+    autonomous: bool,
+    caller_default: Option<PiTrustDefault>,
+    agent_dir: Option<&Path>,
+    main_checkout: impl FnOnce(&Path) -> Result<Option<PathBuf>, ()>,
 ) -> PiTrust {
     if command
         .iter()
         .skip(1)
         .any(|arg| TRUST_FLAGS.contains(&arg.as_str()))
     {
-        return PiTrust::Unchanged;
+        return PiTrust::Profile;
     }
     let decision = source.ok_or(()).and_then(|source| {
-        let store = trust_store_path(home, agent_dir_env).ok_or(())?;
-        nearest_decision(&store, source)
+        let store = agent_dir.ok_or(())?.join("trust.json");
+        let with_default = autonomous && caller_default.is_some();
+        let decision = nearest_decision(&store, source, with_default)?;
+        if decision.is_none() && with_default {
+            if let Some(main) = main_checkout(source)? {
+                return nearest_decision(&store, &main, true);
+            }
+        }
+        Ok(decision)
     });
     match decision {
         Ok(Some(true)) => PiTrust::Approve,
         Ok(Some(false)) => PiTrust::NoApprove(NoApproveReason::Distrusted),
-        Ok(None) if autonomous => PiTrust::NoApprove(NoApproveReason::Undecided),
+        Ok(None) if autonomous => caller_default.map_or(
+            PiTrust::NoApprove(NoApproveReason::Undecided),
+            PiTrust::CallerDefault,
+        ),
         Err(()) if autonomous => PiTrust::NoApprove(NoApproveReason::Unjudgeable),
         Ok(None) | Err(()) => PiTrust::Unchanged,
     }
@@ -132,7 +217,7 @@ pub fn resolve_with(
 /// `file://` forms) or `~/.pi/agent`, plus `trust.json`. Pi resolves a
 /// relative agent directory against its own cwd, the worker's worktree, which
 /// is not known here, so a relative one is not judged.
-fn trust_store_path(home: Option<&Path>, agent_dir_env: Option<&Path>) -> Option<PathBuf> {
+fn agent_dir_path(home: Option<&Path>, agent_dir_env: Option<&Path>) -> Option<PathBuf> {
     let home = home.filter(|h| h.is_absolute());
     let dir = match agent_dir_env.filter(|d| !d.as_os_str().is_empty()) {
         None => home?.join(".pi").join("agent"),
@@ -154,7 +239,7 @@ fn trust_store_path(home: Option<&Path>, agent_dir_env: Option<&Path>) -> Option
             }
         }
     };
-    dir.is_absolute().then(|| dir.join("trust.json"))
+    dir.is_absolute().then_some(dir)
 }
 
 /// Pi's nearest trust entry for `source`: `Ok(Some(decision))`, `Ok(None)`
@@ -162,10 +247,18 @@ fn trust_store_path(home: Option<&Path>, agent_dir_env: Option<&Path>) -> Option
 /// store or the path cannot be judged. Pi compares canonical paths against
 /// its keys resolved as absolute paths; a `null` value means "no decision" and
 /// the walk continues to the parent.
-fn nearest_decision(store: &Path, source: &Path) -> Result<Option<bool>, ()> {
+fn nearest_decision(store: &Path, source: &Path, strict: bool) -> Result<Option<bool>, ()> {
     let canonical = std::fs::canonicalize(source).map_err(|_| ())?;
     let bytes = match std::fs::metadata(store) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            // A dangling store symlink is not evidence that the store is empty.
+            if strict
+                && !matches!(std::fs::symlink_metadata(store), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+            {
+                return Err(());
+            }
+            return Ok(None);
+        }
         Err(_) => return Err(()),
         Ok(meta) if !meta.is_file() || meta.len() > MAX_STORE_BYTES => return Err(()),
         Ok(_) => std::fs::read(store).map_err(|_| ())?,
@@ -184,8 +277,14 @@ fn nearest_decision(store: &Path, source: &Path) -> Result<Option<bool>, ()> {
         };
         // Pi resolves a relative key against its cwd; such a key cannot be
         // compared here and could only name a path relative to the worktree.
-        if let (Some(decision), Some(key)) = (decision, lexical_absolute(Path::new(key))) {
-            entries.push((key, decision));
+        if let Some(decision) = decision {
+            match lexical_absolute(Path::new(key)) {
+                Some(key) => entries.push((key, decision)),
+                // Pi doesn't write relative keys; without knowing its cwd here,
+                // don't let a caller default treat them as absence of policy.
+                None if strict => return Err(()),
+                None => (),
+            }
         }
     }
     let mut dir = Some(canonical.as_path());
@@ -250,7 +349,23 @@ mod tests {
     }
 
     fn run(f: &Fixture, command: &[String], autonomous: bool) -> PiTrust {
-        resolve_with(command, Some(&f.repo), autonomous, Some(&f.home), None)
+        with_default(f, command, autonomous, None)
+    }
+
+    fn with_default(
+        f: &Fixture,
+        command: &[String],
+        autonomous: bool,
+        value: Option<PiTrustDefault>,
+    ) -> PiTrust {
+        resolve_with(
+            command,
+            Some(&f.repo),
+            autonomous,
+            value,
+            Some(&f.home),
+            None,
+        )
     }
 
     #[test]
@@ -296,11 +411,113 @@ mod tests {
     }
 
     #[test]
+    fn caller_default_only_applies_when_autonomous_and_undecided() {
+        use PiTrustDefault::{Approve, NoApprove};
+        for store in [None, Some("{}"), Some(r#"{"$HOME/src/project": null}"#)] {
+            let f = fixture(store);
+            for value in [Approve, NoApprove] {
+                assert_eq!(
+                    with_default(&f, &pi(), true, Some(value)),
+                    PiTrust::CallerDefault(value)
+                );
+                assert_eq!(
+                    with_default(&f, &pi(), false, Some(value)),
+                    PiTrust::Unchanged
+                );
+            }
+        }
+        let f = fixture(Some(r#"{"$HOME/src": false, "$HOME/src/project": true}"#));
+        assert_eq!(
+            with_default(&f, &pi(), true, Some(NoApprove)),
+            PiTrust::Approve
+        );
+        assert_eq!(
+            with_default(&f, &pi(), false, Some(NoApprove)),
+            PiTrust::Approve
+        );
+        let f = fixture(Some(r#"{"$HOME/src": true, "$HOME/src/project": false}"#));
+        assert_eq!(
+            with_default(&f, &pi(), true, Some(Approve)),
+            PiTrust::NoApprove(NoApproveReason::Distrusted)
+        );
+    }
+
+    #[test]
+    fn linked_source_checks_main_checkout_before_using_default() {
+        let f = fixture(None);
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .current_dir(&f.repo)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "{args:?}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        git(&["init"]);
+        git(&[
+            "-c",
+            "user.name=Fixture",
+            "-c",
+            "user.email=fixture@example.invalid",
+            "commit",
+            "--allow-empty",
+            "-m",
+            "base",
+        ]);
+        let linked = f.home.join("linked");
+        git(&[
+            "worktree",
+            "add",
+            "--detach",
+            linked.to_str().unwrap(),
+            "HEAD",
+        ]);
+        let agent = f.home.join(".pi/agent");
+        let decide = || {
+            resolve(
+                &pi(),
+                Some(&linked),
+                true,
+                Some(PiTrustDefault::Approve),
+                Some(&agent),
+            )
+        };
+        assert_eq!(decide(), PiTrust::CallerDefault(PiTrustDefault::Approve));
+        std::fs::write(
+            agent.join("trust.json"),
+            serde_json::json!({f.repo.to_str().unwrap(): false}).to_string(),
+        )
+        .unwrap();
+        assert_eq!(decide(), PiTrust::NoApprove(NoApproveReason::Distrusted));
+        std::fs::write(
+            agent.join("trust.json"),
+            serde_json::json!({f.repo.to_str().unwrap(): false, linked.to_str().unwrap(): true})
+                .to_string(),
+        )
+        .unwrap();
+        assert_eq!(decide(), PiTrust::Approve);
+    }
+
+    #[test]
+    fn non_file_store_fails_closed_even_with_approve_default() {
+        let f = fixture(None);
+        std::fs::create_dir(f.home.join(".pi/agent/trust.json")).unwrap();
+        assert_eq!(
+            with_default(&f, &pi(), true, Some(PiTrustDefault::Approve)),
+            PiTrust::NoApprove(NoApproveReason::Unjudgeable)
+        );
+    }
+
+    #[test]
     fn unjudgeable_store_never_approves() {
         for store in ["not json", "[]", r#"{"/x": "yes"}"#] {
             let f = fixture(Some(store));
             assert_eq!(
-                run(&f, &pi(), true),
+                with_default(&f, &pi(), true, Some(PiTrustDefault::Approve)),
                 PiTrust::NoApprove(NoApproveReason::Unjudgeable),
                 "{store}"
             );
@@ -308,11 +525,14 @@ mod tests {
         }
         let f = fixture(Some(r#"{"$HOME/src": true}"#));
         assert_eq!(
-            resolve_with(&pi(), None, true, Some(&f.home), None),
-            PiTrust::NoApprove(NoApproveReason::Unjudgeable)
-        );
-        assert_eq!(
-            resolve_with(&pi(), Some(&f.repo), true, None, None),
+            resolve_with(
+                &pi(),
+                None,
+                true,
+                Some(PiTrustDefault::Approve),
+                Some(&f.home),
+                None
+            ),
             PiTrust::NoApprove(NoApproveReason::Unjudgeable)
         );
         assert_eq!(
@@ -320,6 +540,18 @@ mod tests {
                 &pi(),
                 Some(&f.repo),
                 true,
+                Some(PiTrustDefault::Approve),
+                None,
+                None
+            ),
+            PiTrust::NoApprove(NoApproveReason::Unjudgeable)
+        );
+        assert_eq!(
+            resolve_with(
+                &pi(),
+                Some(&f.repo),
+                true,
+                Some(PiTrustDefault::Approve),
                 Some(&f.home),
                 Some(Path::new("rel"))
             ),
@@ -347,6 +579,7 @@ mod tests {
                     &pi(),
                     Some(&f.repo),
                     true,
+                    None,
                     Some(&f.home),
                     Some(Path::new(&env))
                 ),
@@ -361,7 +594,11 @@ mod tests {
         let f = fixture(Some(r#"{"$HOME/src/project": true}"#));
         for flag in TRUST_FLAGS {
             let command = vec!["pi".to_string(), (*flag).to_string()];
-            assert_eq!(run(&f, &command, true), PiTrust::Unchanged, "{flag}");
+            assert_eq!(
+                with_default(&f, &command, true, Some(PiTrustDefault::Approve)),
+                PiTrust::Profile,
+                "{flag}"
+            );
         }
     }
 
@@ -372,7 +609,7 @@ mod tests {
         let link = f.home.join("link");
         std::os::unix::fs::symlink(&f.repo, &link).unwrap();
         assert_eq!(
-            resolve_with(&pi(), Some(&link), true, Some(&f.home), None),
+            resolve_with(&pi(), Some(&link), true, None, Some(&f.home), None),
             PiTrust::Approve
         );
     }

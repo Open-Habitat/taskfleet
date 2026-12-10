@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
 
-use serde_json::Value;
+use serde_json::{json, Value};
 use tempfile::TempDir;
 
 mod common;
@@ -74,6 +74,8 @@ impl Fixture {
         command
             .env("TASKFLEET_HOME", self.home.path())
             .env("HOME", self.home.path())
+            .env_remove("PI_CODING_AGENT_DIR")
+            .env_remove("TASKFLEET_PI_TRUST_DEFAULT")
             .env_remove("TASKFLEET_CREATOR_SESSION");
         self.tools
             .configure(&mut command, &self.worktree, "headless");
@@ -253,8 +255,23 @@ fn flag_value<'a>(argv: &'a [String], flag: &str) -> &'a str {
 #[test]
 fn pi_resident_reports_lands_rebases_and_resumes_the_same_session() {
     let f = Fixture::new("pi");
-    let id = f.create("proto", &["--model-fallback", "fixture/vendor/model"]);
+    let id = f.create(
+        "proto",
+        &[
+            "--model-fallback",
+            "fixture/vendor/model",
+            "--pi-trust-default",
+            "approve",
+        ],
+    );
     let first = f.argv(0);
+    assert!(first.iter().any(|arg| arg == "--approve"));
+    let shown = f.show(&id);
+    assert_eq!(shown["manifest"]["pi_trust_default"], "approve");
+    assert_eq!(
+        shown["pi_trust"],
+        json!({"flag":"approve", "source":"caller_default"})
+    );
     assert_eq!(flag_value(&first, "--model"), "fixture/vendor/model");
     let session = flag_value(&first, "--session").to_string();
     assert!(first
@@ -363,6 +380,10 @@ fn pi_resident_reports_lands_rebases_and_resumes_the_same_session() {
         "main was rebased into the worker tree"
     );
     let second = f.argv(1);
+    assert!(
+        second.iter().any(|arg| arg == "--approve"),
+        "reuse recorded default without the create flag"
+    );
     assert_eq!(flag_value(&second, "--model"), "fixture/vendor/model");
     assert_eq!(
         flag_value(&second, "--session"),
@@ -395,10 +416,37 @@ fn pi_resident_reports_lands_rebases_and_resumes_the_same_session() {
     let busy = f.fail(&["run", "land", "proto", "--wait-exit", "0s", "--json"]);
     assert_eq!(busy["error"]["code"], "worker_running");
 
-    // Finish: the parent merges the final round; the run ends and tears down.
     f.report_round(&id, "round two");
     f.end_attempt(1, 0);
     f.wait_exit_recorded(&id, 1);
+
+    // A saved denial wins on the next launch, without changing the recorded default.
+    let store_dir = f.home.path().join(".pi/agent");
+    std::fs::create_dir_all(&store_dir).unwrap();
+    let source = f.tools.repo_path().canonicalize().unwrap();
+    std::fs::write(
+        store_dir.join("trust.json"),
+        json!({source.to_str().unwrap(): false}).to_string(),
+    )
+    .unwrap();
+    assert_eq!(
+        f.show(&id)["pi_trust"]["source"],
+        "caller_default",
+        "show describes the last launch, not a fresh lookup"
+    );
+    f.ok(&["run", "message", "proto", "Round three", "--json"]);
+    let third = f.argv(2);
+    assert!(third.iter().any(|arg| arg == "--no-approve"));
+    assert!(!third.iter().any(|arg| arg == "--approve"));
+    assert_eq!(
+        f.show(&id)["pi_trust"],
+        json!({"flag":"no-approve", "source":"store"})
+    );
+
+    // Finish: the parent merges the final round; the run ends and tears down.
+    f.report_round(&id, "round three");
+    f.end_attempt(2, 0);
+    f.wait_exit_recorded(&id, 2);
     let merged = f.ok(&["run", "merge", "proto", "--json"]);
     assert_eq!(merged["data"]["merged"], true);
     wait_event_count(&f.events(&id), "supervisor.exited", 1);

@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
-use taskfleet_core::schema::TmuxIdentity;
+use taskfleet_core::schema::{PiTrustDecision, PiTrustDefault, TmuxIdentity};
 
 use crate::error::CliError;
 use crate::worker_handshake::{WorkerHandshake, TOKEN_ENV};
@@ -80,6 +80,7 @@ pub struct AgentLauncher {
     attempt: u32,
     pi_session_source_path: Option<PathBuf>,
     claude_session_id: Option<String>,
+    pi_trust: Option<PiTrustDecision>,
 }
 
 impl AgentLauncher {
@@ -91,6 +92,10 @@ impl AgentLauncher {
     /// (`--resume`); `None` for Pi.
     pub fn claude_session_id(&self) -> Option<&str> {
         self.claude_session_id.as_deref()
+    }
+
+    pub fn pi_trust(&self) -> Option<PiTrustDecision> {
+        self.pi_trust
     }
 
     pub fn cleanup_private_session(&self) {
@@ -190,6 +195,8 @@ pub struct LaunchOptions {
     /// worker inherits as `--approve` / `--no-approve`
     /// ([`crate::harness::pi_trust`]).
     pub trust_source: Option<PathBuf>,
+    pub pi_trust_default: Option<PiTrustDefault>,
+    pub pi_trust_agent_dir: Option<String>,
 }
 
 /// [`write_agent_launcher`] with resident options: resume a recorded session
@@ -322,7 +329,9 @@ pub fn write_agent_launcher_with(
         "agent-launch-{}-attempt-{attempt}.sh",
         node.as_str()
     ));
-    let mut inner_body = b"#!/bin/sh\nset -eu\nunset TASKFLEET_CREATOR_SESSION\n".to_vec();
+    let mut inner_body =
+        b"#!/bin/sh\nset -eu\nunset TASKFLEET_CREATOR_SESSION\nunset TASKFLEET_PI_TRUST_DEFAULT\n"
+            .to_vec();
     inner_body.extend_from_slice(b"export ");
     inner_body.extend_from_slice(TOKEN_ENV.as_bytes());
     inner_body.push(b'=');
@@ -428,7 +437,28 @@ pub fn write_agent_launcher_with(
             &selected.command,
             options.trust_source.as_deref(),
             selection.interaction == "autonomous",
+            options.pi_trust_default,
+            options.pi_trust_agent_dir.as_deref().map(Path::new),
         );
+        // Use the same agent directory as the trust lookup. A tmux pane can
+        // otherwise inherit stale HOME/PI_CODING_AGENT_DIR from its server.
+        if selection.interaction == "autonomous"
+            && options.pi_trust_default.is_some()
+            && trust != crate::harness::pi_trust::PiTrust::Profile
+        {
+            if let Some(dir) = options
+                .pi_trust_agent_dir
+                .as_deref()
+                .filter(|dir| Path::new(dir).is_absolute())
+            {
+                writeln!(
+                    inner_body,
+                    "export PI_CODING_AGENT_DIR={}",
+                    shell_literal(dir)
+                )
+                .unwrap();
+            }
+        }
         inner_body.extend_from_slice(b"# Pi project trust: ");
         inner_body.extend_from_slice(trust.describe().as_bytes());
         inner_body.push(b'\n');
@@ -527,6 +557,7 @@ pub fn write_agent_launcher_with(
             .filter(|_| !resuming)
             .map(|(_, path)| path.clone()),
         claude_session_id: claude_session.clone(),
+        pi_trust: pi_session.as_ref().map(|_| pi_trust.decision()),
     };
     private_session_guard.0 = None;
     private_session_guard.1 = None;
@@ -1582,6 +1613,7 @@ pub(crate) mod tests {
             attempt: 3,
             pi_session_source_path: None,
             claude_session_id: None,
+            pi_trust: None,
         }
     }
 
