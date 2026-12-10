@@ -9,9 +9,17 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- Use `run create --model-fallback PROVIDER/MODEL` to pass a workspace default to a worker without changing global harness settings. Pi accepts `PROVIDER/MODEL`; Claude accepts `anthropic/MODEL` and `claude-bridge/MODEL`. The selected profile's model settings take precedence, and retries and resident rounds reuse the resolved launch command.
+- Use `run answer --choice OPTION --text VALUE` to select an offered option and supply its value in one reply. The worker receives both as a single text answer; choice-only and text-only replies still work.
+
 ### Changed
 
+- Refreshed the locked `serde` and `serde_json` dependencies to replace yanked packages and pick up JSON fixes.
+
 ### Fixed
+
+- The local release gate keeps test socket paths short even when the caller's `TMPDIR` is long, preventing path-length failures.
+- Parallel supervisor tests use private state roots so they no longer race to create the same Pi session directory.
 <!-- oss-changelog:unreleased-end -->
 
 ## [0.24.0] - 2026-12-03
