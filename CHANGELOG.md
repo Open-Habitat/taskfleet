@@ -11,12 +11,19 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+### Fixed
+<!-- oss-changelog:unreleased-end -->
+
+## [0.26.1] - 2026-12-12
+
+### Changed
+
 - Use absolute paths in `run create --notify` commands: detached supervisors now run hooks from the run directory, not the caller's checkout.
 
 ### Fixed
 
 - Headless runs can start from a caller's private working directory. If the supervisor cannot start, the run fails and the worker stops without discarding the checkout. `run cancel` also stops Taskfleet-owned workers when their supervisor is gone.
-<!-- oss-changelog:unreleased-end -->
+- A run whose supervisor fails to boot leaves its agent running; the supervisor depends on the caller's cwd (`run-whose-supervisor`).
 
 ## [0.26.0] - 2026-12-10
 
