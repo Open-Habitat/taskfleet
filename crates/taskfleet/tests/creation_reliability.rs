@@ -250,9 +250,178 @@ fn supervisor_boot_failure_is_loud_after_native_publication() {
         .unwrap()
         .unwrap()
         .path();
-    let node: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(run.join("nodes/n-0001.json")).unwrap()).unwrap();
-    assert!(node["agent_pid"].as_u64().is_some());
+    let node = projection(&run, "nodes/n-0001.json");
+    let pid = node["agent_pid"].as_i64().unwrap() as libc::pid_t;
+    assert!(pid > 0);
+    // The node was published with a live worker, not a skeleton. The worker
+    // must be gone when create returns, even though no supervisor ever ran.
+    assert_eq!(unsafe { libc::kill(pid, 0) }, -1);
+    assert_eq!(node["status"], "failed");
+    assert_eq!(projection(&run, "manifest.json")["status"], "failed");
+    assert!(worktree.exists(), "failure must preserve the checkout");
+}
+
+fn projection(run: &std::path::Path, name: &str) -> serde_json::Value {
+    serde_json::from_slice(&std::fs::read(run.join(name)).unwrap()).unwrap()
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn supervisor_boots_after_manager_loses_callers_cwd() {
+    let home = TestHome::new();
+    let scratch = TempDir::new().unwrap();
+    let tools = NativeSpawnTools::new();
+    profile(&home, &scratch);
+    let caller = scratch.path().join("private");
+    std::fs::create_dir(&caller).unwrap();
+    std::fs::write(caller.join("brief"), "caller-local prompt").unwrap();
+    let manager = scratch.path().join("manager");
+    executable(
+        &manager,
+        r#"#!/bin/sh
+for arg do
+    if [ "$arg" = notify ]; then
+        /bin/mv "$FIXTURE_CALLER" "$FIXTURE_CALLER.hidden" || exit 1
+        break
+    fi
+done
+exec "$FIXTURE_MANAGER" "$@"
+"#,
+    );
+    let worktree = tools.worktree("worktree");
+    let mut command = Command::new(env!("CARGO_BIN_EXE_taskfleet"));
+    command
+        .current_dir(&caller)
+        .env("HOME", home.path())
+        .env("TASKFLEET_HOME", home.path());
+    tools.configure(&mut command, &worktree, "headless");
+    let stub = command
+        .get_envs()
+        .find_map(|(key, value)| (key == "SYSTEMD_RUN_BIN").then(|| value.unwrap().to_os_string()))
+        .unwrap();
+    let output = command
+        .env("SYSTEMD_RUN_BIN", manager)
+        .env("FIXTURE_MANAGER", stub)
+        .env("FIXTURE_CALLER", &caller)
+        .args([
+            "run",
+            "create",
+            "--kind",
+            "spinoff",
+            "--title",
+            "private cwd",
+            "--headless",
+            "--json",
+            "--source-repo",
+        ])
+        .arg(tools.repo_path())
+        .args(["--prompt-file", "brief"])
+        .output()
+        .unwrap();
+    assert!(
+        !caller.exists(),
+        "the manager fixture did not hide the caller cwd"
+    );
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let run = std::fs::read_dir(home.path().join("runs"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    assert!(std::fs::read_to_string(run.join("prompt.md"))
+        .unwrap()
+        .contains("caller-local prompt"));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn cancel_without_supervisor_stops_worker_before_discard() {
+    let home = TestHome::new();
+    let scratch = TempDir::new().unwrap();
+    let tools = NativeSpawnTools::new();
+    profile(&home, &scratch);
+    let worktree = tools.worktree("worktree");
+    let supervisor = scratch.path().join("exiting-supervisor");
+    // Confirm boot, then leave without a supervisor to do the teardown. The
+    // dedicated manager stub consumes the same readiness protocol as production.
+    executable(
+        &supervisor,
+        r"#!/usr/bin/python3
+import os, socket
+with open(os.environ['TASKFLEET_READINESS_FILE'], 'w') as receipt:
+    receipt.write(f'R{os.getpid()}\n')
+socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM).sendto(b'READY=1', os.environ['NOTIFY_SOCKET'])
+",
+    );
+    let cli = || {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_taskfleet"));
+        cmd.env("HOME", home.path())
+            .env("TASKFLEET_HOME", home.path());
+        tools.configure(&mut cmd, &worktree, "headless");
+        cmd
+    };
+    let output = cli()
+        .env("TASKFLEET_SUPERVISE_BIN", supervisor)
+        .args([
+            "run",
+            "create",
+            "--kind",
+            "spinoff",
+            "--title",
+            "cancel",
+            "--task",
+            "noop",
+            "--source-branch",
+            "main",
+            "--headless",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let id = json["data"]["run_id"].as_str().unwrap();
+    let run = home.path().join("runs").join(id);
+    assert!(!run.join("supervisor.pid").exists());
+    let pid = projection(&run, "nodes/n-0001.json")["agent_pid"]
+        .as_i64()
+        .unwrap() as libc::pid_t;
+    assert!(pid > 0);
+    assert_eq!(unsafe { libc::kill(pid, 0) }, 0);
+    let output = cli()
+        .args(["run", "cancel", id, "--node", "n-0001"])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let output = cli()
+        .args([
+            "run",
+            "discard",
+            id,
+            "--reason",
+            "fixture settled",
+            "--force",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
 }
 
 fn git_in(repo: &std::path::Path, args: &[&str]) -> std::process::Output {

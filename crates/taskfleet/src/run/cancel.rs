@@ -141,6 +141,7 @@ pub fn run(
             }
             Err(e) => return Err(from_core(e)),
         };
+        stop_cancelled_workers(&paths, std::iter::once(&node_id))?;
         return emit_node(run_id, &outcome, spec, warnings);
     }
 
@@ -168,7 +169,54 @@ pub fn run(
         Err(e) => return Err(from_core(e)),
     };
 
+    stop_cancelled_workers(
+        &paths,
+        outcome
+            .nodes_cancelled
+            .iter()
+            .chain(&outcome.nodes_already_terminal),
+    )?;
     emit(run_id, &outcome, spec, warnings)
+}
+
+/// Cancellation is durable before signalling. Include previously cancelled
+/// nodes so a repeat converges if the first CLI died before stopping them.
+/// The supervisor remains responsible for checkout and window teardown.
+fn stop_cancelled_workers<'a>(
+    paths: &taskfleet_core::RunPaths,
+    ids: impl Iterator<Item = &'a NodeId>,
+) -> Result<(), CliError> {
+    use taskfleet_core::{read_node_opt, RunLock, Status};
+    let nodes = RunLock::with_shared_lock(&paths.lock(), || {
+        let mut nodes = Vec::new();
+        for id in ids {
+            if let Some(node) = read_node_opt(paths, id)? {
+                if node.status == Status::Cancelled {
+                    nodes.push(node);
+                }
+            }
+        }
+        Ok(nodes)
+    })
+    .map_err(from_core)?;
+    let mut failures = Vec::new();
+    for node in &nodes {
+        if let Err(error) = super::worker::stop_worker(node) {
+            failures.push(error.message);
+        }
+    }
+    if failures.is_empty() {
+        Ok(())
+    } else {
+        Err(CliError::system(
+            "worker_stop_failed",
+            format!(
+                "cancellation was recorded for run {}, but worker shutdown was not confirmed: {}",
+                paths.run_id,
+                failures.join("; ")
+            ),
+        ))
+    }
 }
 
 /// The lease is held until both terminal events are durable. Intent is sticky:

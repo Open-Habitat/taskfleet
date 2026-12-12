@@ -67,7 +67,7 @@ pub(crate) fn tmux_socket() -> Result<PathBuf, CliError> {
 
 /// Construct a manager-owned service. --setenv values are not shell text or
 /// `ExecStart` argument expansion. Never import values into the shared manager.
-pub(crate) fn service(unit: &str, kind: &str) -> Result<Command, CliError> {
+pub(crate) fn service(unit: &str, kind: &str, cwd: &Path) -> Result<Command, CliError> {
     let runtime = runtime_dir()?;
     let mut cmd =
         Command::new(std::env::var_os("SYSTEMD_RUN_BIN").unwrap_or_else(|| "systemd-run".into()));
@@ -108,8 +108,11 @@ pub(crate) fn service(unit: &str, kind: &str) -> Result<Command, CliError> {
         arg.push(value);
         cmd.arg(arg);
     }
-    let cwd = std::env::current_dir().map_err(|e| CliError::system("io_error", e.to_string()))?;
-    cmd.arg(format!("--working-directory={}", cwd.display()));
+    // The manager may not share the caller's mount namespace (PrivateTmp).
+    // Each service must name a directory it already knows the manager can enter.
+    let mut working_dir = std::ffi::OsString::from("--working-directory=");
+    working_dir.push(cwd);
+    cmd.arg(working_dir);
     cmd.arg(format!("--setenv=XDG_RUNTIME_DIR={}", runtime.display()));
     cmd.arg(format!(
         "--setenv=TASKFLEET_HOME={}",
@@ -228,12 +231,11 @@ pub(crate) fn start_tmux(cwd: &Path) -> Result<TmuxBootstrap, CliError> {
     let socket = tmux_socket()?;
     let bin = resolve_tmux()?;
     let unit = format!("taskfleet-tmux-{}-{}", home_key()?, ulid::Ulid::new());
-    let mut cmd = service(&unit, "exec")?;
     let cwd = cwd
         .canonicalize()
         .map_err(|e| CliError::system("io_error", e.to_string()))?;
-    cmd.arg(format!("--working-directory={}", cwd.display()))
-        .arg("--")
+    let mut cmd = service(&unit, "exec", &cwd)?;
+    cmd.arg("--")
         .arg(bin)
         .args([crate::multiplexer::tmux::UTF8_CLIENT_FLAG, "-D", "-S"])
         .arg(socket);

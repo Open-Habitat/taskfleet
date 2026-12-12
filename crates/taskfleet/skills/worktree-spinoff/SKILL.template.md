@@ -696,9 +696,10 @@ Branch on `error.code`; the message is prose. Codes you are likely to meet:
 - `unknown_profile` / `profile_required` — see the preflight above.
 - `dry_run_unsupported` — `--dry-run` on a child create.
 - `parent_not_found` — the driver's run id does not name a run.
-- `supervisor_spawn_failed` — the run directory exists but no one drives the
-  worker. Inspect `<dir>/supervisor.stderr.log` and consider
-  `taskfleet run reattach <run-id>`.
+- `supervisor_spawn_failed` — inspect `<dir>/supervisor.stderr.log` and
+  `run show <run-id>`. Failed boot normally stops the worker and records a
+  failed run without discarding the checkout. If shutdown was not confirmed,
+  use `run cancel <run-id>` to retry it. A new attempt needs a new idempotency key.
 
 `--dry-run` validates inputs and emits a `dry_run: true` envelope without
 materializing anything.

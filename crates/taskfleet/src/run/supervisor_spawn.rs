@@ -222,6 +222,7 @@ pub fn detached_supervise_command(
         let mut cmd = supervise_command()?;
         cmd.arg("supervise")
             .arg(run_id)
+            .current_dir(run_working_dir(log_path)?)
             // A detached daemon must not keep the launching terminal's stdin: an
             // inherited TTY fd 0 can deliver SIGTTIN or let a stray read consume
             // terminal input. setsid drops the controlling-terminal relationship
@@ -242,19 +243,28 @@ pub fn detached_supervise_command(
     }
 }
 
+fn run_working_dir(log_path: &Path) -> Result<&Path, CliError> {
+    log_path
+        .parent()
+        .filter(|p| p.is_absolute())
+        .ok_or_else(|| {
+            CliError::system("io_error", "supervisor requires an absolute run directory")
+        })
+}
+
 #[cfg(target_os = "linux")]
 fn linux_supervise_command(
     run_id: &str,
     log_path: &Path,
     ready_path: Option<&Path>,
 ) -> Result<Command, CliError> {
-    let log_path =
-        std::path::absolute(log_path).map_err(|e| CliError::system("io_error", e.to_string()))?;
+    let cwd = run_working_dir(log_path)?;
     // append: properties use systemd specifiers, so escape literal percent.
     let log = log_path.to_string_lossy().replace('%', "%%");
     let mut cmd = crate::linux_lifetime::service(
         &format!("taskfleet-supervise-{run_id}-{}", ulid::Ulid::new()),
         "notify",
+        cwd,
     )?;
     if let Some(path) = ready_path {
         cmd.arg(format!(

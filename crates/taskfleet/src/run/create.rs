@@ -406,8 +406,8 @@ pub fn run(mut args: Args<'_>) -> Result<(), CliError> {
         ));
     }
 
-    // Resolve the prompt source up-front so a missing `--task` /
-    // `--prompt-file` fails before we touch disk or the parent log.
+    // Read the brief in the caller's namespace before materializing anything.
+    // Neither the materializer nor the supervisor should need the original file.
     // Dry-run still requires it: rejecting late would let CI scripts
     // pass invalid configs as long as they always run --dry-run.
     // `--skip-materialize` is the test-only escape hatch that produces
@@ -805,7 +805,7 @@ pub fn run(mut args: Args<'_>) -> Result<(), CliError> {
                     &run_id,
                 );
             }
-            Some(resolve_prompt_file(&staging_dir, src, &preamble)?)
+            Some(write_worker_prompt(&staging_dir, &src, &preamble)?)
         }
         None => None,
     };
@@ -1191,7 +1191,7 @@ pub fn run(mut args: Args<'_>) -> Result<(), CliError> {
     let supervisor_pid = if is_child {
         None
     } else {
-        Some(spawn_supervisor_or_fail(&paths, &run_id)?)
+        Some(spawn_supervisor_or_fail(&paths, &run_id, &outcome)?)
     };
 
     let spawn_result = SpawnResult {
@@ -1439,30 +1439,111 @@ fn publish_staging_run(
 /// supervisor and its envelope would misreport a bogus success (issue
 /// `supervisor-spawn-fails-silently-at-run-create`, suggested-fix #1; the
 /// timeout ambiguity itself is retired by `supervisor-confirm-readiness-pipe`).
-/// We instead return `supervisor_spawn_failed` carrying the run id, so the
-/// caller can inspect `supervisor.stderr.log`, `run reattach`, or `run cancel`
-/// rather than hang until its own timeout. The run.created / node.created
-/// events are already durable on disk (and the idempotency key, if any, was
-/// reserved before this call), so the run is fully recoverable and a keyed
-/// retry replays it rather than duplicating it.
+/// Publication already made the exact worker and worktree durable. Preserve
+/// both records, but settle the run and stop the worker even if no supervisor
+/// ever gets far enough to consume a report.
 fn spawn_supervisor_or_fail(
     paths: &taskfleet_core::RunPaths,
     run_id: &str,
+    outcome: &spawn::SpawnOutcome,
 ) -> Result<u32, CliError> {
-    match supervisor_spawn::spawn_for_run(paths, run_id)? {
-        supervisor_spawn::SupervisorSpawn::Confirmed { pid } => Ok(pid),
-        supervisor_spawn::SupervisorSpawn::Unconfirmed { reason } => Err(CliError::system(
-            "supervisor_spawn_failed",
-            format!(
-                "supervisor for run {run_id} did not confirm boot ({reason}). The run is on \
-                 disk in `pending`. Inspect '{}/supervisor.stderr.log', then \
-                 `taskfleet run reattach {run_id}` to retry (a no-op if one is already \
-                 live) or `taskfleet run cancel {run_id}` to tear it down",
-                paths.root.display()
-            ),
-        )
-        .with_invalid_value(run_id)),
+    use std::fmt::Write as _;
+    let reason = match supervisor_spawn::spawn_for_run(paths, run_id) {
+        Ok(supervisor_spawn::SupervisorSpawn::Confirmed { pid }) => return Ok(pid),
+        Ok(supervisor_spawn::SupervisorSpawn::Unconfirmed { reason }) => reason,
+        Err(error) => error.message,
+    };
+    // Stop first using the verified launch receipt. A stuck run lock can be
+    // the reason boot failed, and interruption must not leave a terminal run
+    // with a live worker that `run cancel` would now refuse to stop.
+    let stop = super::worker::stop_identified_worker(
+        u32::try_from(outcome.agent_pid_hint).expect("materializer returned a verified pid"),
+        &outcome.agent_start_identity,
+    );
+    let mut message = format!(
+        "supervisor for run {run_id} did not confirm boot ({reason}). Inspect '{}/supervisor.stderr.log'; the worktree was not discarded.",
+        paths.root.display()
+    );
+    match stop {
+        Ok(()) => match record_supervisor_boot_failure(paths, &reason) {
+            Ok(status) => {
+                let status = super::status_kebab(status);
+                let _ = write!(message, " Worker stopped; run status is {status}. A create with the same idempotency key finds this run, not a new one.");
+            }
+            Err(error) => {
+                let _ = write!(message, " Worker stopped, but could not record terminal state: {}. Inspect `taskfleet run show {run_id}`.", error.message);
+            }
+        },
+        Err(error) => {
+            let _ = write!(message, " Shutdown not confirmed: {}. Use `taskfleet run cancel {run_id}` to retry stopping the worker.", error.message);
+        }
     }
+    Err(CliError::system("supervisor_spawn_failed", message).with_invalid_value(run_id))
+}
+
+fn record_supervisor_boot_failure(
+    paths: &taskfleet_core::RunPaths,
+    reason: &str,
+) -> Result<taskfleet_core::Status, CliError> {
+    use std::time::{Duration, Instant};
+    use taskfleet_core::{
+        append_and_apply_unlocked, read_manifest, read_node_opt, ReportOrigin, RunLock, Status,
+    };
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let guard = loop {
+        if let Some(guard) = RunLock::try_acquire_existing(&paths.lock()).map_err(from_core)? {
+            break guard;
+        }
+        if Instant::now() >= deadline {
+            return Err(CliError::system("run_lock_busy", "run lock is still held"));
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    let nid = parse_node_id("n-0001").expect("n-0001 is valid");
+    let lock = &guard.witness();
+    taskfleet_core::replay_unapplied_unlocked(lock, paths).map_err(from_core)?;
+    let manifest = read_manifest(paths).map_err(from_core)?;
+    if manifest.status.is_terminal() {
+        return Ok(manifest.status);
+    }
+    let node = read_node_opt(paths, &nid)
+        .map_err(from_core)?
+        .ok_or_else(|| CliError::system("node_not_found", "published worker record is missing"))?;
+    // The agent could have started a merge during the boot wait. A synthetic
+    // report would clear the OID transaction even if its driver died mid-merge.
+    if node.pending_merge.is_some() {
+        return Err(CliError::system(
+            "merge_in_progress",
+            "a merge transaction is recorded; let it finish or use run reattach to recover it before cancelling",
+        ));
+    }
+    let status = if node.status.is_terminal() {
+        node.status
+    } else {
+        let mut report = json!({
+            "success": false,
+            "failed": true,
+            "reason": "supervisor-spawn-failed",
+            "summary": format!("Supervisor did not confirm boot: {reason}"),
+            "discussion_items": [],
+            "spinoff_proposals": [],
+            "wrap_up_recommendations": []
+        });
+        ReportOrigin::Supervisor.stamp(&mut report);
+        append_and_apply_unlocked(lock, paths, "node.report", Some(&nid), None, report)
+            .map_err(from_core)?;
+        Status::Failed
+    };
+    append_and_apply_unlocked(
+        lock,
+        paths,
+        "run.status",
+        None,
+        None,
+        json!({"status": status, "reason": "supervisor-spawn-failed"}),
+    )
+    .map_err(from_core)?;
+    Ok(status)
 }
 
 /// Default detached session name used when `--headless` is set without an
@@ -1573,16 +1654,10 @@ fn resolve_parent_session(
     }
 }
 
-#[derive(Debug)]
-enum PromptSource {
-    Task(String),
-    File(PathBuf),
-}
-
 fn resolve_prompt_source(
     task: Option<&str>,
     prompt_file: Option<&str>,
-) -> Result<PromptSource, CliError> {
+) -> Result<String, CliError> {
     match (task, prompt_file) {
         (Some(t), None) => {
             let t = t.trim();
@@ -1592,19 +1667,17 @@ fn resolve_prompt_source(
                     "--task must not be empty or whitespace-only",
                 ));
             }
-            Ok(PromptSource::Task(t.to_string()))
+            Ok(t.to_string())
         }
-        (None, Some(p)) => {
-            let path = PathBuf::from(p);
-            if !path.exists() {
-                return Err(CliError::user(
-                    "prompt_file_not_found",
-                    format!("--prompt-file does not exist: {}", path.display()),
-                )
-                .with_invalid_value(p));
-            }
-            Ok(PromptSource::File(path))
-        }
+        (None, Some(p)) => std::fs::read_to_string(p).map_err(|e| {
+            let code = if e.kind() == std::io::ErrorKind::NotFound {
+                "prompt_file_not_found"
+            } else {
+                "prompt_file_not_readable"
+            };
+            CliError::user(code, format!("could not read --prompt-file {p}: {e}"))
+                .with_invalid_value(p)
+        }),
         (Some(_), Some(_)) => Err(CliError::user(
             "invalid_arguments",
             "--task and --prompt-file are mutually exclusive",
@@ -1621,21 +1694,11 @@ fn resolve_prompt_source(
 ///
 /// The derived prompt (`preamble + "\n\n" + brief`) is always written into the
 /// run dir. A caller-owned `--prompt-file` is read but never mutated.
-fn resolve_prompt_file(
+fn write_worker_prompt(
     run_dir: &std::path::Path,
-    src: PromptSource,
+    brief: &str,
     preamble: &str,
 ) -> Result<PathBuf, CliError> {
-    let brief = match src {
-        PromptSource::Task(t) => t,
-        PromptSource::File(p) => std::fs::read_to_string(&p).map_err(|e| {
-            CliError::user(
-                "prompt_file_not_readable",
-                format!("could not read --prompt-file {}: {e}", p.display()),
-            )
-            .with_invalid_value(p.display().to_string())
-        })?,
-    };
     spawn::write_prompt_file(run_dir, &format!("{preamble}\n\n{brief}"))
 }
 
@@ -1874,6 +1937,74 @@ mod tests {
 
     fn branch_name(kind: Kind, run_id: &str, title: &str) -> String {
         derive_branch_name(kind, &parse_run_id(run_id).unwrap(), title)
+    }
+
+    #[test]
+    fn supervisor_boot_failure_leaves_pending_merge_for_recovery() {
+        use taskfleet_core::{
+            append_and_apply_event, read_manifest, read_node_opt, ReportOrigin, Status,
+        };
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let paths =
+            taskfleet_core::RunPaths::new(tmp.path().to_path_buf(), "01jxsnap000000000000000000")
+                .unwrap();
+        let nid = parse_node_id("n-0001").unwrap();
+        append_and_apply_event(
+            &paths,
+            "run.created",
+            None,
+            None,
+            json!({"kind":"spinoff","lifecycle":"autonomous","title":"boot failed"}),
+        )
+        .unwrap();
+        append_and_apply_event(
+            &paths,
+            "node.created",
+            Some(&nid),
+            None,
+            json!({"kind":"spinoff","branch":"wt/example"}),
+        )
+        .unwrap();
+        append_and_apply_event(&paths, "merge.started", Some(&nid), None,
+            json!({"op_id":"fixture","source_branch":"main","worker_branch":"wt/example",
+                "expected_source_oid":"a".repeat(40),"worker_oid":"b".repeat(40),"started_at":Timestamp::now()})).unwrap();
+
+        assert_eq!(
+            record_supervisor_boot_failure(&paths, "fixture")
+                .unwrap_err()
+                .code,
+            "merge_in_progress"
+        );
+        assert_eq!(
+            read_node_opt(&paths, &nid)
+                .unwrap()
+                .unwrap()
+                .pending_merge
+                .unwrap()
+                .op_id,
+            "fixture"
+        );
+        assert!(!read_manifest(&paths).unwrap().status.is_terminal());
+
+        append_and_apply_event(
+            &paths,
+            "merge.aborted",
+            Some(&nid),
+            None,
+            json!({"op_id":"fixture"}),
+        )
+        .unwrap();
+        assert_eq!(
+            record_supervisor_boot_failure(&paths, "fixture").unwrap(),
+            Status::Failed
+        );
+        let node = read_node_opt(&paths, &nid).unwrap().unwrap();
+        assert_eq!(node.status, Status::Failed);
+        assert_eq!(
+            ReportOrigin::from_report(&node.last_report.unwrap()),
+            Some(ReportOrigin::Supervisor)
+        );
     }
 
     #[test]
@@ -2140,12 +2271,7 @@ mod tests {
             "01JXRUNID000",
             crate::harness::prompt::Decider::Parent,
         );
-        let p = resolve_prompt_file(
-            dir.path(),
-            PromptSource::Task("research WAL implementations".into()),
-            &preamble,
-        )
-        .unwrap();
+        let p = write_worker_prompt(dir.path(), "research WAL implementations", &preamble).unwrap();
         let body = std::fs::read_to_string(p).unwrap();
         // Common run context leads, then the harness shim, then the brief.
         assert!(body.starts_with("# Taskfleet run context"));
@@ -2167,14 +2293,15 @@ mod tests {
             "01JXRUNID000",
             crate::harness::prompt::Decider::Parent,
         );
-        let p =
-            resolve_prompt_file(dir.path(), PromptSource::File(caller.clone()), &preamble).unwrap();
+        let brief = resolve_prompt_source(None, caller.to_str()).unwrap();
+        std::fs::rename(&caller, caller.with_extension("moved")).unwrap();
+        let p = write_worker_prompt(dir.path(), &brief, &preamble).unwrap();
         assert_ne!(
             p, caller,
             "derived prompt must be a new file in the run dir"
         );
         assert_eq!(
-            std::fs::read_to_string(&caller).unwrap(),
+            std::fs::read_to_string(caller.with_extension("moved")).unwrap(),
             "caller-owned brief"
         );
         let body = std::fs::read_to_string(p).unwrap();

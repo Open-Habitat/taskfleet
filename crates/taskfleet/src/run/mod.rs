@@ -210,7 +210,9 @@ pub enum RunAction {
         /// `TASKFLEET_RUN_KIND`, and `TASKFLEET_RUN_TITLE` in the environment — so a
         /// spawning session can learn of completion without polling (e.g.
         /// append a line to a file the harness watches, or post a desktop
-        /// notification). At-least-once: deduped on a durable `run.notified`
+        /// notification). The detached supervisor runs in the run directory,
+        /// not the caller's; use absolute paths in the hook. At-least-once:
+        /// deduped on a durable `run.notified`
         /// marker (so the healthy path fires once), but a supervisor crash in
         /// the window between firing and recording the marker re-fires on
         /// restart — a duplicate is preferred over a missed notification, so

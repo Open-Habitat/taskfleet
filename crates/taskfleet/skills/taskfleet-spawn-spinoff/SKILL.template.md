@@ -456,9 +456,10 @@ prose. Codes you are likely to meet from `run create`:
   path, or macOS PTY exhaustion mid-batch. Materialization is rolled back.
 - `unknown_profile` / `profile_required` — see the `--dry-run` preflight
   above.
-- `supervisor_spawn_failed` — the run directory exists but nothing drives the
-  worker. Inspect `<dir>/supervisor.stderr.log` and consider
-  `taskfleet run reattach <run-id>`.
+- `supervisor_spawn_failed` — inspect `<dir>/supervisor.stderr.log` and
+  `run show <run-id>`. Failed boot normally stops the worker and records a
+  failed run without discarding the checkout. If shutdown was not confirmed,
+  use `run cancel <run-id>` to retry it. A new attempt needs a new idempotency key.
 
 ## Install or upgrade `taskfleet`
 

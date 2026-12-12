@@ -526,8 +526,10 @@ spinoff codes in `worktree-spinoff`, a fan-out is likely to meet:
 - `invalid_merge_report` — a `--report-file` handed to `run merge` set
   `success: false` or `cancelled: true`; a blocked unit reports through
   `node report` instead.
-- `supervisor_spawn_failed` on the driver — the run exists but nothing
-  drives it; inspect `<dir>/supervisor.stderr.log` and `run reattach`.
+- `supervisor_spawn_failed` on the driver — inspect `<dir>/supervisor.stderr.log`
+  and `run show <run-id>`. Failed boot normally stops the driver worker and
+  records a failed run without discarding the checkout. If shutdown was not
+  confirmed, use `run cancel <run-id>` to retry it. A new attempt needs a new key.
 
 ## Install or upgrade `taskfleet`
 

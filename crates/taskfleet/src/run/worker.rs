@@ -3,8 +3,12 @@
 //! Destructive run operations use this instead of independently interpreting
 //! PID liveness, recorded start identity, and told exit state.
 
+use std::io;
+use std::time::{Duration, Instant};
+
 use taskfleet_core::Node;
 
+use crate::error::CliError;
 use crate::supervise::{pid_file, watchdog};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -83,6 +87,105 @@ fn classify_worker_with(
     } else {
         WorkerState::Unverifiable { pid }
     }
+}
+
+/// Stop only the recorded agent, not a pane, process group, or caller-owned
+/// session. The shim stays alive to reap the agent and record its actual exit.
+/// Cancel settles the node first, so an exit cannot trigger a retry. Never
+/// wait under the run lock: the shim needs it to record the exit.
+pub(crate) fn stop_worker(node: &Node) -> Result<(), CliError> {
+    let (WorkerState::Live { pid } | WorkerState::Unverifiable { pid }) = classify_worker(node)
+    else {
+        return Ok(());
+    };
+    stop_identified_worker(pid, node.agent_pid_start_identity.as_deref().unwrap_or(""))
+}
+
+/// The creator can use its own materialization receipt, even if a wedged run
+/// lock prevents reading the projection or recording a failed launch.
+pub(crate) fn stop_identified_worker(pid: u32, identity: &str) -> Result<(), CliError> {
+    let failure = |detail: &str| {
+        CliError::system(
+            "worker_stop_failed",
+            format!("could not stop worker pid {pid}: {detail}"),
+        )
+    };
+    let Some(pid_t) = pid_file::to_pid_t(pid) else {
+        return Err(failure("invalid worker PID; refusing to signal"));
+    };
+    // Legacy wall-clock timestamps are approximate. They are useful for
+    // reporting but not enough authority to send a destructive signal.
+    if identity.is_empty() {
+        return Err(failure(
+            "no recorded kernel start identity; refusing to signal",
+        ));
+    }
+    #[cfg(target_os = "linux")]
+    let pidfd = {
+        use std::os::fd::{FromRawFd, OwnedFd};
+        // Open before checking identity so recycling between verification and
+        // delivery cannot direct the signal to the replacement process.
+        let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid_t, 0) };
+        if fd < 0 {
+            let error = io::Error::last_os_error();
+            if error.raw_os_error() == Some(libc::ESRCH) {
+                return Ok(());
+            }
+            return Err(failure(&format!("pidfd_open: {error}")));
+        }
+        // SAFETY: a successful pidfd_open returns a new owned descriptor.
+        unsafe { OwnedFd::from_raw_fd(fd as i32) }
+    };
+    for (signal, grace) in [(libc::SIGTERM, 5), (libc::SIGKILL, 2)] {
+        match watchdog::pid_start_identity(pid) {
+            Some(actual) if actual == identity => {}
+            Some(_) => return Ok(()),
+            None if !pid_file::pid_alive(pid) => return Ok(()),
+            None => return Err(failure("the live worker's start identity is unreadable")),
+        }
+        if signal == libc::SIGKILL {
+            tracing::warn!(
+                pid,
+                "worker did not exit after SIGTERM; sending SIGKILL to the recorded agent"
+            );
+        }
+        #[cfg(target_os = "linux")]
+        let rc = {
+            use std::os::fd::AsRawFd;
+            // SAFETY: pidfd pins a single process; null siginfo and flags=0
+            // request ordinary signal delivery.
+            unsafe {
+                libc::syscall(
+                    libc::SYS_pidfd_send_signal,
+                    pidfd.as_raw_fd(),
+                    signal,
+                    std::ptr::null::<libc::siginfo_t>(),
+                    0,
+                )
+            }
+        };
+        #[cfg(not(target_os = "linux"))]
+        // SAFETY: positive single-process pid, checked against the exact start
+        // identity immediately above. No pidfd equivalent on this platform.
+        let rc = unsafe { libc::kill(pid_t, signal) };
+        if rc != 0 {
+            let error = io::Error::last_os_error();
+            if error.raw_os_error() == Some(libc::ESRCH) {
+                return Ok(());
+            }
+            return Err(failure(&format!("signal {signal}: {error}")));
+        }
+        let deadline = Instant::now() + Duration::from_secs(grace);
+        while Instant::now() < deadline {
+            if !pid_file::pid_alive(pid)
+                || watchdog::pid_start_identity(pid).is_some_and(|actual| actual != identity)
+            {
+                return Ok(());
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+    Err(failure("worker still present after SIGTERM and SIGKILL"))
 }
 
 #[cfg(test)]
