@@ -78,6 +78,11 @@ test_tmp_base="${test_tmp_base%/}"
 test_tmp="$(mktemp -d "$test_tmp_base/t.XXXXXX")"
 : >"$test_tmp/.creating"
 chmod 0400 "$test_tmp/.creating"
+# Exercise the bump hook's Cargo test target with an operator trust default
+# present. Check rather than update fixtures, so any leak fails the gate.
+run env TMPDIR="$test_tmp" TASKFLEET_PI_TRUST_DEFAULT=no-approve \
+  INSTA_UPDATE=no INSTA_FORCE_PASS=0 \
+  cargo test --locked --release -p taskfleet --test envelope_snapshots
 run env TMPDIR="$test_tmp" cargo nextest run --locked --release --workspace
 [[ -f "$test_tmp/.creating" && ! -L "$test_tmp/.creating" && ! -s "$test_tmp/.creating" ]] || {
   echo "a test replaced the shared \$TMPDIR/.creating tripwire; give it a private state root" >&2

@@ -76,10 +76,13 @@ fn bin(home: &TempDir) -> Command {
     c.env_remove("TASKFLEET_LOG");
     c.env_remove("NO_COLOR");
     c.env_remove("CLICOLOR");
-    // Creator attribution is ambient too: a run created from inside a Pi agent
-    // records `created_by_session` from this variable, which would leak the
-    // caller's session into `run show` / `event tail` snapshots.
-    c.env_remove("TASKFLEET_CREATOR_SESSION");
+    // These fixtures pin built-in selection and no creator or trust override.
+    // In particular, the release bump must not snapshot the caller's Pi trust
+    // default (or the agent directory it causes run.created to record).
+    c.env_remove("TASKFLEET_HARNESS")
+        .env_remove("TASKFLEET_PROFILE")
+        .env_remove("TASKFLEET_CREATOR_SESSION")
+        .env_remove("TASKFLEET_PI_TRUST_DEFAULT");
     // A snapshot test must fail, never wedge CI — guard the streaming
     // verb (`event tail`) against a future default-follow regression.
     c.timeout(Duration::from_secs(30));
