@@ -16,8 +16,8 @@ to the detached supervisor as well as to the initial caller.
 
 ## Wire contract (version 1)
 
-The executable takes no command-line arguments. Taskfleet writes a single JSON
-object to stdin, terminated by a newline:
+The executable takes no command-line arguments and should treat the checkout as
+read-only. Taskfleet writes a single JSON object to stdin, terminated by a newline:
 
 ```json
 {

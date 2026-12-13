@@ -136,6 +136,34 @@ fn recreate_worktree(
     .map_err(git_err("worktree_recreate_failed"))
 }
 
+/// A refused check owns only the checkout it just recreated. A callback
+/// should be read-only, but preserve dirty files or a different HEAD even if
+/// it wasn't. Non-force remove is the last check against a concurrent edit.
+fn remove_unlaunched_checkout(repo: &Path, worktree: &Path, branch: &str) -> Result<(), String> {
+    if resident::git(worktree, &["symbolic-ref", "--quiet", "HEAD"])?
+        != format!("refs/heads/{branch}")
+    {
+        return Err("recreated checkout is no longer on the resident branch".into());
+    }
+    let status = resident::git(
+        worktree,
+        &[
+            "status",
+            "--porcelain",
+            "--untracked-files=all",
+            "--ignored",
+            "--ignore-submodules=none",
+        ],
+    )?;
+    if !status.is_empty() {
+        return Err("recreated checkout is no longer clean".into());
+    }
+    let path = worktree
+        .to_str()
+        .ok_or("recorded worktree path is not UTF-8")?;
+    resident::git(repo, &["worktree", "remove", "--", path]).map(|_| ())
+}
+
 /// Rebase the worker branch onto the source tip, leaving conflicts in place.
 fn rebase_onto_source(
     worktree: &Path,
@@ -344,8 +372,7 @@ pub(crate) fn resume(
                     // No round began: return a dormant resident to its previous
                     // checkout state. Keep the branch and never force-remove
                     // work the resolver or another process may have written.
-                    let wt = worktree.to_str().expect("recorded worktree path is UTF-8");
-                    if let Err(error) = resident::git(&repo, &["worktree", "remove", "--", wt]) {
+                    if let Err(error) = remove_unlaunched_checkout(&repo, &worktree, &branch) {
                         tracing::warn!(target: "taskfleet::resume", %error, "preserved recreated worktree after model refusal");
                     }
                 }

@@ -329,6 +329,17 @@ fn refused_resident_round_preserves_the_last_round_and_rechecks_its_native_sessi
         list["data"]["runs"][0]["resident"]["round_state"],
         "refused"
     );
+    // Resolver-selected arguments cannot take over our native session. This
+    // must fail even before the rebase onto the independently advanced main.
+    std::fs::write(
+        &reply,
+        r#"{"model":"fixture/bad","args":["--session","other"]}"#,
+    )
+    .unwrap();
+    let invalid = f.fail(&["run", "message", &id, "invalid resolver reply", "--json"]);
+    assert_eq!(invalid["error"]["code"], "model_resolver_failed");
+    assert_eq!(git(&f.worktree, &["rev-parse", "HEAD"]), head);
+    assert_eq!(f.node(&id), before);
     f.ok(&["run", "land", &id, "--json"]);
     assert_eq!(
         git(f.tools.repo_path(), &["show", "main:ROUND"]),
@@ -349,7 +360,7 @@ fn refused_resident_round_preserves_the_last_round_and_rechecks_its_native_sessi
         .lines()
         .map(|line| serde_json::from_str(line).unwrap())
         .collect();
-    assert_eq!(calls.len(), 3);
+    assert_eq!(calls.len(), 4);
     for call in &calls[1..] {
         assert_eq!(call["launch_dir"], json!(f.worktree));
         assert_eq!(call["args"], json!(["--model", "fixture/first"]));
@@ -777,8 +788,33 @@ fn idle_expiry_preserves_unlanded_work_then_goes_dormant_and_revives() {
     assert!(shown["resident"]["dormant_since"].is_string());
     assert!(!f.worktree.exists());
     git(f.tools.repo_path(), &["rev-parse", "--verify", &branch]);
-    std::fs::write(&resolver, "#!/bin/sh\nprintf '%s\\n' '{\"model\":\"fixture/revived\",\"args\":[\"--model\",\"fixture/revived\"]}'\n").unwrap();
+
+    // Preserve rather than roll back if a faulty resolver has written files;
+    // even ignored files are not ours to delete.
+    std::fs::write(
+        f.tools.repo_path().join(".git/info/exclude"),
+        "resolver-cache\n",
+    )
+    .unwrap();
+    std::fs::write(
+        &resolver,
+        r#"#!/bin/sh
+printf '%s\n' 'keep this' > resolver-cache
+printf '%s\n' '{"code":"model_interactive_only","message":"This model is for chat only."}'
+"#,
+    )
+    .unwrap();
     std::fs::set_permissions(&resolver, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let refused = f.fail(&["run", "message", &id, "still blocked", "--json"]);
+    assert_eq!(refused["error"]["code"], "model_interactive_only");
+    let cache = f.worktree.join("resolver-cache");
+    assert_eq!(std::fs::read_to_string(&cache).unwrap(), "keep this\n");
+    std::fs::remove_file(cache).unwrap();
+    git(
+        f.tools.repo_path(),
+        &["worktree", "remove", f.worktree.to_str().unwrap()],
+    );
+    std::fs::write(&resolver, "#!/bin/sh\nprintf '%s\\n' '{\"model\":\"fixture/revived\",\"args\":[\"--model\",\"fixture/revived\"]}'\n").unwrap();
 
     // A working resolver now allows the next message to restore the checkout
     // and resume without depending on the caller's environment.
