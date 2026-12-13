@@ -1,0 +1,374 @@
+//! Model resolver coverage through the real native launch, publication, and
+//! supervisor paths, with disposable Git, tmux, and worker fixtures.
+
+use std::os::unix::fs::PermissionsExt as _;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+use std::time::{Duration, Instant};
+
+use serde_json::{json, Value};
+
+mod common;
+use common::{NativeSpawnTools, TestHome};
+
+struct Fixture {
+    home: TestHome,
+    tools: NativeSpawnTools,
+    worktree: PathBuf,
+}
+
+impl Fixture {
+    fn new() -> Self {
+        let home = TestHome::new();
+        let tools = NativeSpawnTools::new();
+        let worktree = tools.worktree("worker");
+        for (file, body) in [
+            (
+                "resolve",
+                r#"#!/bin/sh
+/bin/pwd -P >> "$HOME/cwd"
+/bin/cat >> "$HOME/requests"
+exec /bin/cat "$HOME/reply"
+"#,
+            ),
+            (
+                "worker",
+                r#"#!/bin/sh
+printf '%s\0' "$TASKFLEET_MODEL_RESOLVER" "$@" > "$HOME/argv-$(/usr/bin/basename "$PWD")"
+while [ ! -e "$HOME/crash" ]; do /bin/sleep 0.05; done
+case "$PWD" in *-retry) exec /bin/sleep 120;; esac
+# Hard-kill only our own Taskfleet shim to exercise the crash backstop.
+case "$(/bin/ps -o args= -p "$PPID")" in
+  *"run-worker $TASKFLEET_RUN_ID "*) kill -KILL "$PPID" ;;
+  *) exit 99 ;;
+esac
+exit 17
+"#,
+            ),
+        ] {
+            let path = home.path().join(file);
+            std::fs::write(&path, body).unwrap();
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        std::fs::write(
+            home.path().join("config.toml"),
+            format!(
+                r#"[profiles.fixture]
+description="fixture"
+capability="fast"
+residency="local"
+agents=[{{harness="pi",command=["{}","--model","fixture/requested"],telemetry="worker-v1"}}]
+[profile]
+default="fixture"
+"#,
+                home.path().join("worker").display()
+            ),
+        )
+        .unwrap();
+        Self {
+            home,
+            tools,
+            worktree,
+        }
+    }
+
+    fn command(&self) -> Command {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_taskfleet"));
+        command
+            .env("TASKFLEET_HOME", self.home.path())
+            .env("HOME", self.home.path())
+            .env_remove("TASKFLEET_MODEL_RESOLVER")
+            .env_remove("TASKFLEET_CREATOR_SESSION")
+            .env_remove("PI_CODING_AGENT_DIR")
+            .env_remove("TASKFLEET_PI_TRUST_DEFAULT");
+        command
+    }
+
+    fn create(&self, tools: &NativeSpawnTools, checkout: &Path) -> Command {
+        let mut cmd = self.command();
+        tools.configure(&mut cmd, checkout, "headless");
+        cmd.args([
+            "--output",
+            "json",
+            "run",
+            "create",
+            "--kind",
+            "spinoff",
+            "--headless",
+            "--source-branch",
+            "main",
+            "--title",
+            "model resolver fixture",
+            "--task",
+            "do work",
+        ]);
+        cmd
+    }
+
+    fn resolver(&self) -> PathBuf {
+        self.home.path().join("resolve")
+    }
+
+    fn reply(&self, reply: &Value) {
+        std::fs::write(self.home.path().join("reply"), reply.to_string()).unwrap();
+    }
+
+    fn requests(&self) -> Vec<Value> {
+        std::fs::read_to_string(self.home.path().join("requests"))
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect()
+    }
+
+    fn assert_argv(&self, name: &str, model: &str, resolver: Option<&Path>) {
+        let path = self.home.path().join(format!("argv-{name}"));
+        wait(|| path.exists());
+        let actual = std::fs::read_to_string(path).unwrap();
+        let args: Vec<_> = actual.split_terminator('\0').collect();
+        assert_eq!(
+            &args[..3],
+            &[
+                resolver.and_then(Path::to_str).unwrap_or(""),
+                "--model",
+                model
+            ]
+        );
+    }
+
+    fn show(&self, id: &str) -> Value {
+        data(
+            self.command()
+                .args(["run", "show", id, "--json"])
+                .output()
+                .unwrap(),
+        )
+    }
+
+    fn list_row(&self, id: &str) -> Value {
+        data(
+            self.command()
+                .args(["run", "list", "--json"])
+                .output()
+                .unwrap(),
+        )["runs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["run_id"] == id)
+            .unwrap()
+            .clone()
+    }
+}
+
+fn data(output: Output) -> Value {
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    serde_json::from_slice::<Value>(&output.stdout).unwrap()["data"].clone()
+}
+
+fn error(output: Output, exit: i32) -> Value {
+    assert_eq!(
+        output.status.code(),
+        Some(exit),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(output.stdout, [] as [u8; 0]);
+    serde_json::from_slice::<Value>(&output.stderr).unwrap()["error"].clone()
+}
+
+fn wait(mut ready: impl FnMut() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(25);
+    while !ready() {
+        assert!(
+            Instant::now() < deadline,
+            "fixture did not reach expected state"
+        );
+        std::thread::sleep(Duration::from_millis(30));
+    }
+}
+
+fn allowed(model: &str) -> Value {
+    json!({"model": model, "args": ["--model", model]})
+}
+
+#[test]
+fn create_checks_worktree_and_child_inherits_resolver_without_a_child_edge_on_refusal() {
+    let f = Fixture::new();
+    f.reply(&allowed("fixture/allowed"));
+    let created = data(
+        f.create(&f.tools, &f.worktree)
+            .env("TASKFLEET_MODEL_RESOLVER", f.resolver())
+            .output()
+            .unwrap(),
+    );
+    let id = created["run_id"].as_str().unwrap();
+    f.assert_argv("worker", "fixture/allowed", Some(&f.resolver()));
+    assert_eq!(
+        f.requests()[0],
+        json!({
+            "schema_version": 1, "harness": "pi", "profile": "fixture", "executable": f.home.path().join("worker"),
+            "args": ["--model", "fixture/requested"], "launch_dir": f.worktree,
+            "interaction": "autonomous", "resume_session": null,
+        })
+    );
+    assert_eq!(
+        std::fs::read_to_string(f.home.path().join("cwd"))
+            .unwrap()
+            .trim(),
+        f.worktree.canonicalize().unwrap().to_str().unwrap()
+    );
+    assert_eq!(f.show(id)["manifest"]["model"], "fixture/allowed");
+    assert_eq!(f.list_row(id)["model"], "fixture/allowed");
+
+    let child_tools = NativeSpawnTools::new();
+    let child_checkout = child_tools.worktree("child");
+    let refused =
+        json!({"code": "model_interactive_only", "message": "This model is for chat only."});
+    f.reply(&refused);
+    let child = || {
+        f.create(&child_tools, &child_checkout)
+            .args([
+                "--parent-run-id",
+                id,
+                "--parent-node-id",
+                "n-0001",
+                "--idempotency-key",
+                "model-child",
+            ])
+            .output()
+            .unwrap()
+    };
+    let rejected = error(child(), 1);
+    let child_id = rejected["details"]["run_id"].as_str().unwrap();
+    assert_eq!(rejected["code"], refused["code"]);
+    assert_eq!(rejected["message"], refused["message"]);
+    assert_eq!(f.requests()[1]["launch_dir"], json!(child_checkout));
+    assert_eq!(f.show(child_id)["manifest"]["model_refusal"], refused);
+    assert_eq!(f.list_row(child_id)["model_refusal"], refused);
+    assert_eq!(f.list_row(child_id)["status"], "failed");
+    assert_eq!(error(child(), 1), rejected);
+    assert_eq!(f.requests().len(), 2);
+    assert!(!f.home.path().join("argv-child").exists());
+    assert!(!child_checkout.exists());
+    assert!(
+        !std::fs::read_to_string(f.home.path().join("runs").join(id).join("events.jsonl"))
+            .unwrap()
+            .contains("child.spawned")
+    );
+
+    f.reply(&allowed("fixture/child"));
+    let started = data(
+        f.create(&child_tools, &child_checkout)
+            .args([
+                "--parent-run-id",
+                id,
+                "--parent-node-id",
+                "n-0001",
+                "--idempotency-key",
+                "model-child-allowed",
+            ])
+            .output()
+            .unwrap(),
+    );
+    f.assert_argv("child", "fixture/child", Some(&f.resolver()));
+    assert_eq!(
+        f.list_row(started["run_id"].as_str().unwrap())["model"],
+        "fixture/child"
+    );
+}
+
+#[test]
+fn absent_resolver_preserves_profile_argv() {
+    let f = Fixture::new();
+    let result = data(f.create(&f.tools, &f.worktree).output().unwrap());
+    f.assert_argv("worker", "fixture/requested", None);
+    let row = f.list_row(result["run_id"].as_str().unwrap());
+    assert!(row.get("model").is_none());
+    assert!(row.get("model_refusal").is_none());
+    assert!(!f.home.path().join("requests").exists());
+}
+
+#[test]
+fn unavailable_or_invalid_resolver_fails_closed() {
+    for (resolver_exists, reply) in [(false, ""), (true, "{definitely not JSON}")] {
+        let f = Fixture::new();
+        if resolver_exists {
+            std::fs::write(f.home.path().join("reply"), reply).unwrap();
+        } else {
+            std::fs::remove_file(f.resolver()).unwrap();
+        }
+        let rejected = error(
+            f.create(&f.tools, &f.worktree)
+                .env("TASKFLEET_MODEL_RESOLVER", f.resolver())
+                .output()
+                .unwrap(),
+            2,
+        );
+        assert_eq!(rejected["code"], "model_resolver_failed");
+        assert!(!rejected.to_string().contains("definitely"));
+        let row = f.list_row(rejected["details"]["run_id"].as_str().unwrap());
+        assert_eq!(row["model_refusal"]["code"], rejected["code"]);
+        assert!(!f.home.path().join("argv-worker").exists());
+        assert!(!f.worktree.exists());
+    }
+}
+
+#[test]
+fn auto_retry_checks_the_recorded_selection_again() {
+    auto_retry(false);
+}
+
+#[test]
+fn refused_auto_retry_retains_the_original_model_and_refusal() {
+    auto_retry(true);
+}
+
+fn auto_retry(refuse: bool) {
+    let f = Fixture::new();
+    std::fs::write(f.tools.repo_path().join(".git/info/exclude"), "history/\n").unwrap();
+    f.reply(&allowed("fixture/first"));
+    let result = data(
+        f.create(&f.tools, &f.worktree)
+            .env("TASKFLEET_MODEL_RESOLVER", f.resolver())
+            .env("TASKFLEET_DEATH_GRACE_SECS", "0")
+            .env("TASKFLEET_AGENT_RETRY_BACKOFF_SECS", "0")
+            .env("NATIVE_TEST_RETRY_PATHS", "1")
+            .output()
+            .unwrap(),
+    );
+    let id = result["run_id"].as_str().unwrap();
+    f.assert_argv("worker", "fixture/first", Some(&f.resolver()));
+    let refusal =
+        json!({"code": "model_interactive_only", "message": "Retry cannot launch this model."});
+    let reply = if refuse {
+        refusal.clone()
+    } else {
+        allowed("fixture/retry")
+    };
+    f.reply(&reply);
+    // Retry must not consult the user's current profile to replace the candidate.
+    std::fs::remove_file(f.home.path().join("config.toml")).unwrap();
+    std::fs::write(f.home.path().join("crash"), "").unwrap();
+    if refuse {
+        wait(|| f.list_row(id)["status"] == "failed");
+        let row = f.list_row(id);
+        assert_eq!(row["model"], "fixture/first");
+        assert_eq!(row["model_refusal"], refusal);
+        assert!(!f.home.path().join("argv-worker-retry").exists());
+    } else {
+        wait(|| f.list_row(id)["model"] == "fixture/retry");
+        f.assert_argv("worker-retry", "fixture/retry", Some(&f.resolver()));
+    }
+    let requests = f.requests();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[1]["args"], json!(["--model", "fixture/first"]));
+    assert_eq!(
+        requests[1]["launch_dir"],
+        json!(f.worktree.with_file_name("worker-retry"))
+    );
+}

@@ -307,6 +307,8 @@ pub(crate) fn reduce_event_to_ops(paths: &RunPaths, ev: &Event) -> Result<Vec<Pr
         "run.created" => reduce_run_created(paths, ev),
         "run.status" => reduce_run_status(paths, ev),
         "node.created" => reduce_node_created(paths, ev),
+        "run.model_refused" => reduce_model_refused(paths, ev),
+        "run.model_configured" => reduce_model_configured(paths, ev),
         "node.status" => reduce_node_status(paths, ev),
         "node.report" => reduce_node_report(paths, ev),
         "node.retry" => reduce_node_retry(paths, ev),
@@ -572,6 +574,10 @@ fn reduce_run_created(paths: &RunPaths, ev: &Event) -> Result<Vec<ProjectionOp>>
             .map(str::to_string),
         harness: d.get("harness").and_then(Value::as_str).map(str::to_string),
         agent_selection,
+        model_launch: crate::schema::ModelLaunch {
+            resolver: optional_value(&events_path, ev, d, "model_resolver")?,
+            ..Default::default()
+        },
         pi_trust_default: optional_value(&events_path, ev, d, "pi_trust_default")?,
         pi_trust_agent_dir: optional_value(&events_path, ev, d, "pi_trust_agent_dir")?,
         node_count: 0,
@@ -590,6 +596,72 @@ fn reduce_run_created(paths: &RunPaths, ev: &Event) -> Result<Vec<ProjectionOp>>
         cancel_reason: None,
     };
     Ok(vec![ProjectionOp::Manifest(m)])
+}
+
+fn reduce_model_configured(paths: &RunPaths, ev: &Event) -> Result<Vec<ProjectionOp>> {
+    let Some(mut manifest) = read_manifest_opt(paths)? else {
+        return Ok(vec![]);
+    };
+    if manifest.model_launch.resolver.is_some() || manifest.status.is_terminal() {
+        return Ok(vec![]);
+    }
+    let resolver = want_str(&paths.events(), ev, &ev.data, "resolver")?;
+    manifest.model_launch.resolver = Some(resolver.into());
+    manifest.schema_version = STATE_SCHEMA_VERSION;
+    Ok(vec![ProjectionOp::Manifest(manifest)])
+}
+
+fn reduce_model_refused(paths: &RunPaths, ev: &Event) -> Result<Vec<ProjectionOp>> {
+    let Some(mut manifest) = read_manifest_opt(paths)? else {
+        return Ok(vec![]);
+    };
+    if manifest.status.is_terminal() {
+        return Ok(vec![]);
+    }
+    if ev.node_id.is_none() {
+        // The staging create has no worker, and must not publish as live.
+        if manifest.node_count != 0 || manifest.status != Status::Pending {
+            return Err(corrupt(&paths.events(), ev, "requires an unstarted run"));
+        }
+        manifest.status = Status::Failed;
+    }
+    manifest.model_launch.refusal = Some(
+        serde_json::from_value(ev.data.clone())
+            .map_err(|_| corrupt(&paths.events(), ev, "invalid model refusal"))?,
+    );
+    manifest.updated_at = ev.ts;
+    Ok(vec![ProjectionOp::Manifest(manifest)])
+}
+
+fn fold_resolved_model(paths: &RunPaths, ev: &Event, manifest: &mut Manifest) -> Result<()> {
+    let Some(model) = optional_value(&paths.events(), ev, &ev.data, "resolved_model")? else {
+        return Ok(());
+    };
+    let selection: crate::schema::AgentSelection =
+        optional_value(&paths.events(), ev, &ev.data, "resolved_selection")?
+            .ok_or_else(|| corrupt(&paths.events(), ev, "missing resolver selection"))?;
+    selection
+        .validate()
+        .map_err(|reason| corrupt(&paths.events(), ev, &reason))?;
+    manifest.agent_selection = Some(selection);
+    manifest.model_launch.model = Some(model);
+    manifest.model_launch.refusal = None;
+    manifest.updated_at = ev.ts;
+    Ok(())
+}
+
+fn resolved_model_ops(paths: &RunPaths, ev: &Event, node: Node) -> Result<Vec<ProjectionOp>> {
+    let mut ops = Vec::new();
+    if ev.data.get("resolved_model").is_some_and(|v| !v.is_null()) {
+        if let Some(mut manifest) = read_manifest_opt(paths)? {
+            fold_resolved_model(paths, ev, &mut manifest)?;
+            // Commit the manifest first: the node's new attempt can already
+            // have been projected when this event is replayed.
+            ops.push(ProjectionOp::Manifest(manifest));
+        }
+    }
+    ops.push(ProjectionOp::Node(node));
+    Ok(ops)
 }
 
 fn reduce_run_status(paths: &RunPaths, ev: &Event) -> Result<Vec<ProjectionOp>> {
@@ -965,6 +1037,7 @@ fn reduce_node_created(paths: &RunPaths, ev: &Event) -> Result<Vec<ProjectionOp>
     };
     let mut ops = vec![ProjectionOp::Node(n)];
     if let Some(mut m) = read_manifest_opt(paths)? {
+        fold_resolved_model(paths, ev, &mut m)?;
         // Materialization is the point at which an implicit source branch is
         // known. Preserve an explicit run.created value; otherwise fold the
         // source discovered by the creator into the manifest in this same
@@ -981,7 +1054,13 @@ fn reduce_node_created(paths: &RunPaths, ev: &Event) -> Result<Vec<ProjectionOp>
         // and issue `manifest-counter-desync`. This op also refreshes the run's
         // last-activity timestamp.
         m.updated_at = ev.ts;
-        ops.push(ProjectionOp::Manifest(m));
+        if d.get("resolved_model").is_some_and(|v| !v.is_null()) {
+            // Replay skips an already projected node. Persist the checked
+            // selection first so the node's existence implies it is durable.
+            ops.insert(0, ProjectionOp::Manifest(m));
+        } else {
+            ops.push(ProjectionOp::Manifest(m));
+        }
     }
     Ok(ops)
 }
@@ -1279,7 +1358,7 @@ fn reduce_node_retry(paths: &RunPaths, ev: &Event) -> Result<Vec<ProjectionOp>> 
         .get("attempt")
         .and_then(Value::as_u64)
         .map_or_else(|| n.retry_attempts.saturating_add(1), |a| a as u32);
-    Ok(vec![ProjectionOp::Node(n)])
+    resolved_model_ops(paths, ev, n)
 }
 
 fn reduce_node_status(paths: &RunPaths, ev: &Event) -> Result<Vec<ProjectionOp>> {
@@ -2331,7 +2410,7 @@ fn reduce_node_resumed(paths: &RunPaths, ev: &Event) -> Result<Vec<ProjectionOp>
     }
     state.dormant_since = None;
     state.expiry_attention_at = None;
-    Ok(vec![ProjectionOp::Node(n)])
+    resolved_model_ops(paths, ev, n)
 }
 
 /// Fold `node.round_landed` (ADR 0003): `run land` (or recovery of a crashed

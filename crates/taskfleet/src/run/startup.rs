@@ -345,6 +345,7 @@ mod tests {
             notify_cmd: None,
             harness: Some("pi".into()),
             agent_selection: None,
+            model_launch: taskfleet_core::schema::ModelLaunch::default(),
             pi_trust_default: None,
             pi_trust_agent_dir: None,
             node_count: 1,

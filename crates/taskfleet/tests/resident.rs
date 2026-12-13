@@ -76,7 +76,8 @@ impl Fixture {
             .env("HOME", self.home.path())
             .env_remove("PI_CODING_AGENT_DIR")
             .env_remove("TASKFLEET_PI_TRUST_DEFAULT")
-            .env_remove("TASKFLEET_CREATOR_SESSION");
+            .env_remove("TASKFLEET_CREATOR_SESSION")
+            .env_remove("TASKFLEET_MODEL_RESOLVER");
         self.tools
             .configure(&mut command, &self.worktree, "headless");
         command
@@ -242,6 +243,119 @@ fn wait_event_count(path: &Path, kind: &str, wanted: usize) {
         "timed out waiting for {wanted} {kind}: {:?} {failures:?}",
         kinds(path)
     );
+}
+
+#[test]
+fn refused_resident_round_preserves_the_last_round_and_rechecks_its_native_session() {
+    let f = Fixture::new("pi");
+    let resolver = f.ctrl.path().join("resolve");
+    let reply = f.ctrl.path().join("reply");
+    let requests = f.ctrl.path().join("requests");
+    std::fs::write(
+        &resolver,
+        format!(
+            "#!/bin/sh\n/bin/cat >> '{}'\nexec /bin/cat '{}'\n",
+            requests.display(),
+            reply.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&resolver, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let allow = |model: &str| {
+        std::fs::write(
+            &reply,
+            json!({"model": model, "args": ["--model", model]}).to_string(),
+        )
+        .unwrap();
+    };
+    allow("fixture/first");
+    let created = f
+        .cmd()
+        .env("TASKFLEET_MODEL_RESOLVER", &resolver)
+        .args([
+            "run",
+            "create",
+            "--kind",
+            "spinoff",
+            "--headless",
+            "--title",
+            "resolver resident",
+            "--task",
+            "first round",
+            "--source-branch",
+            "main",
+            "--resident",
+            "--name",
+            "checker",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        created.status.success(),
+        "{}",
+        String::from_utf8_lossy(&created.stderr)
+    );
+    let id = serde_json::from_slice::<Value>(&created.stdout).unwrap()["data"]["run_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let first = f.argv(0);
+    assert_eq!(flag_value(&first, "--model"), "fixture/first");
+    let session = flag_value(&first, "--session");
+    f.commit("ROUND", "completed work");
+    f.report_round(&id, "first round done");
+    f.end_attempt(0, 0);
+    f.wait_exit_recorded(&id, 0);
+    let before = f.node(&id);
+    let head = git(&f.worktree, &["rev-parse", "HEAD"]);
+    f.advance_main("OTHER");
+    let refusal = json!({"code": "model_interactive_only", "message": "Use an unattended model for this round."});
+    std::fs::write(&reply, refusal.to_string()).unwrap();
+    let failed = f.fail(&["run", "message", &id, "another round", "--json"]);
+    assert_eq!(failed["error"]["code"], refusal["code"]);
+    assert_eq!(failed["error"]["message"], refusal["message"]);
+    assert_eq!(f.node(&id), before);
+    assert_eq!(git(&f.worktree, &["rev-parse", "HEAD"]), head);
+    assert!(!f.ctrl.path().join("argv-1").exists());
+    let show = f.show(&id);
+    assert_eq!(show["manifest"]["model_refusal"], refusal);
+    assert_eq!(show["manifest"]["model"], "fixture/first");
+    assert_eq!(show["resident"]["round_state"], "refused");
+    assert_eq!(show["resident"]["last_round"]["open"], true);
+    let list = f.ok(&["run", "list", "--json"]);
+    assert_eq!(list["data"]["runs"][0]["model_refusal"], refusal);
+    assert_eq!(
+        list["data"]["runs"][0]["resident"]["round_state"],
+        "refused"
+    );
+    f.ok(&["run", "land", &id, "--json"]);
+    assert_eq!(
+        git(f.tools.repo_path(), &["show", "main:ROUND"]),
+        "completed work"
+    );
+
+    allow("fixture/next");
+    f.ok(&["run", "message", &id, "retry the round", "--json"]);
+    let second = f.argv(1);
+    assert_eq!(flag_value(&second, "--session"), session);
+    assert_eq!(flag_value(&second, "--model"), "fixture/next");
+    let show = f.show(&id);
+    assert!(show["manifest"].get("model_refusal").is_none());
+    assert_eq!(show["manifest"]["model"], "fixture/next");
+    assert_eq!(show["resident"]["round_state"], "working");
+    let calls: Vec<Value> = std::fs::read_to_string(requests)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(calls.len(), 3);
+    for call in &calls[1..] {
+        assert_eq!(call["launch_dir"], json!(f.worktree));
+        assert_eq!(call["args"], json!(["--model", "fixture/first"]));
+        assert_eq!(call["resume_session"]["harness"], "pi");
+        assert_eq!(call["resume_session"]["path"], session);
+    }
 }
 
 fn flag_value<'a>(argv: &'a [String], flag: &str) -> &'a str {
@@ -1329,7 +1443,7 @@ fn refusals_beside_a_waiting_resident_touch_nothing() {
     assert!(f.supervisor_live(&id));
     std::fs::remove_dir(&staging).unwrap();
 
-    let refused = refusal(&f.upgrade(&["--allow-live-runs", "--target-state-schema", "2"], ""));
+    let refused = refusal(&f.upgrade(&["--allow-live-runs", "--target-state-schema", "1"], ""));
     assert_eq!(
         refused["code"], "upgrade_state_schema_incompatible",
         "{refused}"

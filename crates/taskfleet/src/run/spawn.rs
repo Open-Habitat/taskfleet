@@ -52,8 +52,6 @@ pub struct SpawnRequest<'a> {
     // receives the run kind as `--type`; production workmux naming does not.
     #[allow(dead_code)]
     pub kind: &'a str,
-    /// Absolute generated launcher passed as one opaque workmux agent command.
-    pub agent: Option<&'a str>,
     pub branch: &'a str,
     pub prompt_file: &'a Path,
     pub layout: Option<&'a str>,
@@ -63,9 +61,6 @@ pub struct SpawnRequest<'a> {
     pub agent_startup_timeout: u32,
     pub source_branch: Option<&'a str>,
     pub cwd: Option<&'a Path>,
-    /// Expected private handshake for `agent`. Native materialization refuses
-    /// an unbound launcher.
-    pub launcher: Option<&'a AgentLauncher>,
     /// Persistent retention requires a reboot-safe tmux server identity.
     pub require_server_identity: bool,
 }
@@ -175,7 +170,8 @@ pub fn write_agent_launcher(
 }
 
 /// The recorded native session a resident round resumes (ADR 0003).
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(tag = "harness", rename_all = "snake_case")]
 pub enum ResumeSession {
     /// Reopen the exact Taskfleet-owned Pi transcript (`--session <path>`).
     Pi { session_id: String, path: PathBuf },
@@ -197,6 +193,53 @@ pub struct LaunchOptions {
     pub trust_source: Option<PathBuf>,
     pub pi_trust_default: Option<PiTrustDefault>,
     pub pi_trust_agent_dir: Option<String>,
+    /// Explicit propagation across tmux servers with stale environments.
+    pub model_resolver: Option<String>,
+}
+
+/// The resolver may replace candidate args, but it does not own native
+/// session identity or the hooks Taskfleet binds to it.
+pub(super) fn validate_candidate_session_args(
+    selected: &taskfleet_core::SelectedAgentCandidate,
+) -> Result<(), CliError> {
+    for arg in selected.command.iter().skip(1) {
+        let flag = arg.split_once('=').map_or(arg.as_str(), |(name, _)| name);
+        let conflicts = match selected.harness.as_str() {
+            "pi" => {
+                matches!(
+                    flag,
+                    "--session"
+                        | "--session-id"
+                        | "--session-dir"
+                        | "--continue"
+                        | "--resume"
+                        | "--fork"
+                ) || matches!(arg.as_str(), "-c" | "--no-session")
+                    || arg.starts_with("-r")
+            }
+            // Claude settings can replace the session-bound hooks.
+            "claude" => {
+                matches!(
+                    flag,
+                    "--settings" | "--session-id" | "--resume" | "--continue" | "--fork-session"
+                ) || arg == "-c"
+                    || arg.starts_with("-r")
+            }
+            _ => continue,
+        };
+        if conflicts || arg == "--" {
+            let description = if selected.harness == "pi" {
+                "Pi candidate argv contains Taskfleet-owned session flag"
+            } else {
+                "Claude candidate argv contains Taskfleet-owned settings/session flag"
+            };
+            return Err(CliError::user(
+                "recorded_agent_session_conflict",
+                format!("{description} {arg:?}"),
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// [`write_agent_launcher`] with resident options: resume a recorded session
@@ -217,6 +260,7 @@ pub fn write_agent_launcher_with(
             "recorded selected candidate has an empty argv",
         ));
     }
+    validate_candidate_session_args(selected)?;
     taskfleet_core::RunId::parse_str(run_id)
         .map_err(|e| CliError::system("recorded_run_id_invalid", e.to_string()))?;
     let node = taskfleet_core::NodeId::parse_str(node_id)
@@ -231,33 +275,6 @@ pub fn write_agent_launcher_with(
         node.as_str()
     ));
     let pi_session = if selected.harness == "pi" {
-        for arg in &selected.command[1..] {
-            if matches!(
-                arg.as_str(),
-                "--session"
-                    | "--session-id"
-                    | "--session-dir"
-                    | "--continue"
-                    | "-c"
-                    | "--resume"
-                    | "-r"
-                    | "--fork"
-                    | "--no-session"
-            ) || arg == "--"
-                || arg.starts_with("--session=")
-                || arg.starts_with("--session-id=")
-                || arg.starts_with("--session-dir=")
-                || arg.starts_with("--continue=")
-                || arg.starts_with("--resume=")
-                || arg.starts_with("--fork=")
-                || (arg.starts_with("-r") && arg.len() > 2)
-            {
-                return Err(CliError::user(
-                    "recorded_agent_session_conflict",
-                    format!("Pi candidate argv contains Taskfleet-owned session flag {arg:?}"),
-                ));
-            }
-        }
         // Keep the live writer in a run-bound private area outside the staging
         // directory that publication renames. This lets Pi start before
         // publication (preserving the live-worker transaction) while never
@@ -397,26 +414,6 @@ pub fn write_agent_launcher_with(
         }
     }
     let claude_session = if selected.harness == "claude" {
-        // These flags could replace our session-bound hooks or direct them at a
-        // resumed unrelated session. Reject rather than silently override policy.
-        for arg in &selected.command[1..] {
-            if [
-                "--settings",
-                "--session-id",
-                "--resume",
-                "--continue",
-                "--fork-session",
-            ]
-            .iter()
-            .any(|flag| arg == flag || arg.starts_with(&format!("{flag}=")))
-                || arg == "--"
-                || arg == "-c"
-                || arg.starts_with("-r")
-            {
-                return Err(CliError::user("recorded_agent_session_conflict",
-                    format!("Claude candidate argv contains Taskfleet-owned settings/session flag {arg:?}")));
-            }
-        }
         match &options.resume {
             Some(ResumeSession::Claude { session_id }) => Some(session_id.clone()),
             Some(ResumeSession::Pi { .. }) => {
@@ -513,6 +510,14 @@ pub fn write_agent_launcher_with(
     let mut body =
         b"#!/bin/sh\nset -eu\nunset TASKFLEET_RUN_ID TASKFLEET_NODE_ID TASKFLEET_ATTEMPT TASKFLEET_CREATOR_SESSION\n"
             .to_vec();
+    if let Some(resolver) = &options.model_resolver {
+        writeln!(
+            body,
+            "export TASKFLEET_MODEL_RESOLVER={}",
+            shell_literal(resolver)
+        )
+        .unwrap();
+    }
     if selected.supports_worker_telemetry_v1() {
         writeln!(body, "export TASKFLEET_RUN_ID={}", shell_literal(run_id)).unwrap();
         writeln!(body, "export TASKFLEET_NODE_ID={}", shell_literal(node_id)).unwrap();
@@ -701,18 +706,117 @@ pub fn verify_identity(pid: u32, start_time: u64, start_identity: &str) -> Resul
     Ok(())
 }
 
-/// Native materialization. The launcher handshake supplies the stable pane ID
-/// from inside the live pane, eliminating the old name-lookup settle retry.
-pub fn materialize_native(req: &SpawnRequest<'_>) -> Result<SpawnOutcome, CliError> {
-    #[cfg(test)]
-    if let Some(result) = test_script_materialize(req) {
-        return result;
+/// A model rejection is not a transient tmux or Git launch failure.
+#[derive(Debug)]
+pub enum LaunchFailure {
+    Launch(CliError),
+    Model(super::model_resolver::Rejected),
+}
+
+impl From<CliError> for LaunchFailure {
+    fn from(error: CliError) -> Self {
+        Self::Launch(error)
     }
-    materialize(req)
+}
+
+/// Native materialization. The launcher handshake supplies the stable pane ID
+/// from inside the live pane. With a resolver, build the launcher only after it
+/// approves a concrete selection in the actual worktree.
+pub fn materialize_native(
+    req: &SpawnRequest<'_>,
+    run_dir: &Path,
+    resolver: Option<&str>,
+    selection: &mut taskfleet_core::AgentSelection,
+    build: impl FnOnce(&taskfleet_core::AgentSelection) -> Result<AgentLauncher, CliError>,
+) -> Result<(SpawnOutcome, AgentLauncher, Option<String>), LaunchFailure> {
+    let mut launch = None;
+    let mut model = None;
+    let result = if let Some(resolver) = resolver {
+        let gate = LaunchGate::new(run_dir)?;
+        let agent = os_string(&gate.waiting)?;
+        materialize(req, &agent, |cwd| {
+            model = Some(
+                super::model_resolver::resolve(resolver, selection, cwd, None)
+                    .map_err(LaunchFailure::Model)?,
+            );
+            let launcher = build(selection)?;
+            launch = Some(launcher.clone());
+            gate.open(cwd, &launcher)?;
+            Ok(launcher)
+        })
+    } else {
+        let launcher = build(selection)?;
+        let agent = os_string(launcher.path())?;
+        launch = Some(launcher.clone());
+        #[cfg(test)]
+        let fixture = test_script_materialize(req, &agent);
+        #[cfg(not(test))]
+        let fixture: Option<Result<SpawnOutcome, CliError>> = None;
+        fixture.map_or_else(
+            || materialize(req, &agent, |_| Ok(launcher)),
+            |r| r.map_err(Into::into),
+        )
+    };
+    match result {
+        Ok(outcome) => Ok((
+            outcome,
+            launch.expect("successful spawn built a launcher"),
+            model,
+        )),
+        Err(error) => {
+            if let Some(launcher) = launch {
+                launcher.cleanup_private_session();
+            }
+            Err(error)
+        }
+    }
+}
+
+/// Workmux owns checkout creation and starts the pane as part of `add`. Keep
+/// that pane parked until `workmux path` identifies the actual checkout and the
+/// resolver succeeds there. No handshake or harness runs while it is parked.
+struct LaunchGate {
+    _dir: tempfile::TempDir,
+    waiting: PathBuf,
+    ready: PathBuf,
+}
+
+impl LaunchGate {
+    fn new(parent: &Path) -> Result<Self, CliError> {
+        let dir = tempfile::Builder::new()
+            .prefix("launch-")
+            .tempdir_in(parent)
+            .map_err(|e| io_error("create launch gate", parent, e))?;
+        let path = dir
+            .path()
+            .canonicalize()
+            .map_err(|e| io_error("resolve launch gate", dir.path(), e))?;
+        let waiting = path.join("wait");
+        let ready = path.join("ready");
+        let ready_literal = shell_literal(&os_string(&ready)?);
+        let script = format!("#!/bin/sh\nset -eu\nremaining=1200\nwhile [ ! -x {ready_literal} ]; do\n    [ \"$remaining\" -gt 0 ] && [ -x \"$0\" ] || exit 1\n    remaining=$((remaining - 1))\n    /bin/sleep 0.1\ndone\nexec {ready_literal} \"$@\"\n");
+        write_executable(&waiting, script.as_bytes())?;
+        Ok(Self {
+            _dir: dir,
+            waiting,
+            ready,
+        })
+    }
+
+    fn open(&self, cwd: &Path, launcher: &AgentLauncher) -> Result<(), CliError> {
+        let cwd = shell_literal(&os_string(cwd)?);
+        let launcher = shell_literal(&os_string(launcher.path())?);
+        let script =
+            format!("#!/bin/sh\nset -eu\n[ . -ef {cwd} ] || exit 1\nexec {launcher} \"$@\"\n");
+        write_executable(&self.ready, script.as_bytes())
+    }
 }
 
 #[cfg(test)]
-fn test_script_materialize(req: &SpawnRequest<'_>) -> Option<Result<SpawnOutcome, CliError>> {
+fn test_script_materialize(
+    req: &SpawnRequest<'_>,
+    agent: &str,
+) -> Option<Result<SpawnOutcome, CliError>> {
     #[derive(serde::Deserialize)]
     struct FixtureOutcome {
         branch: String,
@@ -737,9 +841,7 @@ fn test_script_materialize(req: &SpawnRequest<'_>) -> Option<Result<SpawnOutcome
     // Legacy supervisor fixtures launch their own sleeping worker. The one
     // launcher-boundary test opts in with an explicit test self executable.
     if std::env::var_os("TASKFLEET_TEST_SELF_EXE").is_some() {
-        if let Some(agent) = req.agent {
-            command.args(["--agent", agent]);
-        }
+        command.args(["--agent", agent]);
     }
     if let Some(session) = req.parent_session {
         command.args(["--parent-session", session]);
@@ -790,26 +892,12 @@ fn test_script_materialize(req: &SpawnRequest<'_>) -> Option<Result<SpawnOutcome
     )
 }
 
-fn materialize(req: &SpawnRequest<'_>) -> Result<SpawnOutcome, CliError> {
+fn materialize(
+    req: &SpawnRequest<'_>,
+    agent: &str,
+    launcher_for: impl FnOnce(&Path) -> Result<AgentLauncher, LaunchFailure>,
+) -> Result<SpawnOutcome, LaunchFailure> {
     validate_request(req)?;
-    let launcher = req.launcher.ok_or_else(|| {
-        CliError::system(
-            "worker_launcher_required",
-            "native materialization requires an attempt-bound generated launcher",
-        )
-    })?;
-    let agent = req.agent.ok_or_else(|| {
-        CliError::system(
-            "worker_launcher_required",
-            "native materialization requires the generated launcher path",
-        )
-    })?;
-    if Path::new(agent) != launcher.path() {
-        return Err(CliError::system(
-            "worker_launcher_binding_mismatch",
-            "workmux agent path is not the expected generated launcher",
-        ));
-    }
     let cwd = req.cwd.unwrap_or_else(|| Path::new("."));
     let parent_session = req.parent_session;
     let session = ensure_session(parent_session, cwd)?;
@@ -849,7 +937,8 @@ fn materialize(req: &SpawnRequest<'_>) -> Result<SpawnOutcome, CliError> {
                 add.status.code(),
                 String::from_utf8_lossy(&add.stderr).trim()
             ),
-        ));
+        )
+        .into());
     }
 
     let path_out = command_output(
@@ -865,12 +954,14 @@ fn materialize(req: &SpawnRequest<'_>) -> Result<SpawnOutcome, CliError> {
         return Err(CliError::system(
             "worktree_path_unresolved",
             "workmux path did not return an existing directory",
-        ));
+        )
+        .into());
     }
     rollback.worktree_path = Some(worktree.clone());
+    let launcher = launcher_for(Path::new(&worktree))?;
 
     let handshake = await_handshake(
-        launcher,
+        &launcher,
         Duration::from_secs(u64::from(req.agent_startup_timeout)),
     )?;
     // The helper returns immediately and the shell execs the candidate with the
@@ -896,7 +987,7 @@ fn materialize(req: &SpawnRequest<'_>) -> Result<SpawnOutcome, CliError> {
         return Err(CliError::system(
             "tmux_server_identity_unavailable",
             "persistent tmux retention requires an exact socket, server PID, and PID start identity",
-        ));
+        ).into());
     }
 
     let dest = Path::new(&worktree)

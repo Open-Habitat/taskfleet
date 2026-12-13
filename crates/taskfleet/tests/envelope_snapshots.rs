@@ -82,7 +82,8 @@ fn bin(home: &TempDir) -> Command {
     c.env_remove("TASKFLEET_HARNESS")
         .env_remove("TASKFLEET_PROFILE")
         .env_remove("TASKFLEET_CREATOR_SESSION")
-        .env_remove("TASKFLEET_PI_TRUST_DEFAULT");
+        .env_remove("TASKFLEET_PI_TRUST_DEFAULT")
+        .env_remove("TASKFLEET_MODEL_RESOLVER");
     // A snapshot test must fail, never wedge CI — guard the streaming
     // verb (`event tail`) against a future default-follow regression.
     c.timeout(Duration::from_secs(30));
@@ -360,6 +361,63 @@ fn skill_envelopes() {
 // ----------------------------------------------------------------------
 // run
 // ----------------------------------------------------------------------
+
+#[test]
+fn model_refusal_envelopes() {
+    let home = TempDir::new().unwrap();
+    let create = || {
+        let mut command = bin(&home);
+        command.args([
+            "run",
+            "create",
+            "--kind",
+            "spinoff",
+            "--title",
+            "model check fixture",
+            "--idempotency-key",
+            "model-check",
+            "--json",
+        ]);
+        command
+    };
+    let out = ok_stdout(&mut create());
+    let id = data_value(&out)["data"]["run_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let red = redactions(&home, Some(&id));
+    // A trusted producer uses the core append API; `event create` does not
+    // expose model-policy transitions.
+    let run_id = taskfleet_core::RunId::parse_str(&id).unwrap();
+    let paths = taskfleet_core::RunPaths::from_validated(
+        taskfleet_core::run_dir(home.path(), &run_id),
+        run_id,
+    )
+    .unwrap();
+    taskfleet_core::append_and_apply_event(
+        &paths,
+        "run.model_refused",
+        None,
+        None,
+        json!({"code": "model_interactive_only", "message": "This model is for chat only."}),
+    )
+    .unwrap();
+    snapshot(
+        "run_create_model_refused_error",
+        &err_stderr(&mut create(), 1),
+        &red,
+    );
+    snapshot(
+        "run_show_model_refused_json",
+        &ok_stdout(bin(&home).args(["run", "show", &id, "--json"])),
+        &red,
+    );
+    snapshot(
+        "run_list_model_refused_json",
+        &ok_stdout(bin(&home).args(["run", "list", "--json"])),
+        &red,
+    );
+}
 
 #[test]
 fn run_create_envelopes() {

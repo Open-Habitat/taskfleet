@@ -24,6 +24,7 @@ pub mod list;
 pub mod merge;
 pub mod merge_recovery;
 pub mod message;
+pub(crate) mod model_resolver;
 pub mod no_progress;
 pub mod ownership;
 pub mod reattach;

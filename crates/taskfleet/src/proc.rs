@@ -73,10 +73,21 @@ pub enum TimedOutcome {
 /// On overrun the child's process *group* is `SIGKILLed` (reaping any subprocess
 /// it forked) and the run reports [`TimedOutcome::TimedOut`]. The deadline is
 /// polled every [`POLL_INTERVAL`]; latency is bounded by it.
-pub fn run_with_timeout(mut cmd: Command, timeout: Duration, cap: usize) -> TimedOutcome {
+pub fn run_with_timeout(cmd: Command, timeout: Duration, cap: usize) -> TimedOutcome {
+    run_with_timeout_input(cmd, timeout, cap, Stdio::null())
+}
+
+/// The same bounded capture with a pre-buffered input file. No pipe writer
+/// is needed, even if the child never reads stdin.
+pub fn run_with_timeout_input(
+    mut cmd: Command,
+    timeout: Duration,
+    cap: usize,
+    stdin: Stdio,
+) -> TimedOutcome {
     use std::os::unix::process::CommandExt;
 
-    cmd.stdin(Stdio::null());
+    cmd.stdin(stdin);
     cmd.stdout(Stdio::piped());
     cmd.stderr(Stdio::piped());
     // Own process group so an early stop can reap the whole tree, not just the

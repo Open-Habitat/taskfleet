@@ -14,6 +14,19 @@ pub const HOME_ENV: &str = "TASKFLEET_HOME";
 pub const PROFILE_ENV: &str = "TASKFLEET_PROFILE";
 pub const PI_TRUST_DEFAULT_ENV: &str = "TASKFLEET_PI_TRUST_DEFAULT";
 
+/// Operator-owned executable path. Empty or relative is configured but invalid,
+/// never a request to disable the check.
+pub fn model_resolver() -> Result<Option<String>, CliError> {
+    match std::env::var("TASKFLEET_MODEL_RESOLVER") {
+        Ok(value) => Ok(Some(value)),
+        Err(std::env::VarError::NotPresent) => Ok(None),
+        Err(std::env::VarError::NotUnicode(_)) => Err(CliError::system(
+            "model_resolver_failed",
+            "TASKFLEET_MODEL_RESOLVER is not UTF-8",
+        )),
+    }
+}
+
 pub fn pi_trust_default() -> Result<Option<taskfleet_core::schema::PiTrustDefault>, CliError> {
     match std::env::var(PI_TRUST_DEFAULT_ENV) {
         Ok(value) => crate::run::parse_pi_trust_default(&value)

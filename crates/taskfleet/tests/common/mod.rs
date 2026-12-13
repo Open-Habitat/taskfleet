@@ -129,6 +129,10 @@ exit 1
         write(
             "workmux",
             r#"#!/bin/sh
+# Auto-retry creates a fresh worktree before releasing the stale one.
+if [ -n "${NATIVE_TEST_RETRY_PATHS:-}" ]; then
+  case "${2:-}" in *-r[0-9]*) NATIVE_TEST_WORKTREE="$NATIVE_TEST_WORKTREE-retry";; esac
+fi
 case "$1" in
   add)
     /bin/pwd -P > "$NATIVE_TEST_WORKMUX_CWD"
@@ -150,6 +154,7 @@ case "$1" in
     if [ -n "${NATIVE_TEST_SERVER_CREATOR_SESSION:-}" ]; then
       export TASKFLEET_CREATOR_SESSION="$NATIVE_TEST_SERVER_CREATOR_SESSION"
     fi
+    cd "$NATIVE_TEST_WORKTREE" || exit 1
     TMUX_PANE=%77 "$agent" -- "$text" </dev/null >"$NATIVE_TEST_AGENT_STDOUT" 2>"$NATIVE_TEST_AGENT_STDERR" &
     pid=$!
     echo "$pid" > "$NATIVE_TEST_AGENT_PID"

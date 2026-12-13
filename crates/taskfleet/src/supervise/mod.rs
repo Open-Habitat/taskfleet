@@ -2466,10 +2466,35 @@ fn reconcile_agent_retries(
         //     re-verify depends on, silently collapsing the budget);
         //   - the fresh worker uses a distinct `-rN` branch name, so it never
         //     collides with the stale one still on disk.
+        if let Some(refusal) = &manifest.model_launch.refusal {
+            if terminalize_respawn_failure(paths, &nid, &node_id, attempt, &refusal.message) {
+                retry_states.remove(&node_id);
+            }
+            continue;
+        }
         let outcome = respawn_agent(paths, &node, &manifest, attempt);
         let mut spawn = match outcome {
             Ok(s) => s,
-            Err(e) => {
+            Err(crate::run::spawn::LaunchFailure::Model(refusal)) => {
+                match refusal.record(paths, Some(&nid)) {
+                    Ok(()) => {
+                        let error = refusal.into_error(paths.run_id.as_str());
+                        if terminalize_respawn_failure(
+                            paths,
+                            &nid,
+                            &node_id,
+                            attempt,
+                            &error.message,
+                        ) {
+                            retry_states.remove(&node_id);
+                        }
+                    }
+                    Err(error) => warn!(target: "taskfleet::supervise", node = %node_id,
+                        error = %error.message, "could not record model refusal"),
+                }
+                continue;
+            }
+            Err(crate::run::spawn::LaunchFailure::Launch(e)) => {
                 // native materializer failed: broken spawn infrastructure, NOT a dying agent.
                 // The stale worktree is untouched, so this is a clean retry. Bounded
                 // in memory so a host that cannot spawn cannot loop forever.
@@ -2552,7 +2577,7 @@ fn reconcile_agent_retries(
             retry_states.remove(&node_id);
             continue;
         }
-        let data = json!({
+        let mut data = json!({
             "attempt": attempt,
             "reason": reason,
             "branch": spawn.branch,
@@ -2574,6 +2599,9 @@ fn reconcile_agent_retries(
             "agent_pid_start_time": spawn.agent_pid_start_time,
             "agent_pid_start_identity": spawn.agent_pid_start_identity,
         });
+        if let Some((model, selection)) = &spawn.resolution {
+            crate::run::model_resolver::add_selection(&mut data, Some(model), selection);
+        }
         let lock = guard.witness();
         if let Err(e) =
             append_and_apply_unlocked(&lock, paths, "node.retry", Some(&nid), None, data)
@@ -2714,6 +2742,7 @@ struct RespawnOutcome {
     agent_pid_start_time: Option<Timestamp>,
     agent_pid_start_identity: String,
     materialization: Option<crate::run::spawn::SpawnOutcome>,
+    resolution: Option<(String, taskfleet_core::AgentSelection)>,
 }
 
 /// Default startup window the retry re-spawn gives a fresh agent to become
@@ -2730,7 +2759,8 @@ fn respawn_agent(
     node: &Node,
     manifest: &taskfleet_core::Manifest,
     attempt: u32,
-) -> Result<RespawnOutcome, CliError> {
+) -> Result<RespawnOutcome, crate::run::spawn::LaunchFailure> {
+    use crate::run::{model_resolver, spawn};
     let prompt_path = paths.root.join("prompt.md");
     if !prompt_path.exists() {
         return Err(CliError::system(
@@ -2739,7 +2769,8 @@ fn respawn_agent(
                 "prompt file {} not found for re-spawn",
                 prompt_path.display()
             ),
-        ));
+        )
+        .into());
     }
     // Absolutize the prompt path: `respawn_agent` sets the native materializer's cwd to the
     // source repo, so a relative prompt path would otherwise resolve against the
@@ -2762,45 +2793,27 @@ fn respawn_agent(
                 format!("cannot derive state root from {}", paths.root.display()),
             )
         })?;
-    let builtin_selection;
-    let selection = if let Some(selection) = manifest.agent_selection.as_ref() {
-        selection
-    } else {
-        builtin_selection = crate::run::spawn::builtin_agent_selection(
-            manifest
-                .harness
-                .as_deref()
-                .unwrap_or(crate::harness::DEFAULT_HARNESS),
-            true,
-        );
-        &builtin_selection
-    };
-    let agent_launcher = crate::run::spawn::write_agent_launcher_with(
-        &paths.root,
-        state_root,
-        selection,
-        manifest.run_id.as_str(),
-        node.node_id.as_str(),
-        attempt,
-        &crate::run::spawn::LaunchOptions {
-            trust_source: source_repo.map(std::path::Path::to_path_buf),
-            pi_trust_default: manifest.pi_trust_default,
-            pi_trust_agent_dir: manifest.pi_trust_agent_dir.clone(),
-            ..Default::default()
-        },
-    )?;
-    let agent = Some(agent_launcher.path().to_str().ok_or_else(|| {
-        CliError::system(
-            "agent_launcher_path_invalid",
-            format!(
-                "agent launcher path is not UTF-8: {}",
-                agent_launcher.path().display()
-            ),
+    let mut selection = crate::run::resume::recorded_selection(manifest);
+    let resolver = model_resolver::for_existing(paths, manifest)?;
+    let build_launcher = |selection: &taskfleet_core::AgentSelection| {
+        spawn::write_agent_launcher_with(
+            &paths.root,
+            state_root,
+            selection,
+            manifest.run_id.as_str(),
+            node.node_id.as_str(),
+            attempt,
+            &spawn::LaunchOptions {
+                trust_source: source_repo.map(Path::to_path_buf),
+                pi_trust_default: manifest.pi_trust_default,
+                pi_trust_agent_dir: manifest.pi_trust_agent_dir.clone(),
+                model_resolver: resolver.clone(),
+                ..Default::default()
+            },
         )
-    })?);
-    let req = crate::run::spawn::SpawnRequest {
+    };
+    let req = spawn::SpawnRequest {
         kind: crate::run::kind_kebab(node.kind),
-        agent,
         branch: &branch,
         prompt_file: &prompt_path,
         layout: None,
@@ -2810,16 +2823,15 @@ fn respawn_agent(
         agent_startup_timeout: AGENT_RESPAWN_STARTUP_TIMEOUT,
         source_branch,
         cwd: source_repo,
-        launcher: Some(&agent_launcher),
         require_server_identity: manifest.tmux_retention.is_some(),
     };
-    let outcome = match crate::run::spawn::materialize_native(&req) {
-        Ok(outcome) => outcome,
-        Err(error) => {
-            agent_launcher.cleanup_private_session();
-            return Err(error);
-        }
-    };
+    let (outcome, agent_launcher, resolved_model) = spawn::materialize_native(
+        &req,
+        &paths.root,
+        resolver.as_deref(),
+        &mut selection,
+        build_launcher,
+    )?;
     // Re-verify the freshly discovered PID is still alive (mirrors `run create`),
     // so a re-spawn that raced a just-died agent is treated as a spawn failure
     // rather than recording a dead pid onto the node.
@@ -2830,7 +2842,7 @@ fn respawn_agent(
     ) {
         drop(outcome);
         agent_launcher.cleanup_private_session();
-        return Err(error);
+        return Err(error.into());
     }
     Ok(RespawnOutcome {
         branch: outcome.branch.clone(),
@@ -2855,6 +2867,7 @@ fn respawn_agent(
         .ok(),
         agent_pid_start_identity: outcome.agent_start_identity.clone(),
         materialization: Some(outcome),
+        resolution: resolved_model.map(|model| (model, selection)),
     })
 }
 

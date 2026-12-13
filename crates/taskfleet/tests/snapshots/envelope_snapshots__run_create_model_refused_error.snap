@@ -1,0 +1,6 @@
+---
+source: crates/taskfleet/tests/envelope_snapshots.rs
+assertion_line: 241
+expression: value
+---
+{"schema_version":1,"error":{"code":"model_interactive_only","message":"This model is for chat only.","details":{"run_id":"[RUN_ID]"}}}

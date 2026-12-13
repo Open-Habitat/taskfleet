@@ -209,6 +209,10 @@ pub struct ManifestView<'a> {
     /// Recorded create-time profile resolution, or the explicit legacy marker
     /// for manifests that predate/profile-opt out of this metadata.
     pub selection: AgentSelectionView<'a>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model_refusal: Option<&'a taskfleet_core::schema::ModelRefusal>,
     pub node_count: u32,
     pub created_by_run_id: Option<&'a RunId>,
     pub created_by_session: Option<&'a taskfleet_core::schema::CreatorSession>,
@@ -242,6 +246,8 @@ impl<'a> From<&'a Manifest> for ManifestView<'a> {
                 AgentSelectionView::Legacy("legacy-unrecorded"),
                 AgentSelectionView::Recorded,
             ),
+            model: m.model_launch.model.as_deref(),
+            model_refusal: m.model_launch.refusal.as_ref(),
             node_count: m.node_count,
             created_by_run_id: m.created_by_run_id.as_ref(),
             created_by_session: m.created_by_session.as_ref(),
@@ -293,6 +299,10 @@ pub struct RunSummary {
     /// recorded at `run create`. `null` for a legacy run created before harness
     /// selection existed.
     pub harness: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model_refusal: Option<taskfleet_core::schema::ModelRefusal>,
     /// Read-only transcript discovery for every recorded node, sorted by node id.
     pub node_transcripts: Vec<crate::run::transcripts::NodeTranscript>,
     pub node_count: u32,
@@ -589,6 +599,8 @@ impl From<&Manifest> for RunSummary {
             source_branch: m.source_branch.clone(),
             worktree_path: None,
             harness: m.harness.clone(),
+            model: m.model_launch.model.clone(),
+            model_refusal: m.model_launch.refusal.clone(),
             node_transcripts: Vec::new(),
             node_count: m.node_count,
             created_by_run_id: m.created_by_run_id.as_ref().map(ToString::to_string),
@@ -648,6 +660,7 @@ mod tests {
             notify_cmd: None,
             harness: None,
             agent_selection: None,
+            model_launch: taskfleet_core::schema::ModelLaunch::default(),
             pi_trust_default: None,
             pi_trust_agent_dir: None,
             node_count: 0,

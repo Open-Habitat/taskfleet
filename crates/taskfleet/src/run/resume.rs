@@ -293,7 +293,7 @@ pub(crate) fn resume(
         .with_invalid_value(paths.run_id.to_string()));
     }
     let state_root = root;
-    let selection = recorded_selection(&manifest);
+    let mut selection = recorded_selection(&manifest);
     let harness = selection.selected.harness.clone();
     let session = recorded_session(&harness, state_root, &node)?;
 
@@ -335,6 +335,20 @@ pub(crate) fn resume(
     if worktree_recreated {
         recreate_worktree(&repo, &worktree, &branch, &source)?;
     }
+    let resolver = super::model_resolver::for_existing(paths, &manifest)?;
+    let resolved_model = if let Some(resolver) = &resolver {
+        match super::model_resolver::resolve(resolver, &mut selection, &worktree, Some(&session)) {
+            Ok(model) => Some(model),
+            Err(refusal) => {
+                refusal.record(paths, Some(node_id))?;
+                return Err(refusal.into_error(paths.run_id.as_str()));
+            }
+        }
+    } else {
+        None
+    };
+    // Refusals leave the last reported round landable, even if rebasing
+    // onto the current source would conflict.
     let rebase = rebase_onto_source(&worktree, &branch, &source)?;
     let base_sha = match &rebase {
         RebaseOutcome::UpToDate { source_oid } | RebaseOutcome::Rebased { source_oid } => {
@@ -379,6 +393,7 @@ pub(crate) fn resume(
             trust_source: Some(repo.clone()),
             pi_trust_default: manifest.pi_trust_default,
             pi_trust_agent_dir: manifest.pi_trust_agent_dir.clone(),
+            model_resolver: resolver,
         },
     )?;
 
@@ -443,7 +458,7 @@ pub(crate) fn resume(
     };
 
     let started_at = Timestamp::now();
-    let data = json!({
+    let mut data = json!({
         "attempt": attempt,
         "message_id": message_id,
         "base_sha": base_sha,
@@ -478,6 +493,7 @@ pub(crate) fn resume(
         .ok(),
         "agent_pid_start_identity": outcome.agent_start_identity,
     });
+    super::model_resolver::add_selection(&mut data, resolved_model.as_deref(), &selection);
     let appended = (|| -> Result<(), CliError> {
         let guard = RunLock::acquire_existing(&paths.lock()).map_err(from_core)?;
         // The resident lock excludes other resumes; re-check that nothing else
@@ -539,7 +555,7 @@ pub(crate) fn resume(
 }
 
 /// The recorded launch selection, or the historical built-in for old runs.
-fn recorded_selection(manifest: &Manifest) -> taskfleet_core::AgentSelection {
+pub(crate) fn recorded_selection(manifest: &Manifest) -> taskfleet_core::AgentSelection {
     manifest.agent_selection.clone().unwrap_or_else(|| {
         spawn::builtin_agent_selection(
             manifest

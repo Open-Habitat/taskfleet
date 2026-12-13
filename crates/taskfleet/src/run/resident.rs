@@ -366,6 +366,8 @@ pub enum RoundState {
     /// Idle expiry removed the worktree of a wholly landed round; the next
     /// message recreates it and resumes the same session.
     Dormant,
+    /// A requested next launch failed its model check; the last report stays open.
+    Refused,
 }
 
 impl RoundState {
@@ -375,6 +377,7 @@ impl RoundState {
             Self::Working => "working",
             Self::Waiting => "waiting",
             Self::Dormant => "dormant",
+            Self::Refused => "refused",
         }
     }
 }
@@ -457,7 +460,13 @@ pub fn view(manifest: &Manifest, node: Option<&Node>) -> Option<ResidentView> {
     let state = node.and_then(|n| n.resident.as_deref());
     Some(ResidentView {
         name: policy.name.clone(),
-        round_state: round_state(state),
+        round_state: if manifest.model_launch.refusal.is_some()
+            && node.is_some_and(|n| !n.status.is_terminal())
+        {
+            RoundState::Refused
+        } else {
+            round_state(state)
+        },
         rounds_reported: state.map_or(0, |s| s.rounds_reported),
         worker_running: node.is_some_and(|n| n.worker_exit.is_none() && !n.status.is_terminal()),
         idle_expiry_secs: policy.idle_expiry_secs,

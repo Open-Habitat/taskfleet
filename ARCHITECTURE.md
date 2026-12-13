@@ -91,7 +91,9 @@ contract, display-only expiration boundary and regression evidence.
 
 State lives under `~/.taskfleet` by default. `TASKFLEET_HOME` can select a
 different root and `TASKFLEET_PROFILE` can select a configured profile. The
-resolver never probes or moves any other product's state.
+state-root resolver never probes or moves any other product's state.
+`TASKFLEET_MODEL_RESOLVER` optionally checks and pins the model before a
+Taskfleet-owned harness starts. See the [model resolver contract](docs/MODEL-RESOLVER.md).
 
 ## Skills and generated prompts
 

@@ -1,0 +1,54 @@
+---
+source: crates/taskfleet/tests/envelope_snapshots.rs
+assertion_line: 241
+expression: value
+---
+{
+  "schema_version": 1,
+  "data": {
+    "runs": [
+      {
+        "run_id": "[RUN_ID]",
+        "kind": "spinoff",
+        "lifecycle": "autonomous",
+        "status": "failed",
+        "title": "model check fixture",
+        "created_at": "[TS]",
+        "source_repo": null,
+        "source_branch": null,
+        "worktree_path": null,
+        "harness": "pi",
+        "model_refusal": {
+          "code": "model_interactive_only",
+          "message": "This model is for chat only."
+        },
+        "node_transcripts": [],
+        "node_count": 0,
+        "created_by_run_id": null,
+        "created_by_session": null,
+        "supervisor": {
+          "pid": null,
+          "state": "not-recorded",
+          "alive": false
+        },
+        "stalled": false,
+        "stillborn": false,
+        "attention_required": false,
+        "awaiting_input": false,
+        "open_discussion_count": 0,
+        "telemetry_available": true,
+        "telemetry_counts": {
+          "absent": 0,
+          "current": 0,
+          "stale": 0,
+          "clock_unreliable": 0,
+          "invalid": 0
+        },
+        "startup_blocked": false,
+        "no_progress": false,
+        "turn_error": false
+      }
+    ]
+  },
+  "warnings": []
+}

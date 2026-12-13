@@ -170,7 +170,7 @@ fn live_runs_are_accepted_only_within_this_state_schema_and_recorded() {
 
     let other_schema = error_of(&upgrade(
         &home,
-        &["--allow-live-runs", "--target-state-schema", "2"],
+        &["--allow-live-runs", "--target-state-schema", "1"],
         &script,
     ));
     assert_eq!(other_schema["code"], "upgrade_state_schema_incompatible");
@@ -183,11 +183,11 @@ fn live_runs_are_accepted_only_within_this_state_schema_and_recorded() {
 
     let data = data_of(&upgrade(
         &home,
-        &["--allow-live-runs", "--target-state-schema", "1"],
+        &["--allow-live-runs", "--target-state-schema", "2"],
         &script,
     ));
     assert_eq!(data["quiescent"], false);
-    assert_eq!(data["state_schema_version"], 1);
+    assert_eq!(data["state_schema_version"], 2);
     assert_eq!(data["accepted_live_runs"][0]["run_id"], run_id.as_str());
     assert_eq!(
         data["predecessor_executables"][0]["path"],
@@ -204,7 +204,7 @@ fn live_runs_are_accepted_only_within_this_state_schema_and_recorded() {
     let receipt: Value =
         serde_json::from_slice(&std::fs::read(data["receipt"].as_str().unwrap()).unwrap()).unwrap();
     assert_eq!(receipt["outcome"], "completed");
-    assert_eq!(receipt["target_state_schema"], 1);
+    assert_eq!(receipt["target_state_schema"], 2);
     assert_eq!(receipt["accepted_live_runs"][0]["run_id"], run_id.as_str());
     assert!(!marker(&home).exists());
     // The run itself is untouched and still live.
@@ -214,7 +214,7 @@ fn live_runs_are_accepted_only_within_this_state_schema_and_recorded() {
     // accepted run in its receipt and error details.
     let failed = error_of(&upgrade(
         &home,
-        &["--allow-live-runs", "--target-state-schema", "1"],
+        &["--allow-live-runs", "--target-state-schema", "2"],
         "exit 3",
     ));
     assert_eq!(failed["code"], "upgrade_command_failed");
@@ -234,7 +234,7 @@ fn live_runs_are_accepted_only_within_this_state_schema_and_recorded() {
             "--confirm-quiescent",
             "--allow-live-runs",
             "--target-state-schema",
-            "1",
+            "2",
             "--",
             "/bin/true",
         ],
@@ -249,7 +249,7 @@ fn live_runs_are_accepted_only_within_this_state_schema_and_recorded() {
     // An activation that removes the accepted run's executable is reported.
     let removing = data_of(&upgrade(
         &home,
-        &["--allow-live-runs", "--target-state-schema", "1"],
+        &["--allow-live-runs", "--target-state-schema", "2"],
         &format!("rm {}", old_exe.display()),
     ));
     assert_eq!(
@@ -263,7 +263,7 @@ fn unclassifiable_or_foreign_schema_runs_refuse_even_with_the_override() {
     let home = TempDir::new().unwrap();
     let run_id = create(&home);
     let run_dir = home.path().join("runs").join(&run_id);
-    let flags = ["--allow-live-runs", "--target-state-schema", "1"];
+    let flags = ["--allow-live-runs", "--target-state-schema", "2"];
 
     std::fs::write(run_dir.join("supervisor.pid"), "not a pid record").unwrap();
     let pid = error_of(&upgrade(&home, &flags, "true"));

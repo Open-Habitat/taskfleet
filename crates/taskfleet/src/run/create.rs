@@ -369,7 +369,6 @@ pub fn run(mut args: Args<'_>) -> Result<(), CliError> {
             )
         })?;
     }
-    let agent_selection = Some(&recorded_selection);
 
     // Validate the optional completion hook up front (fail fast, before we
     // touch disk): an all-whitespace `--notify` is a caller mistake. `None`
@@ -499,7 +498,7 @@ pub fn run(mut args: Args<'_>) -> Result<(), CliError> {
             supervisor_pid: None,
             idempotent_replay: None,
             dry_run: Some(true),
-            selection: agent_selection,
+            selection: Some(&recorded_selection),
             spec: args.spec,
             warnings: args.warnings,
         });
@@ -761,6 +760,11 @@ pub fn run(mut args: Args<'_>) -> Result<(), CliError> {
     // Materialize in an invisible sibling root. Only after `node.created` is
     // durable do we rename this directory into the public `<root>/runs` tree.
     // `rename` is atomic because both roots live under the same state root.
+    let resolver = if skip_materialize {
+        None
+    } else {
+        super::model_resolver::for_create(&root, parent_run_id_typed.as_ref())?
+    };
     let staging_dir = taskfleet_core::run_dir(&staging_root, &run_id_typed);
     std::fs::create_dir_all(&staging_dir).map_err(|e| {
         CliError::system(
@@ -873,11 +877,9 @@ pub fn run(mut args: Args<'_>) -> Result<(), CliError> {
         "harness_source".into(),
         Value::String(harness.source.as_str().into()),
     );
-    if let Some(selection) = agent_selection {
-        data.insert(
-            "agent_selection".into(),
-            serde_json::to_value(selection).expect("agent selection serializes"),
-        );
+    data.insert("agent_selection".into(), json!(recorded_selection));
+    if let Some(resolver) = &resolver {
+        data.insert("model_resolver".into(), json!(resolver));
     }
     let pi_trust_agent_dir = args.pi_trust_default.and_then(|_| {
         crate::harness::pi_trust::configured_agent_dir()?
@@ -999,43 +1001,32 @@ pub fn run(mut args: Args<'_>) -> Result<(), CliError> {
             supervisor_pid: None,
             idempotent_replay: None,
             dry_run: None,
-            selection: agent_selection,
+            selection: Some(&recorded_selection),
             spec: args.spec,
             warnings: args.warnings,
         });
     }
 
     let prompt_path = prompt_path.expect("non-skip path resolves prompt source");
-    // Launch from the exact selection already recorded in `run.created`: no
-    // config reload, candidate re-resolution, or fallback can occur between
-    // recording and launch.
-    let launcher_selection = &recorded_selection;
-    let agent_launcher = spawn::write_agent_launcher_with(
-        &staging_dir,
-        &root,
-        launcher_selection,
-        &run_id,
-        "n-0001",
-        0,
-        &spawn::LaunchOptions {
-            resume: None,
-            round_marker: (resident_policy.is_some()
-                && launcher_selection.selected.harness == "pi")
-                .then(|| super::resident::round_marker_path(&root, &run_id, 0)),
-            trust_source: materialization_repo.as_deref().map(PathBuf::from),
-            pi_trust_default: args.pi_trust_default,
-            pi_trust_agent_dir,
-        },
-    )?;
-    let agent_override = agent_launcher.path().to_str().ok_or_else(|| {
-        CliError::system(
-            "agent_launcher_path_invalid",
-            format!(
-                "agent launcher path is not UTF-8: {}",
-                agent_launcher.path().display()
-            ),
+    let build_launcher = |selection: &taskfleet_core::AgentSelection| {
+        spawn::write_agent_launcher_with(
+            &staging_dir,
+            &root,
+            selection,
+            &run_id,
+            "n-0001",
+            0,
+            &spawn::LaunchOptions {
+                resume: None,
+                round_marker: (resident_policy.is_some() && selection.selected.harness == "pi")
+                    .then(|| super::resident::round_marker_path(&root, &run_id, 0)),
+                trust_source: materialization_repo.as_deref().map(PathBuf::from),
+                pi_trust_default: args.pi_trust_default,
+                pi_trust_agent_dir,
+                model_resolver: resolver.clone(),
+            },
         )
-    })?;
+    };
     // Shell out to native materializer. A failure remains private and is removed: no
     // public manifest exists until a live worker node is durable. This holds for
     // top-level and child runs alike, so neither can strand a visible 0-node
@@ -1044,10 +1035,6 @@ pub fn run(mut args: Args<'_>) -> Result<(), CliError> {
     let branch_name = derive_branch_name(args.kind, &run_id_typed, &title);
     let spawn_req = spawn::SpawnRequest {
         kind: kind_kebab(args.kind),
-        // Profile-backed launches pass only the private launcher path; that
-        // launcher execs the selected candidate's exact recorded argv. Legacy
-        // launches retain the historical harness → workmux-agent mapping.
-        agent: Some(agent_override),
         branch: &branch_name,
         prompt_file: &prompt_path,
         layout: args.layout.as_deref(),
@@ -1062,25 +1049,44 @@ pub fn run(mut args: Args<'_>) -> Result<(), CliError> {
         // Pin the exact repository recorded in run.created so hard-kill
         // reconciliation and retries act on the same checkout.
         cwd: materialization_repo.as_deref().map(Path::new),
-        launcher: Some(&agent_launcher),
         require_server_identity: tmux_retention.is_some(),
     };
     // On any spawn failure for a child, drop the orphan run dir before
     // returning the error. Best-effort: a leftover dir is far less harmful
     // than a panic mid-error-handling, so a remove failure is swallowed.
-    let cleanup_orphan_child = || {
-        agent_launcher.cleanup_private_session();
+    let materialized = spawn::materialize_native(
+        &spawn_req,
+        &staging_dir,
+        resolver.as_deref(),
+        &mut recorded_selection,
+        build_launcher,
+    );
+    let cleanup_staging = || {
         let _ = std::fs::remove_dir_all(&staging_dir);
         // The reservation remains armed until publication, so an ordinary spawn
         // failure releases it on unwind and a keyed retry starts cleanly. A hard
         // client kill can leave staging state, but never a public run manifest.
     };
-    let mut outcome = match spawn::materialize_native(&spawn_req) {
+    let (mut outcome, agent_launcher, resolved_model) = match materialized {
         Ok(o) => o,
-        Err(e) => {
-            cleanup_orphan_child();
-            return Err(e);
+        Err(spawn::LaunchFailure::Model(rejected)) => {
+            rejected.record(&paths, None)?;
+            publish_staging_run(&staging_dir, &child_dir)?;
+            if let Some(guard) = reservation.as_mut() {
+                guard.disarm();
+            }
+            // No child edge: no worker started. The caller can still read the
+            // failed attempt by id, and idempotent replay repeats its refusal.
+            return Err(rejected.into_error(&run_id));
         }
+        Err(spawn::LaunchFailure::Launch(error)) => {
+            cleanup_staging();
+            return Err(error);
+        }
+    };
+    let cleanup_orphan_child = || {
+        agent_launcher.cleanup_private_session();
+        cleanup_staging();
     };
     // Capture the branch's fork point — the tip the worktree was just created
     // from — as an immutable reference for the supervisor's later merge
@@ -1115,7 +1121,7 @@ pub fn run(mut args: Args<'_>) -> Result<(), CliError> {
     // Emit node.created with the discovered metadata. The reducer creates
     // nodes/n-0001.json and fills a previously-unknown manifest source branch
     // in the same locked append/apply transaction.
-    let node_data = json!({
+    let mut node_data = json!({
         "kind": kind_kebab(args.kind),
         "branch": outcome.branch,
         "source_branch": materialized_source_branch,
@@ -1151,6 +1157,11 @@ pub fn run(mut args: Args<'_>) -> Result<(), CliError> {
         "task": args.task,
         "parent_node_id": parent_node_id,
     });
+    super::model_resolver::add_selection(
+        &mut node_data,
+        resolved_model.as_deref(),
+        &recorded_selection,
+    );
     if let Err(error) = taskfleet_core::append_and_apply_event(
         &paths,
         "node.created",
@@ -1214,7 +1225,7 @@ pub fn run(mut args: Args<'_>) -> Result<(), CliError> {
         supervisor_pid,
         idempotent_replay: None,
         dry_run: None,
-        selection: agent_selection,
+        selection: Some(&recorded_selection),
         spec: args.spec,
         warnings: args.warnings,
     })
@@ -1314,6 +1325,11 @@ fn repair_parent_child_publication(
             format!("published run {child_id} has no durable manifest"),
         )
     })?;
+    if manifest.node_count == 0 {
+        if let Some(refusal) = &manifest.model_launch.refusal {
+            return Err(super::model_resolver::replay_error(refusal, child_id));
+        }
+    }
     let (Some(parent_run_id), Some(parent_node_id)) = (
         manifest.parent_run_id.as_ref(),
         manifest.parent_node_id.as_ref(),

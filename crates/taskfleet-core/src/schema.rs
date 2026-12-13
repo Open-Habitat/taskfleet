@@ -5,10 +5,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 /// The current state-on-disk schema version this crate writes.
-pub const STATE_SCHEMA_VERSION: u32 = 1;
+pub const STATE_SCHEMA_VERSION: u32 = 2;
 
 /// All state-schema versions this crate can read.
-pub const SUPPORTED_STATE_SCHEMAS: &[u32] = &[1];
+pub const SUPPORTED_STATE_SCHEMAS: &[u32] = &[1, 2];
 
 /// One-time Pi trust choice, stored as a default or reported as an appended flag.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -691,6 +691,39 @@ fn validate_selected_candidate(candidate: &SelectedAgentCandidate) -> Result<(),
     }
 }
 
+/// Resolver refusal presented verbatim to callers and run-history readers.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ModelRefusal {
+    /// Resolver's machine-readable reason, or `model_resolver_failed`.
+    pub code: String,
+    /// Human-readable reason supplied by the resolver or Taskfleet.
+    pub message: String,
+}
+
+/// The resolver is launch authority; retain it across supervisor restarts and
+/// resident rounds. The other fields are read-only outcomes for display.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ModelLaunch {
+    /// Operator-configured executable path for future launches of this run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolver: Option<String>,
+    /// Concrete model of the most recently launched attempt.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// Latest refusal to start an attempt, until a launch succeeds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refusal: Option<ModelRefusal>,
+}
+
+impl ModelLaunch {
+    /// No resolver or outcome was recorded for this run.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.resolver.is_none() && self.model.is_none() && self.refusal.is_none()
+    }
+}
+
 /// `manifest.json` (design.md §1.2).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Manifest {
@@ -786,6 +819,9 @@ pub struct Manifest {
     /// re-resolve current configuration.
     #[serde(default)]
     pub agent_selection: Option<AgentSelection>,
+    /// Operator model-check policy and its latest observable outcomes.
+    #[serde(default, skip_serializing_if = "ModelLaunch::is_empty")]
+    pub model_launch: ModelLaunch,
     /// Caller's per-run choice for an unattended Pi launch with no saved decision.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pi_trust_default: Option<PiTrustDefault>,
