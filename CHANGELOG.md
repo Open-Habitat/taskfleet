@@ -9,14 +9,21 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+### Changed
+
+### Fixed
+<!-- oss-changelog:unreleased-end -->
+
+## [0.27.0] - 2026-12-13
+
+### Added
+
 - Set `TASKFLEET_MODEL_RESOLVER` to check and pin a model before Taskfleet starts a worker, retries it, or starts a resident's next round. Refusals appear in `run show` and `run list` without discarding the resident's previous round.
+- Pre-launch model check through an environment-provided resolver (`prelaunch-model-check`).
 
 ### Changed
 
 - State schema 2 persists the resolver across launches. Schema 1 remains readable, but live-run upgrades cannot mix the two schemas.
-
-### Fixed
-<!-- oss-changelog:unreleased-end -->
 
 ## [0.26.1] - 2026-12-12
 
