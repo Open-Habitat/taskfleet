@@ -11,8 +11,8 @@ Dry-run, caller-owned runs, in-place messages, and reattaching a supervisor do
 not launch a harness. An explicit child inherits its parent's recorded resolver;
 a run keeps its resolver for retries and rounds even if the caller's environment
 changes. A run that has no recorded resolver can adopt one from the environment
-on its next launch. Keep the executable available to the detached supervisor as
-well as to the initial caller.
+on its next launch. Keep the executable and any configuration it needs available
+to the detached supervisor as well as to the initial caller.
 
 ## Wire contract (version 1)
 
@@ -71,9 +71,11 @@ A resolver refusal returns its `code` and `message` verbatim in the normal
 Taskfleet error envelope (exit 1). Resolver execution and protocol failures
 return `model_resolver_failed` (exit 2). Both include `error.details.run_id`.
 A refused create retains a failed run with no node or supervisor, no live child
-edge, and the same error on replay with the same idempotency key. A refused
-automatic retry does not launch a replacement. A refused resident round leaves
-its predecessor's report, native session, and landing authority intact.
+edge, and the same policy refusal on replay with the same idempotency key. If
+the resolver could not complete its check, the failed run remains readable but
+the caller can use the same key to try again. A refused automatic retry does not
+launch a replacement. A refused resident round leaves its predecessor's report,
+native session, and landing authority intact.
 
 `run show --json` exposes optional `data.manifest.model` (last launched model)
 and `data.manifest.model_refusal` (`{code,message}`); `run list --json` exposes

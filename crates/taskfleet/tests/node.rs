@@ -159,7 +159,10 @@ fn show_returns_full_node_json() {
     assert_eq!(v["data"]["node_id"], "n-0001");
     assert_eq!(v["data"]["run_id"], run_id);
     assert_eq!(v["data"]["status"], "pending");
-    assert_eq!(v["data"]["schema_version"], 1);
+    assert_eq!(
+        v["data"]["schema_version"],
+        taskfleet_core::STATE_SCHEMA_VERSION
+    );
 }
 
 #[test]

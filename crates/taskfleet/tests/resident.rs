@@ -754,7 +754,34 @@ fn idle_expiry_preserves_unlanded_work_then_goes_dormant_and_revives() {
     let land = f.ok(&["run", "land", "researcher", "--json"]);
     assert_eq!(land["data"]["reason"], "dormant");
 
-    // The next message recreates the worktree at the same path and resumes.
+    // A check needs the actual checkout even for a dormant resident, but a
+    // refusal must not keep the temporarily recreated worktree or change its
+    // landing state. Start with a resolver path that cannot run.
+    let resolver = f.ctrl.path().join("resolve-dormant");
+    let blocked = f
+        .cmd()
+        .env("TASKFLEET_MODEL_RESOLVER", &resolver)
+        .args(["run", "message", &id, "one follow-up question", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        blocked.status.code(),
+        Some(2),
+        "{}",
+        String::from_utf8_lossy(&blocked.stderr)
+    );
+    let error = serde_json::from_slice::<Value>(&blocked.stderr).unwrap();
+    assert_eq!(error["error"]["code"], "model_resolver_failed");
+    let shown = f.show(&id);
+    assert_eq!(shown["resident"]["round_state"], "refused");
+    assert!(shown["resident"]["dormant_since"].is_string());
+    assert!(!f.worktree.exists());
+    git(f.tools.repo_path(), &["rev-parse", "--verify", &branch]);
+    std::fs::write(&resolver, "#!/bin/sh\nprintf '%s\\n' '{\"model\":\"fixture/revived\",\"args\":[\"--model\",\"fixture/revived\"]}'\n").unwrap();
+    std::fs::set_permissions(&resolver, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    // A working resolver now allows the next message to restore the checkout
+    // and resume without depending on the caller's environment.
     let msg = f.ok(&[
         "run",
         "message",
@@ -769,7 +796,9 @@ fn idle_expiry_preserves_unlanded_work_then_goes_dormant_and_revives() {
         flag_value(&second, "--session"),
         flag_value(&f.argv(0), "--session")
     );
-    assert_eq!(f.show(&id)["resident"]["round_state"], "working");
+    let shown = f.show(&id);
+    assert_eq!(shown["resident"]["round_state"], "working");
+    assert_eq!(shown["manifest"]["model"], "fixture/revived");
     f.ok(&["run", "cancel", &id, "--json"]);
     f.end_attempt(1, 0);
     wait_event_count(&f.events(&id), "supervisor.exited", 1);

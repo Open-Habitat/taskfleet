@@ -295,26 +295,44 @@ fn absent_resolver_preserves_profile_argv() {
 
 #[test]
 fn unavailable_or_invalid_resolver_fails_closed() {
-    for (resolver_exists, reply) in [(false, ""), (true, "{definitely not JSON}")] {
+    for reply in [
+        None,
+        Some("{definitely not JSON}"),
+        Some(r#"{"model":"fixture/bad","args":["--session","other"]}"#),
+    ] {
         let f = Fixture::new();
-        if resolver_exists {
+        let disabled = f.resolver().with_extension("disabled");
+        if let Some(reply) = reply {
             std::fs::write(f.home.path().join("reply"), reply).unwrap();
         } else {
-            std::fs::remove_file(f.resolver()).unwrap();
+            std::fs::rename(f.resolver(), &disabled).unwrap();
         }
-        let rejected = error(
+        let create = || {
             f.create(&f.tools, &f.worktree)
                 .env("TASKFLEET_MODEL_RESOLVER", f.resolver())
+                .args(["--idempotency-key", "retry-after-outage"])
                 .output()
-                .unwrap(),
-            2,
-        );
+                .unwrap()
+        };
+        let rejected = error(create(), 2);
         assert_eq!(rejected["code"], "model_resolver_failed");
         assert!(!rejected.to_string().contains("definitely"));
-        let row = f.list_row(rejected["details"]["run_id"].as_str().unwrap());
-        assert_eq!(row["model_refusal"]["code"], rejected["code"]);
+        let refusal_id = rejected["details"]["run_id"].as_str().unwrap();
+        assert_eq!(
+            f.list_row(refusal_id)["model_refusal"]["code"],
+            rejected["code"]
+        );
         assert!(!f.home.path().join("argv-worker").exists());
         assert!(!f.worktree.exists());
+
+        if reply.is_none() {
+            std::fs::rename(&disabled, f.resolver()).unwrap();
+        }
+        f.reply(&allowed("fixture/restored"));
+        let created = data(create());
+        assert_ne!(created["run_id"], refusal_id);
+        assert_eq!(f.list_row(refusal_id)["status"], "failed");
+        f.assert_argv("worker", "fixture/restored", Some(&f.resolver()));
     }
 }
 

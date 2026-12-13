@@ -331,15 +331,24 @@ pub(crate) fn resume(
             )
         })?;
 
+    let resolver = super::model_resolver::for_existing(paths, &manifest)?;
     let worktree_recreated = !worktree.exists();
     if worktree_recreated {
         recreate_worktree(&repo, &worktree, &branch, &source)?;
     }
-    let resolver = super::model_resolver::for_existing(paths, &manifest)?;
     let resolved_model = if let Some(resolver) = &resolver {
         match super::model_resolver::resolve(resolver, &mut selection, &worktree, Some(&session)) {
             Ok(model) => Some(model),
             Err(refusal) => {
+                if worktree_recreated {
+                    // No round began: return a dormant resident to its previous
+                    // checkout state. Keep the branch and never force-remove
+                    // work the resolver or another process may have written.
+                    let wt = worktree.to_str().expect("recorded worktree path is UTF-8");
+                    if let Err(error) = resident::git(&repo, &["worktree", "remove", "--", wt]) {
+                        tracing::warn!(target: "taskfleet::resume", %error, "preserved recreated worktree after model refusal");
+                    }
+                }
                 refusal.record(paths, Some(node_id))?;
                 return Err(refusal.into_error(paths.run_id.as_str()));
             }

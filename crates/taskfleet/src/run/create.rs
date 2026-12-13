@@ -53,6 +53,17 @@ impl ReservationGuard {
     fn disarm(&mut self) {
         self.armed = false;
     }
+
+    fn release(&mut self) -> Result<(), CliError> {
+        idempotency::release(
+            self.repo.as_deref(),
+            self.branch.as_deref(),
+            &self.key,
+            &self.run_id,
+        )?;
+        self.disarm();
+        Ok(())
+    }
 }
 
 impl Drop for ReservationGuard {
@@ -1071,12 +1082,20 @@ pub fn run(mut args: Args<'_>) -> Result<(), CliError> {
         Ok(o) => o,
         Err(spawn::LaunchFailure::Model(rejected)) => {
             rejected.record(&paths, None)?;
+            if let (Some(guard), super::model_resolver::Rejected::Unavailable(_)) =
+                (reservation.as_mut(), &rejected)
+            {
+                // A transient failure is not the answer to this key. Release
+                // before publication so a hard kill between the two cannot
+                // strand a reservation on an unavailable resolver.
+                guard.release()?;
+            }
             publish_staging_run(&staging_dir, &child_dir)?;
             if let Some(guard) = reservation.as_mut() {
                 guard.disarm();
             }
-            // No child edge: no worker started. The caller can still read the
-            // failed attempt by id, and idempotent replay repeats its refusal.
+            // No child edge: no worker started. The failed attempt stays
+            // readable by id; only an explicit refusal is bound to the key.
             return Err(rejected.into_error(&run_id));
         }
         Err(spawn::LaunchFailure::Launch(error)) => {
