@@ -704,7 +704,7 @@ pub struct ModelRefusal {
     /// Resolver-owned metadata. Taskfleet does not interpret its keys.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detail: Option<Map<String, Value>>,
-    /// Explicit model selection in the request, not the last launched model.
+    /// Model options in the refused request, which can reuse a previous selection.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub selection: Option<ModelRefusalSelection>,
     /// Which launch was refused, independent of the last successful launch.

@@ -106,11 +106,13 @@ policy refusal contains:
 }
 ```
 
-`selection` describes the refused request, not the last successful launch.
-`profile_source` identifies which configuration layer selected the profile.
-`model_args` retains explicit model flags (`--model`, `--provider`, `--models`
-for Pi; `--model`, `--fallback-model` for Claude) in argument order, but not the
-rest of argv. It can be empty if the resolver was asked to choose a default.
+`selection` describes the refused request. On `retry` and `resume`, Taskfleet
+passes the last launched argv, which can include a different model than the
+profile originally supplied. `profile_source` identifies the configuration
+layer that selected the profile, not the source of the model flags. `model_args`
+retains explicit model flags (`--model`, `--provider`, `--models` for Pi;
+`--model`, `--fallback-model` for Claude) in argument order, but not the rest
+of argv. It can be empty if the resolver was asked to choose a default.
 `launch.kind` is `create`, `child`, `retry` (with one-based `attempt`), or
 `resume` (with one-based resident `round`). A resident's initial `create`
 also carries `round: 1`. `at` is the event timestamp. Older records and records

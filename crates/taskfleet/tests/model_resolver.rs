@@ -320,6 +320,14 @@ fn assert_refusal(recorded: &Value, reply: &Value, launch: Value, model_args: Va
 fn create_refusal_keeps_detail_and_drops_bad_detail_without_allowing_a_launch() {
     let reply = json!({"code": "model_unavailable", "message": "Choose a different model."});
     let good = json!({"source": {"kind": "operator"}, "alternatives": ["first", "second"]});
+    let nested = |arrays| {
+        format!(
+            r#"{{"deep":{}0{}}}"#,
+            "[".repeat(arrays),
+            "]".repeat(arrays)
+        )
+    };
+    let at_depth_limit = nested(31); // 31 arrays plus the outer object
     for (raw_detail, expected_detail, warned) in [
         (Some(good.to_string()), Some(good), false),
         (None, None, false),
@@ -327,14 +335,12 @@ fn create_refusal_keeps_detail_and_drops_bad_detail_without_allowing_a_launch() 
         (Some("null".into()), None, true),
         (Some(r#"{"n":1e9999}"#.into()), None, true),
         (
-            Some(format!(
-                r#"{{"deep":{}0{}}}"#,
-                "[".repeat(125),
-                "]".repeat(125)
-            )),
-            None,
-            true,
+            Some(at_depth_limit.clone()),
+            Some(serde_json::from_str(&at_depth_limit).unwrap()),
+            false,
         ),
+        (Some(nested(32)), None, true),
+        (Some(nested(125)), None, true),
         (
             Some(json!({"large": "x".repeat(16 * 1024)}).to_string()),
             None,
@@ -369,6 +375,7 @@ fn create_refusal_keeps_detail_and_drops_bad_detail_without_allowing_a_launch() 
             json!({"kind": "create"}),
             json!(["--model", "fixture/requested", "--provider=fixture"]),
         );
+        assert_eq!(&f.show(id)["manifest"]["model_refusal"], recorded);
         assert_eq!(&f.waited(id)["model_refusal"], recorded);
         let log = std::fs::read_to_string(f.home.path().join("logs/taskfleet.log.jsonl")).unwrap();
         assert_eq!(

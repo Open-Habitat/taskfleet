@@ -18,7 +18,7 @@ expression: manifest_v
   "parent_node_id": null,
   "parent_run_id": null,
   "run_id": "01jxsnap000000000000000000",
-  "schema_version": 2,
+  "schema_version": 3,
   "source_branch": null,
   "source_repo": null,
   "status": "running",
