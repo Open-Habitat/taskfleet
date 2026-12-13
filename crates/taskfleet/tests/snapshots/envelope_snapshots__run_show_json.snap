@@ -63,7 +63,7 @@ expression: value
     "no_progress": false,
     "turn_error": false,
     "manifest": {
-      "schema_version": 2,
+      "schema_version": 3,
       "run_id": "[RUN_ID]",
       "kind": "spinoff",
       "lifecycle": "autonomous",

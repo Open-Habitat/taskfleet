@@ -22,6 +22,7 @@ use jiff::{SignedDuration, Timestamp};
 use serde::Serialize;
 use serde_json::{json, Value};
 
+use taskfleet_core::schema::ModelRefusalLaunch;
 use taskfleet_core::{ensure_root, new_run_id, AgentOwner, Kind, Lifecycle, ResidentPolicy, RunId};
 
 use crate::error::CliError;
@@ -1081,7 +1082,14 @@ pub fn run(mut args: Args<'_>) -> Result<(), CliError> {
     let (mut outcome, agent_launcher, resolved_model) = match materialized {
         Ok(o) => o,
         Err(spawn::LaunchFailure::Model(rejected)) => {
-            rejected.record(&paths, None)?;
+            let launch = if parent_run_id_typed.is_some() {
+                ModelRefusalLaunch::Child
+            } else {
+                ModelRefusalLaunch::Create {
+                    round: resident_policy.as_ref().map(|_| 1),
+                }
+            };
+            rejected.record(&paths, None, launch)?;
             if let (Some(guard), super::model_resolver::Rejected::Unavailable(_)) =
                 (reservation.as_mut(), &rejected)
             {

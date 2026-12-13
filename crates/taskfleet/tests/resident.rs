@@ -310,7 +310,7 @@ fn refused_resident_round_preserves_the_last_round_and_rechecks_its_native_sessi
     let before = f.node(&id);
     let head = git(&f.worktree, &["rev-parse", "HEAD"]);
     f.advance_main("OTHER");
-    let refusal = json!({"code": "model_interactive_only", "message": "Use an unattended model for this round."});
+    let mut refusal = json!({"code": "model_unavailable", "message": "Use another model for this round.", "detail": {"alternatives": ["fixture/other"]}});
     std::fs::write(&reply, refusal.to_string()).unwrap();
     let failed = f.fail(&["run", "message", &id, "another round", "--json"]);
     assert_eq!(failed["error"]["code"], refusal["code"]);
@@ -319,15 +319,40 @@ fn refused_resident_round_preserves_the_last_round_and_rechecks_its_native_sessi
     assert_eq!(git(&f.worktree, &["rev-parse", "HEAD"]), head);
     assert!(!f.ctrl.path().join("argv-1").exists());
     let show = f.show(&id);
-    assert_eq!(show["manifest"]["model_refusal"], refusal);
+    let recorded = &show["manifest"]["model_refusal"];
+    assert_eq!(recorded["code"], refusal["code"]);
+    assert_eq!(recorded["message"], refusal["message"]);
+    assert_eq!(recorded["detail"], refusal["detail"]);
+    assert_eq!(
+        recorded["selection"],
+        json!({"harness": "pi", "profile": "res", "profile_source": "user-default", "model_args": ["--model", "fixture/first"]})
+    );
+    assert_eq!(recorded["launch"], json!({"kind": "resume", "round": 2}));
     assert_eq!(show["manifest"]["model"], "fixture/first");
     assert_eq!(show["resident"]["round_state"], "refused");
     assert_eq!(show["resident"]["last_round"]["open"], true);
     let list = f.ok(&["run", "list", "--json"]);
-    assert_eq!(list["data"]["runs"][0]["model_refusal"], refusal);
+    assert_eq!(&list["data"]["runs"][0]["model_refusal"], recorded);
     assert_eq!(
         list["data"]["runs"][0]["resident"]["round_state"],
         "refused"
+    );
+    let waited = f.ok(&["run", "wait", &id, "--timeout", "10s", "--json"]);
+    assert_eq!(&waited["data"]["runs"][0]["model_refusal"], recorded);
+    assert_eq!(
+        waited["data"]["runs"][0]["model_refusal_history"],
+        json!([recorded])
+    );
+
+    refusal["detail"]["alternatives"] = json!(["fixture/next"]);
+    std::fs::write(&reply, refusal.to_string()).unwrap();
+    f.fail(&["run", "message", &id, "try again", "--json"]);
+    let retry_show = f.show(&id);
+    let latest = &retry_show["manifest"]["model_refusal"];
+    assert_eq!(latest["detail"], refusal["detail"]);
+    assert_eq!(
+        retry_show["manifest"]["model_refusal_history"],
+        json!([latest])
     );
     // Resolver-selected arguments cannot take over our native session. This
     // must fail even before the rebase onto the independently advanced main.
@@ -355,12 +380,25 @@ fn refused_resident_round_preserves_the_last_round_and_rechecks_its_native_sessi
     assert!(show["manifest"].get("model_refusal").is_none());
     assert_eq!(show["manifest"]["model"], "fixture/next");
     assert_eq!(show["resident"]["round_state"], "working");
+    assert_eq!(show["manifest"]["model_refusal_history"], json!([latest]));
+    let list = f.ok(&["run", "list", "--json"]);
+    assert_eq!(
+        list["data"]["runs"][0]["model_refusal_history"],
+        json!([latest])
+    );
+    f.report_round(&id, "second round done");
+    let waited = f.ok(&["run", "wait", &id, "--timeout", "10s", "--json"]);
+    assert!(waited["data"]["runs"][0].get("model_refusal").is_none());
+    assert_eq!(
+        waited["data"]["runs"][0]["model_refusal_history"],
+        json!([latest])
+    );
     let calls: Vec<Value> = std::fs::read_to_string(requests)
         .unwrap()
         .lines()
         .map(|line| serde_json::from_str(line).unwrap())
         .collect();
-    assert_eq!(calls.len(), 4);
+    assert_eq!(calls.len(), 5);
     for call in &calls[1..] {
         assert_eq!(call["launch_dir"], json!(f.worktree));
         assert_eq!(call["args"], json!(["--model", "fixture/first"]));

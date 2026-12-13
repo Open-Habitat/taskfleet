@@ -64,9 +64,9 @@ use crate::projections::{read_manifest_opt, read_node_opt, write_manifest, write
 use crate::report::ReportOrigin;
 use crate::schema::{
     CallerPiLifecycle, CallerPiSession, CallerPiState, CallerSettlementIntent, ChildRef, Event,
-    EvidenceStatus, IdValidationError, Kind, Lifecycle, Manifest, MergeTxn, Node, NodeId,
-    ResidentPolicy, RoundLanding, RoundReport, RunId, Status, TmuxIdentity, WorkerEvidence,
-    WorkerExit, STATE_SCHEMA_VERSION,
+    EvidenceStatus, IdValidationError, Kind, Lifecycle, Manifest, MergeTxn, ModelRefusal,
+    ModelRefusalLaunch, Node, NodeId, ResidentPolicy, RoundLanding, RoundReport, RunId, Status,
+    TmuxIdentity, WorkerEvidence, WorkerExit, STATE_SCHEMA_VERSION,
 };
 
 /// Map an id-validation failure on an event-sourced id to a [`CorruptEventLog`]
@@ -625,10 +625,24 @@ fn reduce_model_refused(paths: &RunPaths, ev: &Event) -> Result<Vec<ProjectionOp
         }
         manifest.status = Status::Failed;
     }
-    manifest.model_launch.refusal = Some(
-        serde_json::from_value(ev.data.clone())
-            .map_err(|_| corrupt(&paths.events(), ev, "invalid model refusal"))?,
-    );
+    let mut refusal: ModelRefusal = serde_json::from_value(ev.data.clone())
+        .map_err(|_| corrupt(&paths.events(), ev, "invalid model refusal"))?;
+    refusal.at = Some(ev.ts);
+    if let Some(ModelRefusalLaunch::Resume { round }) = refusal.launch {
+        const REFUSED_ROUNDS_LIMIT: usize = 8;
+        let history = &mut manifest.model_launch.refusal_history;
+        // Replace rather than append on another refusal of the same round or
+        // when replaying an event whose projection was already written.
+        history.retain(|entry| {
+            !matches!(entry.launch, Some(ModelRefusalLaunch::Resume { round: n }) if n == round)
+        });
+        history.push(refusal.clone());
+        if history.len() > REFUSED_ROUNDS_LIMIT {
+            history.drain(..history.len() - REFUSED_ROUNDS_LIMIT);
+        }
+    }
+    manifest.model_launch.refusal = Some(refusal);
+    manifest.schema_version = STATE_SCHEMA_VERSION;
     manifest.updated_at = ev.ts;
     Ok(vec![ProjectionOp::Manifest(manifest)])
 }
@@ -2625,6 +2639,44 @@ mod tests {
         });
         apply_event(&paths, &node).expect("node.created applies");
         paths
+    }
+
+    #[test]
+    fn model_refusal_history_is_bounded_and_replay_safe() {
+        let tmp = TempDir::new().unwrap();
+        let run_id = "01jxsnap000000000000000000";
+        let paths = bootstrap_retry_node(&tmp, run_id);
+        let mut refusal = event(run_id);
+        refusal.kind = "run.model_refused".into();
+        refusal.node_id = Some(NodeId::parse_str("n-0001").unwrap());
+        refusal.data =
+            serde_json::json!({"code": "not_allowed", "message": "Choose another model."});
+        apply_event(&paths, &refusal).expect("schema 2 refusal event still folds");
+        let manifest = read_manifest_opt(&paths).unwrap().unwrap();
+        let old = manifest.model_launch.refusal.unwrap();
+        assert_eq!(old.code, "not_allowed");
+        assert!(old.detail.is_none() && old.launch.is_none());
+        assert!(manifest.model_launch.refusal_history.is_empty());
+
+        for round in 2u32..=12 {
+            refusal.seq = u64::from(round) + 2;
+            refusal.data["launch"] = serde_json::json!({"kind": "resume", "round": round});
+            apply_event(&paths, &refusal).unwrap();
+        }
+        let before_replay = std::fs::read(paths.manifest()).unwrap();
+        apply_event(&paths, &refusal).unwrap();
+        assert_eq!(std::fs::read(paths.manifest()).unwrap(), before_replay);
+        let manifest = read_manifest_opt(&paths).unwrap().unwrap();
+        let rounds = manifest
+            .model_launch
+            .refusal_history
+            .iter()
+            .map(|r| match r.launch {
+                Some(ModelRefusalLaunch::Resume { round }) => round,
+                other => panic!("expected a resident round, got {other:?}"),
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(rounds, (5..=12).collect::<Vec<_>>());
     }
 
     /// `node.retry` rewires the node to the freshly re-spawned agent, returns it to

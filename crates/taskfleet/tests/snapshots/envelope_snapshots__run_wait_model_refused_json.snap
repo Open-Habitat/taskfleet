@@ -1,0 +1,53 @@
+---
+source: crates/taskfleet/tests/envelope_snapshots.rs
+assertion_line: 241
+expression: value
+---
+{
+  "schema_version": 1,
+  "data": {
+    "waited_ms": 0,
+    "condition": "all",
+    "outcome": "condition-met",
+    "runs": [
+      {
+        "run_id": "[RUN_ID]",
+        "status": "failed",
+        "model_refusal": {
+          "code": "model_interactive_only",
+          "message": "This model is for chat only.",
+          "detail": {
+            "alternatives": [
+              "example/eligible"
+            ]
+          },
+          "selection": {
+            "harness": "pi",
+            "profile": "example",
+            "profile_source": "user-default",
+            "model_args": [
+              "--model",
+              "example/original"
+            ]
+          },
+          "launch": {
+            "kind": "create"
+          },
+          "at": "[TS]"
+        },
+        "merged": false,
+        "report_only": false,
+        "preserved_work": [],
+        "landed": false,
+        "landed_method": "unverified",
+        "stalled": false,
+        "attention_required": false,
+        "awaiting_input": false,
+        "startup_blocked": false,
+        "no_progress": false,
+        "turn_error": false
+      }
+    ]
+  },
+  "warnings": []
+}

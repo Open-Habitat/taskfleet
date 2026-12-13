@@ -2476,7 +2476,11 @@ fn reconcile_agent_retries(
         let mut spawn = match outcome {
             Ok(s) => s,
             Err(crate::run::spawn::LaunchFailure::Model(refusal)) => {
-                match refusal.record(paths, Some(&nid)) {
+                match refusal.record(
+                    paths,
+                    Some(&nid),
+                    taskfleet_core::schema::ModelRefusalLaunch::Retry { attempt },
+                ) {
                     Ok(()) => {
                         let error = refusal.into_error(paths.run_id.as_str());
                         if terminalize_respawn_failure(

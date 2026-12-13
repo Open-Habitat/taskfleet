@@ -236,6 +236,8 @@ fn snapshot(name: &str, value: &str, dynamic: &[(String, &'static str)]) {
         r"\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(\.\d+)?(Z|[+-]\d{2}:\d{2}| UTC)",
         "[TS]",
     );
+    // `run wait` measures elapsed time even for an already-terminal run.
+    settings.add_filter(r#"("waited_ms":\s*)\d+"#, "${1}0");
     // Live PID inside the `supervisor_already_running` refusal message.
     settings.add_filter(r"(?i)pid \d+", "pid [PID]");
     settings.bind(|| insta::assert_snapshot!(name, value));
@@ -399,7 +401,12 @@ fn model_refusal_envelopes() {
         "run.model_refused",
         None,
         None,
-        json!({"code": "model_interactive_only", "message": "This model is for chat only."}),
+        json!({
+            "code": "model_interactive_only", "message": "This model is for chat only.",
+            "detail": {"alternatives": ["example/eligible"]},
+            "launch": {"kind": "create"},
+            "selection": {"harness": "pi", "profile": "example", "profile_source": "user-default", "model_args": ["--model", "example/original"]}
+        }),
     )
     .unwrap();
     snapshot(
@@ -415,6 +422,11 @@ fn model_refusal_envelopes() {
     snapshot(
         "run_list_model_refused_json",
         &ok_stdout(bin(&home).args(["run", "list", "--json"])),
+        &red,
+    );
+    snapshot(
+        "run_wait_model_refused_json",
+        &ok_stdout(bin(&home).args(["run", "wait", &id, "--timeout", "10s", "--json"])),
         &red,
     );
 }

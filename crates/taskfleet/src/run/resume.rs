@@ -27,6 +27,7 @@ use std::time::Duration;
 use jiff::Timestamp;
 use serde::Serialize;
 use serde_json::json;
+use taskfleet_core::schema::ModelRefusalLaunch;
 use taskfleet_core::{
     append_and_apply_unlocked, read_node_opt, Manifest, Node, NodeId, RunLock, RunPaths,
 };
@@ -359,6 +360,11 @@ pub(crate) fn resume(
             )
         })?;
 
+    let round = node
+        .resident
+        .as_deref()
+        .map_or(0, |s| s.rounds_reported)
+        .saturating_add(1);
     let resolver = super::model_resolver::for_existing(paths, &manifest)?;
     let worktree_recreated = !worktree.exists();
     if worktree_recreated {
@@ -376,7 +382,7 @@ pub(crate) fn resume(
                         tracing::warn!(target: "taskfleet::resume", %error, "preserved recreated worktree after model refusal");
                     }
                 }
-                refusal.record(paths, Some(node_id))?;
+                refusal.record(paths, Some(node_id), ModelRefusalLaunch::Resume { round })?;
                 return Err(refusal.into_error(paths.run_id.as_str()));
             }
         }
@@ -393,11 +399,6 @@ pub(crate) fn resume(
         _ => None,
     };
 
-    let round = node
-        .resident
-        .as_deref()
-        .map_or(0, |s| s.rounds_reported)
-        .saturating_add(1);
     let interrupted = node
         .resident
         .as_deref()

@@ -7,13 +7,19 @@ use std::process::{Command, Stdio};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
-use taskfleet_core::schema::{AgentSelection, ModelRefusal};
+use serde_json::{value::RawValue, Map, Value};
+use taskfleet_core::schema::{
+    AgentSelection, ModelRefusal, ModelRefusalLaunch, ModelRefusalSelection,
+};
 use taskfleet_core::{NodeId, RunPaths};
 
 use crate::error::CliError;
 use crate::proc::{run_with_timeout_input, TimedOutcome};
 
 const MAX_REPLY: usize = 64 * 1024;
+const MAX_DETAIL: usize = 16 * 1024;
+// Leave headroom for the event, manifest, and CLI envelope around detail.
+const MAX_DETAIL_DEPTH: usize = 32;
 const TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Serialize)]
@@ -29,10 +35,71 @@ struct Request<'a> {
 }
 
 #[derive(Deserialize)]
-#[serde(untagged)]
-enum Reply {
-    Selection(Selection),
-    Refusal(ModelRefusal),
+#[serde(deny_unknown_fields)]
+struct RefusalReply<'a> {
+    code: String,
+    message: String,
+    // Decode separately so an unrepresentable JSON number or excessive
+    // nesting inside detail cannot invalidate the code and message.
+    #[serde(borrow, default, deserialize_with = "present_detail")]
+    detail: Option<&'a RawValue>,
+}
+
+fn present_detail<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<&'de RawValue>, D::Error> {
+    // Do not mistake an explicit null (wrong type) for an absent field.
+    <&RawValue>::deserialize(deserializer).map(Some)
+}
+
+fn within_detail_depth(value: &Value, room: usize) -> bool {
+    match value {
+        Value::Object(map) => room > 0 && map.values().all(|v| within_detail_depth(v, room - 1)),
+        Value::Array(values) => room > 0 && values.iter().all(|v| within_detail_depth(v, room - 1)),
+        _ => true,
+    }
+}
+
+fn check_detail(raw: &RawValue) -> Option<Map<String, Value>> {
+    let detail = (raw.get().len() <= MAX_DETAIL)
+        .then(|| serde_json::from_str::<Map<String, Value>>(raw.get()).ok())
+        .flatten()
+        .filter(|map| {
+            map.values()
+                .all(|v| within_detail_depth(v, MAX_DETAIL_DEPTH - 1))
+                && serde_json::to_vec(map).is_ok_and(|bytes| bytes.len() <= MAX_DETAIL)
+        });
+    if detail.is_none() {
+        tracing::warn!(target: "taskfleet::model_resolver", "dropped invalid resolver refusal detail (expected a JSON object of at most 16 KiB and 32 container levels)");
+    }
+    detail
+}
+
+/// Keep explicit model flags, not the executable or general argv: profiles
+/// can carry unrelated arguments that do not belong in list/wait output.
+fn model_args(harness: &str, args: &[String]) -> Vec<String> {
+    let flags: &[&str] = match harness {
+        "pi" => &["--model", "--provider", "--models"],
+        "claude" => &["--model", "--fallback-model"],
+        _ => &[],
+    };
+    let mut model_args = Vec::new();
+    let mut args = args.iter().peekable();
+    while let Some(arg) = args.next() {
+        if arg == "--" {
+            break;
+        }
+        let (flag, inline) = arg
+            .split_once('=')
+            .map_or((arg.as_str(), false), |(key, _)| (key, true));
+        if flags.contains(&flag) {
+            model_args.push(arg.clone());
+            if !inline && args.peek().is_some_and(|next| !next.starts_with('-')) {
+                model_args.extend(args.next().cloned());
+            }
+        }
+    }
+    model_args
 }
 
 #[derive(Deserialize)]
@@ -46,38 +113,50 @@ struct Selection {
 /// retry must not keep trying a policy refusal as if it were a transient pane error.
 #[derive(Debug)]
 pub enum Rejected {
-    Refused(ModelRefusal),
+    Refused(Box<ModelRefusal>),
     Unavailable(String),
 }
 
 impl Rejected {
     fn evidence(&self) -> ModelRefusal {
         match self {
-            Self::Refused(refusal) => refusal.clone(),
+            Self::Refused(refusal) => refusal.as_ref().clone(),
             Self::Unavailable(message) => ModelRefusal {
                 code: "model_resolver_failed".into(),
                 message: message.clone(),
+                detail: None,
+                selection: None,
+                launch: None,
+                at: None,
             },
         }
     }
 
-    pub fn record(&self, paths: &RunPaths, node: Option<&NodeId>) -> Result<(), CliError> {
+    pub fn record(
+        &self,
+        paths: &RunPaths,
+        node: Option<&NodeId>,
+        launch: ModelRefusalLaunch,
+    ) -> Result<(), CliError> {
+        let mut evidence = self.evidence();
+        if matches!(self, Self::Refused(_)) {
+            evidence.launch = Some(launch);
+        }
         taskfleet_core::append_and_apply_event(
             paths,
             "run.model_refused",
             node,
             None,
-            serde_json::to_value(self.evidence()).expect("model refusal serializes"),
+            serde_json::to_value(evidence).expect("model refusal serializes"),
         )
         .map_err(super::from_core)?;
         Ok(())
     }
 
     pub fn into_error(self, run_id: &str) -> CliError {
-        let evidence = self.evidence();
         match self {
-            Self::Refused(_) => CliError::user(evidence.code, evidence.message),
-            Self::Unavailable(_) => CliError::system(evidence.code, evidence.message),
+            Self::Refused(refusal) => CliError::user(refusal.code, refusal.message),
+            Self::Unavailable(message) => CliError::system("model_resolver_failed", message),
         }
         .with_details(serde_json::json!({"run_id": run_id}))
     }
@@ -135,48 +214,56 @@ pub fn resolve(
         }
         TimedOutcome::TimedOut => return Err(failed("executable timed out".into())),
     };
-    let reply: Reply = serde_json::from_slice(&bytes).map_err(|e| {
+    if let Ok(accepted) = serde_json::from_slice::<Selection>(&bytes) {
+        if accepted.model.trim().is_empty()
+            || accepted.model.len() > 512
+            || accepted.model.chars().any(char::is_control)
+        {
+            return Err(failed("selection must identify a concrete model".into()));
+        }
+        selection.selected.command.truncate(1);
+        selection.selected.command.extend(accepted.args);
+        selection
+            .validate()
+            .map_err(|_| failed("selection arguments are invalid".into()))?;
+        super::spawn::validate_candidate_session_args(&selection.selected).map_err(|_| {
+            failed("selection contains Taskfleet-owned session or hook arguments".into())
+        })?;
+        return Ok(accepted.model);
+    }
+    let refusal: RefusalReply<'_> = serde_json::from_slice(&bytes).map_err(|e| {
         failed(format!(
             "invalid JSON reply at line {}, column {}",
             e.line(),
             e.column()
         ))
     })?;
-    match reply {
-        Reply::Selection(accepted) => {
-            if accepted.model.trim().is_empty()
-                || accepted.model.len() > 512
-                || accepted.model.chars().any(char::is_control)
-            {
-                return Err(failed("selection must identify a concrete model".into()));
-            }
-            selection.selected.command.truncate(1);
-            selection.selected.command.extend(accepted.args);
-            selection
-                .validate()
-                .map_err(|_| failed("selection arguments are invalid".into()))?;
-            super::spawn::validate_candidate_session_args(&selection.selected).map_err(|_| {
-                failed("selection contains Taskfleet-owned session or hook arguments".into())
-            })?;
-            Ok(accepted.model)
-        }
-        Reply::Refusal(refusal) => {
-            if refusal.code.is_empty()
-                || refusal.code.len() > 128
-                || refusal.code == "model_resolver_failed"
-                || !refusal
-                    .code
-                    .bytes()
-                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'_')
-                || refusal.message.trim().is_empty()
-                || refusal.message.len() > 4096
-                || refusal.message.chars().any(char::is_control)
-            {
-                return Err(failed("refusal has an invalid code or message".into()));
-            }
-            Err(Rejected::Refused(refusal))
-        }
+    if refusal.code.is_empty()
+        || refusal.code.len() > 128
+        || refusal.code == "model_resolver_failed"
+        || !refusal
+            .code
+            .bytes()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'_')
+        || refusal.message.trim().is_empty()
+        || refusal.message.len() > 4096
+        || refusal.message.chars().any(char::is_control)
+    {
+        return Err(failed("refusal has an invalid code or message".into()));
     }
+    Err(Rejected::Refused(Box::new(ModelRefusal {
+        code: refusal.code,
+        message: refusal.message,
+        detail: refusal.detail.and_then(check_detail),
+        selection: Some(ModelRefusalSelection {
+            harness: selection.selected.harness.clone(),
+            profile: selection.profile.clone(),
+            profile_source: selection.selection_source.clone(),
+            model_args: model_args(&selection.selected.harness, args),
+        }),
+        launch: None,
+        at: None,
+    })))
 }
 
 pub fn for_create(
@@ -241,10 +328,10 @@ pub fn add_selection(
 }
 
 pub fn replay_error(refusal: &ModelRefusal, run_id: &str) -> CliError {
-    let rejected = if refusal.code == "model_resolver_failed" {
-        Rejected::Unavailable(refusal.message.clone())
+    if refusal.code == "model_resolver_failed" {
+        CliError::system(&refusal.code, &refusal.message)
     } else {
-        Rejected::Refused(refusal.clone())
-    };
-    rejected.into_error(run_id)
+        CliError::user(&refusal.code, &refusal.message)
+    }
+    .with_details(serde_json::json!({"run_id": run_id}))
 }

@@ -5,10 +5,12 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 /// The current state-on-disk schema version this crate writes.
-pub const STATE_SCHEMA_VERSION: u32 = 2;
+/// Schema 2 readers reject unknown fields inside `ModelRefusal`; they cannot
+/// share a run with writers recording structured refusal evidence.
+pub const STATE_SCHEMA_VERSION: u32 = 3;
 
 /// All state-schema versions this crate can read.
-pub const SUPPORTED_STATE_SCHEMAS: &[u32] = &[1, 2];
+pub const SUPPORTED_STATE_SCHEMAS: &[u32] = &[1, 2, 3];
 
 /// One-time Pi trust choice, stored as a default or reported as an appended flag.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -699,6 +701,55 @@ pub struct ModelRefusal {
     pub code: String,
     /// Human-readable reason supplied by the resolver or Taskfleet.
     pub message: String,
+    /// Resolver-owned metadata. Taskfleet does not interpret its keys.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<Map<String, Value>>,
+    /// Explicit model selection in the request, not the last launched model.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selection: Option<ModelRefusalSelection>,
+    /// Which launch was refused, independent of the last successful launch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub launch: Option<ModelRefusalLaunch>,
+    /// Timestamp of the refusal event. Missing on old projections.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub at: Option<Timestamp>,
+}
+
+/// The selected profile and explicit model options Taskfleet sent to the resolver.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ModelRefusalSelection {
+    /// Selected launch harness.
+    pub harness: String,
+    /// Selected launch profile.
+    pub profile: String,
+    /// Precedence layer that supplied the profile, not a model default source.
+    pub profile_source: String,
+    /// Recognized model options from the resolver request, in argument order.
+    pub model_args: Vec<String>,
+}
+
+/// The launch the resolver was asked to authorize.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ModelRefusalLaunch {
+    /// Initial top-level launch.
+    Create {
+        /// First round when creating a resident.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        round: Option<u32>,
+    },
+    /// Initial launch requested by a parent run.
+    Child,
+    /// Automatic replacement worker.
+    Retry {
+        /// Retry attempt number (the first retry is 1).
+        attempt: u32,
+    },
+    /// Next round of an existing resident.
+    Resume {
+        /// One-based round number, not incremented by a refusal.
+        round: u32,
+    },
 }
 
 /// The resolver is launch authority; retain it across supervisor restarts and
@@ -714,13 +765,19 @@ pub struct ModelLaunch {
     /// Latest refusal to start an attempt, until a launch succeeds.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub refusal: Option<ModelRefusal>,
+    /// Most recent policy refusal per blocked resident round, oldest first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub refusal_history: Vec<ModelRefusal>,
 }
 
 impl ModelLaunch {
     /// No resolver or outcome was recorded for this run.
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.resolver.is_none() && self.model.is_none() && self.refusal.is_none()
+        self.resolver.is_none()
+            && self.model.is_none()
+            && self.refusal.is_none()
+            && self.refusal_history.is_empty()
     }
 }
 

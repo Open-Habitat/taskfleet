@@ -20,7 +20,25 @@ expression: value
         "harness": "pi",
         "model_refusal": {
           "code": "model_interactive_only",
-          "message": "This model is for chat only."
+          "message": "This model is for chat only.",
+          "detail": {
+            "alternatives": [
+              "example/eligible"
+            ]
+          },
+          "selection": {
+            "harness": "pi",
+            "profile": "example",
+            "profile_source": "user-default",
+            "model_args": [
+              "--model",
+              "example/original"
+            ]
+          },
+          "launch": {
+            "kind": "create"
+          },
+          "at": "[TS]"
         },
         "node_transcripts": [],
         "node_count": 0,

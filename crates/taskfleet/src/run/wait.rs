@@ -117,7 +117,7 @@ use serde_json::Value;
 
 use taskfleet_core::{
     read_manifest_opt, read_node_opt,
-    schema::{AgentOwner, CallerPiLifecycle, CallerPiState},
+    schema::{AgentOwner, CallerPiLifecycle, CallerPiState, ModelRefusal},
     AwaitingInput, NodeId, RunLock, RunPaths, Status, WorkerExit,
 };
 
@@ -203,6 +203,10 @@ struct RunOutcome {
     progress_evidence: Option<ProgressEvidence>,
     run_id: String,
     status: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    model_refusal: Option<ModelRefusal>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    model_refusal_history: Vec<ModelRefusal>,
     /// Report-based landing marker: the terminal `node.report` is a confirmed
     /// `run merge` — a typed `ReportOrigin::RunMerge` origin, or (for a legacy
     /// report with no origin field) `via: "explicit-merge"` (issue
@@ -1275,10 +1279,15 @@ fn read_outcome(
         None
     };
 
+    let model_launch = git_inputs
+        .retained_manifest
+        .map_or_default(|m| m.model_launch);
     Ok(RunOutcome {
         progress_evidence: None,
         run_id: run_id.to_string(),
         status: status_kebab(status),
+        model_refusal: model_launch.refusal,
+        model_refusal_history: model_launch.refusal_history,
         merged,
         report_only,
         preserved_work,
@@ -1721,6 +1730,8 @@ mod tests {
             progress_evidence: None,
             run_id: "r".into(),
             status,
+            model_refusal: None,
+            model_refusal_history: vec![],
             merged: false,
             report_only: false,
             preserved_work: vec![],

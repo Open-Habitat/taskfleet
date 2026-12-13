@@ -57,7 +57,7 @@ exit 17
 description="fixture"
 capability="fast"
 residency="local"
-agents=[{{harness="pi",command=["{}","--model","fixture/requested"],telemetry="worker-v1"}}]
+agents=[{{harness="pi",command=["{}","--model","fixture/requested","--provider=fixture","--no-tools"],telemetry="worker-v1"}}]
 [profile]
 default="fixture"
 "#,
@@ -77,6 +77,7 @@ default="fixture"
         command
             .env("TASKFLEET_HOME", self.home.path())
             .env("HOME", self.home.path())
+            .env("TASKFLEET_LOG", "info")
             .env_remove("TASKFLEET_MODEL_RESOLVER")
             .env_remove("TASKFLEET_CREATOR_SESSION")
             .env_remove("PI_CODING_AGENT_DIR")
@@ -143,6 +144,16 @@ default="fixture"
                 .output()
                 .unwrap(),
         )
+    }
+
+    fn waited(&self, id: &str) -> Value {
+        data(
+            self.command()
+                .args(["run", "wait", id, "--timeout", "10s", "--json"])
+                .output()
+                .unwrap(),
+        )["runs"][0]
+            .clone()
     }
 
     fn list_row(&self, id: &str) -> Value {
@@ -212,7 +223,7 @@ fn create_checks_worktree_and_child_inherits_resolver_without_a_child_edge_on_re
         f.requests()[0],
         json!({
             "schema_version": 1, "harness": "pi", "profile": "fixture", "executable": f.home.path().join("worker"),
-            "args": ["--model", "fixture/requested"], "launch_dir": f.worktree,
+            "args": ["--model", "fixture/requested", "--provider=fixture", "--no-tools"], "launch_dir": f.worktree,
             "interaction": "autonomous", "resume_session": null,
         })
     );
@@ -227,8 +238,8 @@ fn create_checks_worktree_and_child_inherits_resolver_without_a_child_edge_on_re
 
     let child_tools = NativeSpawnTools::new();
     let child_checkout = child_tools.worktree("child");
-    let refused =
-        json!({"code": "model_interactive_only", "message": "This model is for chat only."});
+    let refused = json!({"code": "model_unavailable", "message": "Choose a different model.",
+        "detail": {"provider": "fixture", "alternatives": ["other"]}});
     f.reply(&refused);
     let child = || {
         f.create(&child_tools, &child_checkout)
@@ -248,8 +259,15 @@ fn create_checks_worktree_and_child_inherits_resolver_without_a_child_edge_on_re
     assert_eq!(rejected["code"], refused["code"]);
     assert_eq!(rejected["message"], refused["message"]);
     assert_eq!(f.requests()[1]["launch_dir"], json!(child_checkout));
-    assert_eq!(f.show(child_id)["manifest"]["model_refusal"], refused);
-    assert_eq!(f.list_row(child_id)["model_refusal"], refused);
+    let recorded = &f.show(child_id)["manifest"]["model_refusal"];
+    assert_refusal(
+        recorded,
+        &refused,
+        json!({"kind": "child"}),
+        json!(["--model", "fixture/requested", "--provider=fixture"]),
+    );
+    assert_eq!(&f.list_row(child_id)["model_refusal"], recorded);
+    assert_eq!(&f.waited(child_id)["model_refusal"], recorded);
     assert_eq!(f.list_row(child_id)["status"], "failed");
     assert_eq!(error(child(), 1), rejected);
     assert_eq!(f.requests().len(), 2);
@@ -280,6 +298,86 @@ fn create_checks_worktree_and_child_inherits_resolver_without_a_child_edge_on_re
         f.list_row(started["run_id"].as_str().unwrap())["model"],
         "fixture/child"
     );
+}
+
+fn assert_refusal(recorded: &Value, reply: &Value, launch: Value, model_args: Value) {
+    assert_eq!(recorded["code"], reply["code"]);
+    assert_eq!(recorded["message"], reply["message"]);
+    assert_eq!(recorded.get("detail"), reply.get("detail"));
+    assert_eq!(recorded["launch"], launch);
+    assert_eq!(
+        recorded["selection"],
+        json!({"harness": "pi", "profile": "fixture", "profile_source": "user-default", "model_args": model_args})
+    );
+    assert!(recorded["at"]
+        .as_str()
+        .unwrap()
+        .parse::<jiff::Timestamp>()
+        .is_ok());
+}
+
+#[test]
+fn create_refusal_keeps_detail_and_drops_bad_detail_without_allowing_a_launch() {
+    let reply = json!({"code": "model_unavailable", "message": "Choose a different model."});
+    let good = json!({"source": {"kind": "operator"}, "alternatives": ["first", "second"]});
+    for (raw_detail, expected_detail, warned) in [
+        (Some(good.to_string()), Some(good), false),
+        (None, None, false),
+        (Some(r#"["not an object"]"#.into()), None, true),
+        (Some("null".into()), None, true),
+        (Some(r#"{"n":1e9999}"#.into()), None, true),
+        (
+            Some(format!(
+                r#"{{"deep":{}0{}}}"#,
+                "[".repeat(125),
+                "]".repeat(125)
+            )),
+            None,
+            true,
+        ),
+        (
+            Some(json!({"large": "x".repeat(16 * 1024)}).to_string()),
+            None,
+            true,
+        ),
+    ] {
+        let f = Fixture::new();
+        let mut expected = reply.clone();
+        if let Some(detail) = expected_detail {
+            expected["detail"] = detail;
+        }
+        let wire = raw_detail.map_or_else(|| reply.to_string(), |raw| {
+            format!(r#"{{"code":"model_unavailable","message":"Choose a different model.","detail":{raw}}}"#)
+        });
+        std::fs::write(f.home.path().join("reply"), wire).unwrap();
+        let rejected = error(
+            f.create(&f.tools, &f.worktree)
+                .env("TASKFLEET_MODEL_RESOLVER", f.resolver())
+                .output()
+                .unwrap(),
+            1,
+        );
+        assert_eq!(rejected["code"], reply["code"]);
+        assert_eq!(rejected["message"], reply["message"]);
+        let id = rejected["details"]["run_id"].as_str().unwrap();
+        let row = f.list_row(id);
+        assert_eq!(row["status"], "failed");
+        let recorded = &row["model_refusal"];
+        assert_refusal(
+            recorded,
+            &expected,
+            json!({"kind": "create"}),
+            json!(["--model", "fixture/requested", "--provider=fixture"]),
+        );
+        assert_eq!(&f.waited(id)["model_refusal"], recorded);
+        let log = std::fs::read_to_string(f.home.path().join("logs/taskfleet.log.jsonl")).unwrap();
+        assert_eq!(
+            log.contains("dropped invalid resolver refusal detail"),
+            warned,
+            "{log}"
+        );
+        assert!(!f.home.path().join("argv-worker").exists());
+    }
 }
 
 #[test]
@@ -361,8 +459,8 @@ fn auto_retry(refuse: bool) {
     );
     let id = result["run_id"].as_str().unwrap();
     f.assert_argv("worker", "fixture/first", Some(&f.resolver()));
-    let refusal =
-        json!({"code": "model_interactive_only", "message": "Retry cannot launch this model."});
+    let refusal = json!({"code": "model_unavailable", "message": "Retry cannot launch this model.",
+        "detail": {"model": "fixture/first"}});
     let reply = if refuse {
         refusal.clone()
     } else {
@@ -376,7 +474,15 @@ fn auto_retry(refuse: bool) {
         wait(|| f.list_row(id)["status"] == "failed");
         let row = f.list_row(id);
         assert_eq!(row["model"], "fixture/first");
-        assert_eq!(row["model_refusal"], refusal);
+        let recorded = &row["model_refusal"];
+        assert_refusal(
+            recorded,
+            &refusal,
+            json!({"kind": "retry", "attempt": 1}),
+            json!(["--model", "fixture/first"]),
+        );
+        assert_eq!(&f.show(id)["manifest"]["model_refusal"], recorded);
+        assert_eq!(&f.waited(id)["model_refusal"], recorded);
         assert!(!f.home.path().join("argv-worker-retry").exists());
     } else {
         wait(|| f.list_row(id)["model"] == "fixture/retry");

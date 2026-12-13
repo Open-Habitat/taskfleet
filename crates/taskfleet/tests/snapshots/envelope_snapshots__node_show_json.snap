@@ -6,7 +6,7 @@ expression: value
 {
   "schema_version": 1,
   "data": {
-    "schema_version": 2,
+    "schema_version": 3,
     "node_id": "n-0001",
     "run_id": "[RUN_ID]",
     "parent_node_id": null,
