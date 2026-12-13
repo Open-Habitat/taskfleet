@@ -9,14 +9,22 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+### Changed
+
+### Fixed
+<!-- oss-changelog:unreleased-end -->
+
+## [0.28.0] - 2026-12-13
+
+### Added
+
 - `run show`, `run list`, and `run wait` JSON expose the refused model selection, launch, and optional resolver detail. Residents retain refusals from recent rounds after a successful retry.
+- Retain the resolver's structured refusal detail on the run (`resolver-refusal-detail`).
 
 ### Changed
 
 - Run state advances to schema 3. Active schema 2 writers must be quiescent before upgrading; existing run records remain readable in the new version.
-
-### Fixed
-<!-- oss-changelog:unreleased-end -->
+- Bind the model resolver to the worker launch environment (`totally-doubtful-advice`).
 
 ## [0.27.0] - 2026-12-13
 
