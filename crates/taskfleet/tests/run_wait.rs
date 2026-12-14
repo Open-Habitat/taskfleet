@@ -1737,6 +1737,76 @@ fn tool_error_inside_a_continuing_turn_is_not_a_turn_error() {
     assert_eq!(quiet["data"]["runs"][0]["turn_error"], false);
 }
 
+#[test]
+fn first_turn_weekly_exhaustion_wakes_default_wait_without_landing() {
+    let home = TestHome::new();
+    let run = pending_run(&home, "weekly-exhaustion");
+    let (_stand_in, transcript) = forge_live_pi_worker(&home, &run, false);
+    let header = std::fs::read(&transcript).unwrap();
+    let command = || {
+        let mut cmd = bin(&home);
+        cmd.env_remove("TASKFLEET_TURN_ERROR_GRACE_SECS")
+            .env("TASKFLEET_NO_PROGRESS_GRACE_SECS", "100000");
+        cmd
+    };
+    for message in [
+        "HTTP 429: too many requests — resets 08:00 UTC",
+        "Claude rate limit (seven_day) — resets 08:00 UTC",
+    ] {
+        let mut record: Value = serde_json::from_str(PI_RATE_LIMIT).unwrap();
+        record["parentId"] = "u1".into();
+        record["message"]["errorMessage"] = message.into();
+        std::fs::write(&transcript, &header).unwrap();
+        append_lines(&transcript, &[PI_USER, &record.to_string()]);
+        for (age, visible) in [(270, false), (301, true)] {
+            age_file(&transcript, age);
+            let show = run_ok(command().args(["--output", "json", "run", "show", &run]));
+            assert_eq!(show["data"]["turn_error"], visible, "{show}");
+            if visible {
+                assert_eq!(show["data"]["turn_error_detail"]["grace_secs"], 300);
+            }
+        }
+    }
+
+    std::fs::write(&transcript, &header).unwrap();
+    append_lines(&transcript, &[PI_USER, &PI_RATE_LIMIT.replace("r1", "u1")]);
+    age_file(&transcript, 30);
+    let wait = |timeout: &str| {
+        let mut cmd = command();
+        cmd.args([
+            "--output",
+            "json",
+            "run",
+            "wait",
+            &run,
+            "--timeout",
+            timeout,
+        ]);
+        cmd
+    };
+    let woke = run_exit(&mut wait("30s"), 0);
+    let row = &woke["data"]["runs"][0];
+    assert_eq!(woke["data"]["outcome"], "condition-met");
+    assert_eq!(row["status"], "pending");
+    assert_eq!(row["landed"], false);
+    assert_eq!(row["turn_error"], true);
+    assert_eq!(row["turn_error_detail"]["grace_secs"], 15);
+    assert_eq!(row["turn_error_detail"]["kind"], "rate_limit");
+    assert_eq!(row["error"], row["turn_error_detail"]["reason"]);
+
+    for (extra, timeout) in [(&[][..], "600ms"), (&["--terminal"][..], "16s")] {
+        let again = run_exit(wait(timeout).args(extra), 2);
+        let row = &again["data"]["runs"][0];
+        assert_eq!(row["turn_error"], true);
+        assert!(row["error"].is_null());
+    }
+
+    append_lines(&transcript, &[PI_USER]);
+    age_file(&transcript, 30);
+    let show = run_ok(command().args(["--output", "json", "run", "show", &run]));
+    assert_eq!(show["data"]["turn_error"], false);
+}
+
 /// A provider rate limit is the same transcript signal, classified as
 /// `rate_limit` with its own reason, the provider's reset text, and a
 /// `run message` resume hint.

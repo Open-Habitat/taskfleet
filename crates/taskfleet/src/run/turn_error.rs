@@ -90,14 +90,25 @@ const MESSAGE_LIMIT: usize = 500;
 /// Longest reset hint carried on the wire, in characters.
 const RESETS_LIMIT: usize = 120;
 
-/// Effective grace.
-#[must_use]
-pub fn grace() -> SignedDuration {
-    let secs = std::env::var(GRACE_ENV)
-        .ok()
+const WEEKLY_EXHAUSTION_GRACE_SECS: i64 = 15;
+
+fn grace(override_secs: Option<&str>, message: &str, has_reset_hint: bool) -> SignedDuration {
+    let secs = override_secs
         .and_then(|v| v.trim().parse::<i64>().ok())
         .filter(|v| *v >= 0)
-        .unwrap_or(GRACE_SECS);
+        .unwrap_or_else(|| {
+            let lower = message.trim().to_ascii_lowercase();
+            // Recognize explicit subscription exhaustion, not a 429 or a
+            // weekly/reset label that Pi could still be retrying.
+            if has_reset_hint
+                && lower.starts_with("claude quota exceeded")
+                && lower.contains("rate limit (seven_day)")
+            {
+                WEEKLY_EXHAUSTION_GRACE_SECS
+            } else {
+                GRACE_SECS
+            }
+        });
     SignedDuration::from_secs(secs)
 }
 
@@ -134,6 +145,14 @@ pub struct LastTurnError {
     pub errored_at: Option<Timestamp>,
     /// When the transcript was last written.
     pub last_write: Timestamp,
+    grace: SignedDuration,
+}
+
+impl LastTurnError {
+    /// A wait re-arms from its own start if the transcript is already quiet.
+    pub fn wakes_wait(&self, wait_started_at: Timestamp, now: Timestamp) -> bool {
+        now.duration_since(self.last_write.max(wait_started_at)) > self.grace
+    }
 }
 
 /// The current attempt's errored last turn, or `None` when there is no
@@ -189,10 +208,16 @@ fn read_transcript(path: &Path) -> Option<LastTurnError> {
         .get("timestamp")
         .and_then(Value::as_str)
         .and_then(|s| s.parse::<Timestamp>().ok());
+    let resets_hint = resets_hint(raw);
     Some(LastTurnError {
         kind: classify(raw),
+        grace: grace(
+            std::env::var(GRACE_ENV).ok().as_deref(),
+            raw,
+            resets_hint.is_some(),
+        ),
         error_message: bounded(raw.trim(), MESSAGE_LIMIT),
-        resets_hint: resets_hint(raw),
+        resets_hint,
         errored_at,
         last_write,
     })
@@ -264,24 +289,16 @@ fn bounded(s: &str, limit: usize) -> String {
     }
 }
 
-/// The instant from which the run counts as stopped on an errored turn, or
-/// `None` when it does not (yet) at `now`.
-///
-/// Eligibility matches [`crate::run::no_progress::silent_since`]: an
-/// autonomous, Taskfleet-launched, single-worker run that is not terminal; a
-/// node still working whose current attempt completed the PID handshake and
-/// has no told exit; no open request, question, or resident round; no
-/// higher-precedence verdict (`other_attention`). Then the transcript must
-/// end in an errored turn last written at `error.last_write`, and the grace
-/// since then must have strictly elapsed.
+/// Detect an eligible errored turn after its transcript has been quiet for
+/// strictly longer than its effective grace. Check eligibility before I/O.
 #[must_use]
-pub fn errored_since(
+pub fn detect(
+    paths: &RunPaths,
     manifest: &Manifest,
     node: &Node,
-    error: Option<&LastTurnError>,
     other_attention: bool,
     now: Timestamp,
-) -> Option<Timestamp> {
+) -> Option<LastTurnError> {
     let eligible = manifest.lifecycle == Lifecycle::Autonomous
         && manifest.agent_owner == AgentOwner::Taskfleet
         && manifest.node_count == 1
@@ -301,41 +318,8 @@ pub fn errored_since(
     if !eligible {
         return None;
     }
-    let since = error?.last_write.checked_add(grace()).ok()?;
-    (now > since).then_some(since)
-}
-
-/// Whether a default `run wait` begun at `wait_started_at` should settle on a
-/// run stopped on an errored turn since `since`: the grace is measured from
-/// the later of the last transcript write and the wait start, so each wait
-/// wakes at most once and never immediately on re-entry.
-#[must_use]
-pub fn wakes_wait(since: Timestamp, wait_started_at: Timestamp, now: Timestamp) -> bool {
-    let last = since.checked_sub(grace()).unwrap_or(since);
-    now.duration_since(last.max(wait_started_at)) > grace()
-}
-
-/// [`errored_since`] with the transcript read only when every cheaper
-/// condition already holds, so a healthy or finished run costs no file read.
-#[must_use]
-pub fn detect(
-    paths: &RunPaths,
-    manifest: &Manifest,
-    node: &Node,
-    other_attention: bool,
-    now: Timestamp,
-) -> Option<(Timestamp, LastTurnError)> {
-    let probe = LastTurnError {
-        kind: TurnErrorKind::ModelError,
-        error_message: String::new(),
-        resets_hint: None,
-        errored_at: None,
-        last_write: Timestamp::MIN,
-    };
-    errored_since(manifest, node, Some(&probe), other_attention, now)?;
     let error = last_turn_error(paths, node)?;
-    let since = errored_since(manifest, node, Some(&error), other_attention, now)?;
-    Some((since, error))
+    error.wakes_wait(error.last_write, now).then_some(error)
 }
 
 /// [`detect`] rendered as the read-surface view.
@@ -348,7 +332,7 @@ pub fn view(
     now: Timestamp,
 ) -> Option<TurnErrorView> {
     detect(paths, manifest, node, other_attention, now)
-        .map(|(_, error)| TurnErrorView::build(manifest, node, &error, now))
+        .map(|error| TurnErrorView::build(manifest, node, &error, now))
 }
 
 /// Context `run show`, `run list`, and `run wait` attach to a run whose live
@@ -396,7 +380,7 @@ impl TurnErrorView {
             errored_at: error.errored_at,
             last_write_at: error.last_write,
             idle_secs: now.duration_since(error.last_write).as_secs().max(0),
-            grace_secs: grace().as_secs(),
+            grace_secs: error.grace.as_secs(),
             worker_pid: node.agent_pid,
             resume_hint: resume_hint(manifest.run_id.as_str(), error.kind),
         }
@@ -551,16 +535,41 @@ mod tests {
 
     #[test]
     fn wait_wakes_once_from_the_later_anchor() {
-        // Tests do not set the process-global override, so grace() is default.
         let last = ts("2026-11-01T12:00:00Z");
-        let since = last + SignedDuration::from_secs(GRACE_SECS);
-        let after = |s| since + SignedDuration::from_secs(s);
-        let early_wait = last - SignedDuration::from_secs(5);
-        assert!(wakes_wait(since, early_wait, after(1)));
-        assert!(!wakes_wait(since, early_wait, since));
-        let rewait = after(10);
-        assert!(!wakes_wait(since, rewait, after(11)));
-        assert!(wakes_wait(since, rewait, after(11 + GRACE_SECS)));
+        let at = |s| last + SignedDuration::from_secs(s);
+        let weekly = "Claude quota exceeded — rate limit (seven_day) — resets 08:00 UTC";
+        let throttled = "Claude rate limit (seven_day) — resets 08:00 UTC";
+        for (message, override_secs, seconds) in [
+            (weekly, None, 15),
+            (weekly, Some("invalid"), 15),
+            (weekly, Some("300"), 300),
+            (weekly, Some("0"), 0),
+            (throttled, None, 300),
+            ("HTTP 429: too many requests — resets 08:00 UTC", None, 300),
+            ("Claude quota exceeded — rate limit (seven_day)", None, 300),
+            (
+                "Claude quota exceeded — rate limit (five_hour) — resets 08:00 UTC",
+                None,
+                300,
+            ),
+            ("WebSocket closed", None, 300),
+        ] {
+            let resets_hint = resets_hint(message);
+            let error = LastTurnError {
+                kind: classify(message),
+                error_message: message.into(),
+                grace: grace(override_secs, message, resets_hint.is_some()),
+                resets_hint,
+                errored_at: None,
+                last_write: last,
+            };
+            assert_eq!(error.grace.as_secs(), seconds, "{message}");
+            assert!(!error.wakes_wait(at(-5), at(seconds)));
+            assert!(error.wakes_wait(at(-5), at(seconds + 1)));
+            assert_eq!(error.wakes_wait(at(-5), at(270)), seconds < 270);
+            assert!(!error.wakes_wait(at(400), at(400 + seconds)));
+            assert!(error.wakes_wait(at(400), at(401 + seconds)));
+        }
     }
 
     #[test]

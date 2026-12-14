@@ -823,7 +823,7 @@ struct Settle {
 }
 
 /// A visible turn-error hint and whether it wakes this wait now
-/// ([`crate::run::turn_error::wakes_wait`]).
+/// ([`crate::run::turn_error::LastTurnError::wakes_wait`]).
 #[derive(Clone)]
 struct TurnError {
     view: crate::run::turn_error::TurnErrorView,
@@ -970,12 +970,10 @@ fn current_settle(
                 now,
             )
         });
-        let turn_error = errored
-            .zip(node.as_ref())
-            .map(|((since, error), n)| TurnError {
-                view: crate::run::turn_error::TurnErrorView::build(&m, n, &error, now),
-                woke: crate::run::turn_error::wakes_wait(since, wait_started_at, now),
-            });
+        let turn_error = errored.zip(node.as_ref()).map(|(error, n)| TurnError {
+            view: crate::run::turn_error::TurnErrorView::build(&m, n, &error, now),
+            woke: error.wakes_wait(wait_started_at, now),
+        });
         // No progress, lowest precedence of all: the same exclusions as
         // startup-blocked, and never alongside it or a turn error.
         let silent_since = node.as_ref().and_then(|n| {
