@@ -2,13 +2,17 @@
 created: 2026-12-14
 updated: 2026-12-14
 type: bug
-status: open
+status: fixed
 priority: normal
 provenance: agent
 source_ref: taskfleet:01m9skrnt5apqvr0xvaj41vsv1/pi-weekly-quota-retry-grace
 originating_run: 01m9skrnt5apqvr0xvaj41vsv1
 originating_run_kind: spinoff
 lane: worker-health
+closed: 2026-12-14
+commits:
+- hash: 4501fa0bfdf3103365bceccfda8a9f34e77a0b0d
+  summary: short grace for explicit weekly subscription exhaustion
 ---
 
 # Weekly Pi subscription exhaustion is hidden by the retry grace
@@ -44,3 +48,9 @@ Give only the observed explicit weekly subscription-exhaustion signature (provid
 Add a deterministic timestamp test for the short-grace and 270s boundaries, plus a CLI fixture whose first assistant record has the weekly exhaustion signature. Assert that default wait wakes early with a pending, unlanded row and `rate_limit` detail; `--terminal` still ignores it; a fresh wait cannot immediately re-wake; and a later successful retry or user turn clears it. Add near-misses (generic 429 with reset text, and weekly/reset wording without explicit exhaustion) that remain quiet at 270s and surface under the ordinary grace if the error persists. No wall-clock five-minute sleep is needed.
 
 This is an advisory fast path for a known transcript shape, not proof that Pi has finished retrying. Wording and retry policies can change, or a later write can delay/clear it. An immediate, retry-aware guarantee across providers needs explicit current-attempt evidence that Pi settled on that error with no retry pending, tied to the error/turn; neither the JSONL error alone nor the existing telemetry state provides that guarantee. Keep that broader contract out of this fix.
+
+## Resolution
+
+### 2026-12-14T09:44:39Z · @issuectl
+
+All 12 targeted release-mode tests passed using synthetic transcripts. The first-turn fixture woke a default wait at 15s without landing, re-wait did not wake immediately, terminal-only wait ignored the hint, and a later user turn cleared it. Two throttling near-misses stayed quiet at 270s and became visible after 300s.

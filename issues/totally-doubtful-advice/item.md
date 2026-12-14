@@ -2,7 +2,7 @@
 created: 2026-12-13
 updated: 2026-12-14
 type: improvement
-status: open
+status: done
 priority: normal
 provenance: ai-review
 source_ref: taskfleet:01m9pzmekmqj8xs1sqgavz3jp7/review-finding:sha1:4e8031636a88d2400ffe51a3654fd80e003c96d4
@@ -18,6 +18,10 @@ review_confidence: medium
 review_severity: medium
 review_target: Open Habitat part-b resolver diff against e47c24476; Taskfleet v0.27.0
 lane: model-resolver
+closed: 2026-12-14
+commits:
+- hash: b139f5a1f1a866b1ec4a51ed6c5ddeb64110a3a8
+  summary: bind the checked inputs to the worker environment
 ---
 
 # Bind the model resolver to the worker launch environment
@@ -39,3 +43,9 @@ Provide a versioned way to observe or bind the exact worker launch environment f
 **Repro status: reproduced on installed Taskfleet 0.28.0.** Used real tmux 3.4 and workmux in a disposable Linux repo, home and socket, pre-seeding the socket as an already-running server; only the supervisor's systemd manager and the Claude executable were fixtures. The resolver ran in each worker checkout and allowed `https://approved.example.invalid` with `CLAUDE_CONFIG_DIR` unset. The stub worker received the pinned `--model` but saw `https://old.example.invalid` (which the fixture policy would reject) and a stale config directory. Observed this on top-level create, explicit child create, automatic retry and a resumed resident round. With the server seeded with the same environment as the caller, both sides agreed; an explicit resolver refusal also prevented worker execution. The mismatch is therefore in process placement and environment inheritance, not the resolver's fail-closed handling or an artifact of a fake tmux.
 
 **Minimum remedy.** Define the supported route inputs, starting with Claude's `ANTHROPIC_BASE_URL` and `CLAUDE_CONFIG_DIR`. For a resolver-checked launch, capture their values or absence once and apply the same snapshot to the resolver and the actual worker exec through a private, attempt-scoped handoff. Unset means unset in the worker, not “inherit from tmux.” If the snapshot cannot be applied, do not start the harness. Keep resolver v1 compatible if no wire change is needed; version any change that exposes new inputs. Don't mutate the shared tmux environment or serialize arbitrary environment, endpoints or credentials into public run state, argv, reports or logs. Add regression coverage with real tmux for set and unset on create, children, retry and resident resume, including both pane reuse and new-window placement, while preserving refusal-before-exec and refusal-before-resident-rebase behavior.
+
+## Resolution
+
+### 2026-12-14T09:44:39Z · @issuectl
+
+Release-mode nextest passed the resolver tests and the resident refusal-before-rebase regression. A disposable Linux smoke with real tmux and workmux, stub Claude and stub user manager verified create, explicit child, automatic retry, resident pane reuse and resident new-window placement against a stale server. Set and unset values matched the resolver, the server environment did not change, and no route value appeared in published run files. No provider traffic.
