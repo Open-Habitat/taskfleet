@@ -1901,6 +1901,8 @@ mod tests {
         let socket = socket.to_str().unwrap();
         let wt = temp.path().join("worktree");
         std::fs::create_dir(&wt).unwrap();
+        // The pane reports its physical cwd, even under a symlinked TMPDIR.
+        let wt = wt.canonicalize().unwrap();
         let run_id = RunId::parse_str("01jxsnap333333333333333333").unwrap();
         let dir = temp.path().join("runs").join(run_id.as_str());
         std::fs::create_dir_all(&dir).unwrap();

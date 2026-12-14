@@ -2630,17 +2630,30 @@ mod native_evidence_tests {
 
     #[test]
     fn native_producer_recovery_retains_rebased_oid_not_later_source_tip() {
-        crash_round_trip("ref", 77);
+        let tmp = tempfile::tempdir().unwrap();
+        crash_round_trip(tmp.path(), "ref", 77);
     }
 
     #[test]
     fn native_prepared_evidence_alone_does_not_authorize_completion() {
-        crash_round_trip("prepared", 76);
+        let tmp = tempfile::tempdir().unwrap();
+        crash_round_trip(tmp.path(), "prepared", 76);
     }
 
-    fn crash_round_trip(point: &str, code: i32) {
+    #[test]
+    fn native_merge_evidence_under_symlinked_temp_root() {
         let tmp = tempfile::tempdir().unwrap();
-        let repo = tmp.path().join("repo");
+        let real = tmp.path().join("real");
+        std::fs::create_dir(&real).unwrap();
+        let alias = tmp.path().join("alias");
+        std::os::unix::fs::symlink(&real, &alias).unwrap();
+        crash_round_trip(&alias, "ref", 77);
+    }
+
+    fn crash_round_trip(root: &Path, point: &str, code: i32) {
+        // Git registers the physical checkout path, as the real launcher does.
+        let root = root.canonicalize().unwrap();
+        let repo = root.join("repo");
         std::fs::create_dir(&repo).unwrap();
         git(&repo, &["init", "-q", "-b", "main"]);
         git(&repo, &["config", "user.email", "fixture@example.invalid"]);
@@ -2649,7 +2662,7 @@ mod native_evidence_tests {
         git(&repo, &["add", "."]);
         git(&repo, &["commit", "-qm", "base"]);
         let base = git(&repo, &["rev-parse", "HEAD"]);
-        let checkout = tmp.path().join("worker");
+        let checkout = root.join("worker");
         git(
             &repo,
             &[
@@ -2668,7 +2681,7 @@ mod native_evidence_tests {
         git(&repo, &["add", "."]);
         git(&repo, &["commit", "-qm", "source advance"]);
         let expected = git(&repo, &["rev-parse", "HEAD"]);
-        let home = tmp.path().join("home");
+        let home = root.join("home");
         let dir = home.join("runs").join(ID);
         std::fs::create_dir_all(&dir).unwrap();
         let paths = RunPaths::new(dir, ID).unwrap();
@@ -2693,7 +2706,7 @@ mod native_evidence_tests {
         .unwrap();
         // The native driver reaches the crash points with only its declared Git
         // dependency. No installed harness, user manager, tmux or workmux may run.
-        let bin = tmp.path().join("bin");
+        let bin = root.join("bin");
         std::fs::create_dir(&bin).unwrap();
         let git_exe = std::env::split_paths(&std::env::var_os("PATH").unwrap())
             .map(|dir| dir.join("git"))

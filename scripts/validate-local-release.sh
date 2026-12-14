@@ -68,14 +68,13 @@ run cargo clippy --locked --workspace --all-targets -- -D warnings
 # test whose run state root resolves to the shared TMPDIR rather than its own
 # tempdir would stage `.creating/pi-sessions/<id>` there and race every other
 # test using the same fixed run id; the tripwire turns that rare collision
-# into a deterministic failure on every gate run. The directory name is kept
-# short because tests derive Unix socket paths from TMPDIR; a long caller
-# TMPDIR (macOS's /var/folders/..., a per-task scratch directory) would push
-# them past the socket path limit, so the tripwire then lives under /tmp.
-test_tmp_base="${TMPDIR:-/tmp}"
-test_tmp_base="${test_tmp_base%/}"
-(( ${#test_tmp_base} <= 24 )) || test_tmp_base=/tmp
-test_tmp="$(mktemp -d "$test_tmp_base/t.XXXXXX")"
+# into a deterministic failure on every gate run. Use the same physical
+# spelling Git and tmux report and the state-root fixtures require. Keep it
+# short because tests derive Unix socket paths from TMPDIR; if the physical
+# caller path is too long, the tripwire lives under /tmp.
+test_tmp_base="$(cd -- "${TMPDIR:-/tmp}" && pwd -P)"
+(( ${#test_tmp_base} <= 24 )) || test_tmp_base="$(cd /tmp && pwd -P)"
+test_tmp="$(mktemp -d "${test_tmp_base%/}/t.XXXXXX")"
 : >"$test_tmp/.creating"
 chmod 0400 "$test_tmp/.creating"
 # Exercise the bump hook's Cargo test target with an operator trust default
