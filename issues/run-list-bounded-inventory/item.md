@@ -26,3 +26,9 @@ Offer an opt-in bounded machine query with useful indexed/early selectors (live 
 ## Reproduce / acceptance
 
 Populate a disposable home with several thousand synthetic run records. Compare bytes, time and records opened by the default command and a small selective query. Demonstrate bounded replies, complete enumeration under the declared consistency rules, and explicit failure on an unreadable or incomplete inventory. A page limit alone that repeats the full expensive scan on each page does not solve the latency problem.
+
+## Decisions
+
+### 2026-12-14T09:13:20Z · @maintainer
+
+Investigation and measurements only. No production changes.
