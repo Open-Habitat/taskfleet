@@ -1020,7 +1020,7 @@ pub fn run(mut args: Args<'_>) -> Result<(), CliError> {
     }
 
     let prompt_path = prompt_path.expect("non-skip path resolves prompt source");
-    let build_launcher = |selection: &taskfleet_core::AgentSelection| {
+    let build_launcher = |selection: &taskfleet_core::AgentSelection, route| {
         spawn::write_agent_launcher_with(
             &staging_dir,
             &root,
@@ -1036,6 +1036,7 @@ pub fn run(mut args: Args<'_>) -> Result<(), CliError> {
                 pi_trust_default: args.pi_trust_default,
                 pi_trust_agent_dir,
                 model_resolver: resolver.clone(),
+                route,
             },
         )
     };

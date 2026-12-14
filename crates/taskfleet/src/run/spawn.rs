@@ -76,6 +76,9 @@ pub struct AgentLauncher {
     pi_session_source_path: Option<PathBuf>,
     claude_session_id: Option<String>,
     pi_trust: Option<PiTrustDecision>,
+    // Roll back an unused handoff on launch failure; the pane unlinks it
+    // before publishing its handshake on success.
+    _route_handoff: Option<std::sync::Arc<tempfile::TempPath>>,
 }
 
 impl AgentLauncher {
@@ -180,7 +183,7 @@ pub enum ResumeSession {
 }
 
 /// Launcher variations beyond a fresh attempt.
-#[derive(Debug, Clone, Default)]
+#[derive(Default)]
 pub struct LaunchOptions {
     /// Resume this recorded session instead of assigning a new one.
     pub resume: Option<ResumeSession>,
@@ -195,6 +198,7 @@ pub struct LaunchOptions {
     pub pi_trust_agent_dir: Option<String>,
     /// Explicit propagation across tmux servers with stale environments.
     pub model_resolver: Option<String>,
+    pub(crate) route: Option<super::model_resolver::RouteEnvironment>,
 }
 
 /// The resolver may replace candidate args, but it does not own native
@@ -349,6 +353,27 @@ pub fn write_agent_launcher_with(
     let mut inner_body =
         b"#!/bin/sh\nset -eu\nunset TASKFLEET_CREATOR_SESSION\nunset TASKFLEET_PI_TRUST_DEFAULT\n"
             .to_vec();
+    if options.model_resolver.is_some() != options.route.is_some() {
+        return Err(CliError::system(
+            "io_error",
+            "missing or unexpected resolver route handoff",
+        ));
+    }
+    let route_handoff = options
+        .route
+        .as_ref()
+        .map(|route| write_route_handoff(&state_root, route))
+        .transpose()?;
+    if let Some(handoff) = &route_handoff {
+        let quoted = shell_literal_path(handoff.as_ref());
+        // A missing/unreadable file or failed assignment stops the launcher
+        // before it can claim a live PID or exec with tmux's route.
+        inner_body.extend_from_slice(b"set +x +v\n. ");
+        inner_body.extend_from_slice(&quoted);
+        inner_body.extend_from_slice(b"\n/bin/rm -f -- ");
+        inner_body.extend_from_slice(&quoted);
+        inner_body.push(b'\n');
+    }
     inner_body.extend_from_slice(b"export ");
     inner_body.extend_from_slice(TOKEN_ENV.as_bytes());
     inner_body.push(b'=');
@@ -563,10 +588,56 @@ pub fn write_agent_launcher_with(
             .map(|(_, path)| path.clone()),
         claude_session_id: claude_session.clone(),
         pi_trust: pi_session.as_ref().map(|_| pi_trust.decision()),
+        _route_handoff: route_handoff.map(std::sync::Arc::new),
     };
     private_session_guard.0 = None;
     private_session_guard.1 = None;
     Ok(launcher)
+}
+
+/// Keep route values out of the launcher, argv and published run directory.
+/// The file is created privately and consumed once, even for a resumed pane.
+fn write_route_handoff(
+    state_root: &Path,
+    route: &super::model_resolver::RouteEnvironment,
+) -> Result<tempfile::TempPath, CliError> {
+    use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _};
+
+    // Not staging state: a crash before consumption may leave a private
+    // file, but must not make upgrade admission see an unpublished run.
+    let dir = state_root.join(".route-env");
+    match std::fs::DirBuilder::new().mode(0o700).create(&dir) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(e) => return Err(io_error("mkdir", &dir, e)),
+    }
+    let metadata = std::fs::symlink_metadata(&dir).map_err(|e| io_error("stat", &dir, e))?;
+    if !metadata.is_dir()
+        || metadata.uid() != unsafe { libc::geteuid() }
+        || metadata.mode() & 0o077 != 0
+    {
+        return Err(CliError::system(
+            "io_error",
+            "route handoff directory is not private",
+        ));
+    }
+    let mut file = tempfile::Builder::new()
+        .prefix("attempt-")
+        .tempfile_in(&dir)
+        .map_err(|e| io_error("create route handoff", &dir, e))?;
+    let mut body = Vec::new();
+    for (key, value) in route.entries() {
+        if let Some(value) = value {
+            write!(body, "export {key}=").unwrap();
+            body.extend_from_slice(&shell_literal_path(Path::new(value)));
+            body.push(b'\n');
+        } else {
+            writeln!(body, "unset {key}").unwrap();
+        }
+    }
+    file.write_all(&body)
+        .map_err(|e| io_error("write route handoff", file.path(), e))?;
+    Ok(file.into_temp_path())
 }
 
 fn ensure_private_directory(path: &Path) -> Result<(), CliError> {
@@ -727,7 +798,10 @@ pub fn materialize_native(
     run_dir: &Path,
     resolver: Option<&str>,
     selection: &mut taskfleet_core::AgentSelection,
-    build: impl FnOnce(&taskfleet_core::AgentSelection) -> Result<AgentLauncher, CliError>,
+    build: impl FnOnce(
+        &taskfleet_core::AgentSelection,
+        Option<super::model_resolver::RouteEnvironment>,
+    ) -> Result<AgentLauncher, CliError>,
 ) -> Result<(SpawnOutcome, AgentLauncher, Option<String>), LaunchFailure> {
     let mut launch = None;
     let mut model = None;
@@ -735,17 +809,16 @@ pub fn materialize_native(
         let gate = LaunchGate::new(run_dir)?;
         let agent = os_string(&gate.waiting)?;
         materialize(req, &agent, |cwd| {
-            model = Some(
-                super::model_resolver::resolve(resolver, selection, cwd, None)
-                    .map_err(LaunchFailure::Model)?,
-            );
-            let launcher = build(selection)?;
+            let approved = super::model_resolver::resolve(resolver, selection, cwd, None)
+                .map_err(LaunchFailure::Model)?;
+            model = Some(approved.model);
+            let launcher = build(selection, Some(approved.route))?;
             launch = Some(launcher.clone());
             gate.open(cwd, &launcher)?;
             Ok(launcher)
         })
     } else {
-        let launcher = build(selection)?;
+        let launcher = build(selection, None)?;
         let agent = os_string(launcher.path())?;
         launch = Some(launcher.clone());
         #[cfg(test)]
@@ -1705,6 +1778,7 @@ pub(crate) mod tests {
             pi_session_source_path: None,
             claude_session_id: None,
             pi_trust: None,
+            _route_handoff: None,
         }
     }
 

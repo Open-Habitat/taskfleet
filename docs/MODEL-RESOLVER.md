@@ -14,6 +14,16 @@ changes. A run that has no recorded resolver can adopt one from the environment
 on its next launch. Keep the executable and any configuration it needs available
 to the detached supervisor as well as to the initial caller.
 
+For a checked launch, Taskfleet gives the resolver and the harness the same
+launch-time values of `ANTHROPIC_BASE_URL` and `CLAUDE_CONFIG_DIR`. An unset
+input stays unset even when the tmux server has a value. Create, child create,
+and resident resume capture these inputs from the invoking process; automatic
+retry captures them from its supervisor. Taskfleet does not change the shared
+tmux environment or add these values to the resolver JSON or public run state.
+The worker does not start if it cannot apply the private handoff. This binds
+only these two inputs, not other variables, credentials, or the contents of
+settings files.
+
 ## Wire contract (version 1)
 
 The executable takes no command-line arguments and should treat the checkout as

@@ -27,6 +27,7 @@ impl Fixture {
                 "resolve",
                 r#"#!/bin/sh
 /bin/pwd -P >> "$HOME/cwd"
+printf '%s\0' "${ANTHROPIC_BASE_URL-<unset>}" "${CLAUDE_CONFIG_DIR-<unset>}" >> "$HOME/resolver-route"
 /bin/cat >> "$HOME/requests"
 exec /bin/cat "$HOME/reply"
 "#,
@@ -34,7 +35,9 @@ exec /bin/cat "$HOME/reply"
             (
                 "worker",
                 r#"#!/bin/sh
-printf '%s\0' "$TASKFLEET_MODEL_RESOLVER" "$@" > "$HOME/argv-$(/usr/bin/basename "$PWD")"
+name=$(/usr/bin/basename "$PWD")
+printf '%s\0' "${ANTHROPIC_BASE_URL-<unset>}" "${CLAUDE_CONFIG_DIR-<unset>}" > "$HOME/worker-route-$name"
+printf '%s\0' "$TASKFLEET_MODEL_RESOLVER" "$@" > "$HOME/argv-$name"
 while [ ! -e "$HOME/crash" ]; do /bin/sleep 0.05; done
 case "$PWD" in *-retry) exec /bin/sleep 120;; esac
 # Hard-kill only our own Taskfleet shim to exercise the crash backstop.
@@ -80,6 +83,8 @@ default="fixture"
             .env("TASKFLEET_LOG", "info")
             .env_remove("TASKFLEET_MODEL_RESOLVER")
             .env_remove("TASKFLEET_CREATOR_SESSION")
+            .env_remove("ANTHROPIC_BASE_URL")
+            .env_remove("CLAUDE_CONFIG_DIR")
             .env_remove("PI_CODING_AGENT_DIR")
             .env_remove("TASKFLEET_PI_TRUST_DEFAULT");
         command
@@ -134,6 +139,24 @@ default="fixture"
                 "--model",
                 model
             ]
+        );
+    }
+
+    fn assert_route(&self, checkout: &str, check: usize, url: &str, config: &str) {
+        let expected = format!("{url}\0{config}\0");
+        let resolver = std::fs::read_to_string(self.home.path().join("resolver-route")).unwrap();
+        assert_eq!(
+            resolver
+                .split_inclusive('\0')
+                .skip(check * 2)
+                .take(2)
+                .collect::<String>(),
+            expected
+        );
+        assert_eq!(
+            std::fs::read_to_string(self.home.path().join(format!("worker-route-{checkout}")))
+                .unwrap(),
+            expected
         );
     }
 
@@ -211,14 +234,19 @@ fn allowed(model: &str) -> Value {
 fn create_checks_worktree_and_child_inherits_resolver_without_a_child_edge_on_refusal() {
     let f = Fixture::new();
     f.reply(&allowed("fixture/allowed"));
+    let url = "https://approved.example.invalid/quote'\n$(exit 99)";
     let created = data(
         f.create(&f.tools, &f.worktree)
             .env("TASKFLEET_MODEL_RESOLVER", f.resolver())
+            .env("NATIVE_TEST_STALE_ROUTE", "1")
+            .env("ANTHROPIC_BASE_URL", url)
             .output()
             .unwrap(),
     );
     let id = created["run_id"].as_str().unwrap();
     f.assert_argv("worker", "fixture/allowed", Some(&f.resolver()));
+    f.assert_route("worker", 0, url, "<unset>");
+    assert!(!f.show(id).to_string().contains("approved.example.invalid"));
     assert_eq!(
         f.requests()[0],
         json!({
@@ -282,6 +310,8 @@ fn create_checks_worktree_and_child_inherits_resolver_without_a_child_edge_on_re
     f.reply(&allowed("fixture/child"));
     let started = data(
         f.create(&child_tools, &child_checkout)
+            .env("NATIVE_TEST_STALE_ROUTE", "1")
+            .env("CLAUDE_CONFIG_DIR", "")
             .args([
                 "--parent-run-id",
                 id,
@@ -294,6 +324,7 @@ fn create_checks_worktree_and_child_inherits_resolver_without_a_child_edge_on_re
             .unwrap(),
     );
     f.assert_argv("child", "fixture/child", Some(&f.resolver()));
+    f.assert_route("child", 2, "<unset>", "");
     assert_eq!(
         f.list_row(started["run_id"].as_str().unwrap())["model"],
         "fixture/child"
@@ -388,6 +419,27 @@ fn create_refusal_keeps_detail_and_drops_bad_detail_without_allowing_a_launch() 
 }
 
 #[test]
+fn unsafe_route_handoff_stops_an_approved_launch() {
+    let f = Fixture::new();
+    let route_dir = f.home.path().join(".route-env");
+    std::os::unix::fs::symlink(f.home.path(), &route_dir).unwrap();
+    f.reply(&allowed("fixture/allowed"));
+    let rejected = error(
+        f.create(&f.tools, &f.worktree)
+            .env("TASKFLEET_MODEL_RESOLVER", f.resolver())
+            .output()
+            .unwrap(),
+        2,
+    );
+    assert_eq!(f.requests().len(), 1);
+    assert!(rejected["message"]
+        .as_str()
+        .unwrap()
+        .contains("route handoff directory is not private"));
+    assert!(!f.home.path().join("argv-worker").exists());
+}
+
+#[test]
 fn absent_resolver_preserves_profile_argv() {
     let f = Fixture::new();
     let result = data(f.create(&f.tools, &f.worktree).output().unwrap());
@@ -461,6 +513,8 @@ fn auto_retry(refuse: bool) {
             .env("TASKFLEET_DEATH_GRACE_SECS", "0")
             .env("TASKFLEET_AGENT_RETRY_BACKOFF_SECS", "0")
             .env("NATIVE_TEST_RETRY_PATHS", "1")
+            .env("NATIVE_TEST_STALE_ROUTE", "1")
+            .env("CLAUDE_CONFIG_DIR", "/approved config")
             .output()
             .unwrap(),
     );
@@ -494,6 +548,7 @@ fn auto_retry(refuse: bool) {
     } else {
         wait(|| f.list_row(id)["model"] == "fixture/retry");
         f.assert_argv("worker-retry", "fixture/retry", Some(&f.resolver()));
+        f.assert_route("worker-retry", 1, "<unset>", "/approved config");
     }
     let requests = f.requests();
     assert_eq!(requests.len(), 2);

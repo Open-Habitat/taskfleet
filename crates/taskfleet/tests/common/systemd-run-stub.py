@@ -31,8 +31,10 @@ while args:
     elif arg.startswith("--working-directory="):
         cwd = arg.split("=", 1)[1]
     elif arg.startswith("--setenv="):
-        key, value = arg[len("--setenv="):].split("=", 1)
-        env[key] = value
+        key, equals, value = arg[len("--setenv="):].partition("=")
+        if key in ("ANTHROPIC_BASE_URL", "CLAUDE_CONFIG_DIR"):
+            assert not equals, "route values must not enter the service argv"
+        env[key] = value if equals else os.environ[key]
     elif arg.startswith("--property=UnsetEnvironment="):
         unset.extend(arg.split("=", 2)[2].split())
     elif arg.startswith("--property=StandardError=append:"):

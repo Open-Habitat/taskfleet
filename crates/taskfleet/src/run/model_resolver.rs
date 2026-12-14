@@ -1,6 +1,7 @@
 //! Same-user model selection for Taskfleet-owned launches. This is a trusted
 //! operator callback, not code selected by the repository or by a profile.
 
+use std::ffi::OsString;
 use std::io::{Seek as _, Write as _};
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -162,12 +163,36 @@ impl Rejected {
     }
 }
 
-pub fn resolve(
+/// The two supported Claude route inputs, not a copy of the caller's
+/// environment. Capture absence as well as bytes: a tmux pane can inherit a
+/// value even when the resolver ran with that variable unset.
+pub(crate) struct RouteEnvironment([Option<OsString>; 2]);
+
+impl RouteEnvironment {
+    pub(crate) const KEYS: [&str; 2] = ["ANTHROPIC_BASE_URL", "CLAUDE_CONFIG_DIR"];
+
+    fn capture() -> Self {
+        Self(Self::KEYS.map(std::env::var_os))
+    }
+
+    pub(crate) fn entries(&self) -> impl Iterator<Item = (&'static str, Option<&std::ffi::OsStr>)> {
+        Self::KEYS
+            .into_iter()
+            .zip(self.0.iter().map(Option::as_deref))
+    }
+}
+
+pub(crate) struct Approved {
+    pub model: String,
+    pub route: RouteEnvironment,
+}
+
+pub(crate) fn resolve(
     resolver: &str,
     selection: &mut AgentSelection,
     cwd: &Path,
     session: Option<&super::spawn::ResumeSession>,
-) -> Result<String, Rejected> {
+) -> Result<Approved, Rejected> {
     let failed = |message: String| Rejected::Unavailable(format!("model resolver: {message}"));
     if !Path::new(resolver).is_absolute() {
         return Err(failed(
@@ -199,8 +224,16 @@ pub fn resolve(
     stdin.write_all(&input).map_err(|e| failed(e.to_string()))?;
     stdin.rewind().map_err(|e| failed(e.to_string()))?;
 
+    let route = RouteEnvironment::capture();
     let mut command = Command::new(resolver);
     command.current_dir(cwd);
+    for (key, value) in route.entries() {
+        if let Some(value) = value {
+            command.env(key, value);
+        } else {
+            command.env_remove(key);
+        }
+    }
     let bytes = match run_with_timeout_input(command, TIMEOUT, MAX_REPLY, Stdio::from(stdin)) {
         TimedOutcome::Exited { status, .. } if !status.success() => {
             return Err(failed(format!("executable exited with {status}")));
@@ -229,7 +262,10 @@ pub fn resolve(
         super::spawn::validate_candidate_session_args(&selection.selected).map_err(|_| {
             failed("selection contains Taskfleet-owned session or hook arguments".into())
         })?;
-        return Ok(accepted.model);
+        return Ok(Approved {
+            model: accepted.model,
+            route,
+        });
     }
     let refusal: RefusalReply<'_> = serde_json::from_slice(&bytes).map_err(|e| {
         failed(format!(

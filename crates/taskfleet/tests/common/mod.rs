@@ -154,6 +154,9 @@ case "$1" in
     if [ -n "${NATIVE_TEST_SERVER_CREATOR_SESSION:-}" ]; then
       export TASKFLEET_CREATOR_SESSION="$NATIVE_TEST_SERVER_CREATOR_SESSION"
     fi
+    if [ "${NATIVE_TEST_STALE_ROUTE:-}" = 1 ]; then
+      export ANTHROPIC_BASE_URL=https://stale.example.invalid CLAUDE_CONFIG_DIR=/stale-config
+    fi
     cd "$NATIVE_TEST_WORKTREE" || exit 1
     TMUX_PANE=%77 "$agent" -- "$text" </dev/null >"$NATIVE_TEST_AGENT_STDOUT" 2>"$NATIVE_TEST_AGENT_STDERR" &
     pid=$!

@@ -370,9 +370,9 @@ pub(crate) fn resume(
     if worktree_recreated {
         recreate_worktree(&repo, &worktree, &branch, &source)?;
     }
-    let resolved_model = if let Some(resolver) = &resolver {
+    let (resolved_model, route) = if let Some(resolver) = &resolver {
         match super::model_resolver::resolve(resolver, &mut selection, &worktree, Some(&session)) {
-            Ok(model) => Some(model),
+            Ok(approved) => (Some(approved.model), Some(approved.route)),
             Err(refusal) => {
                 if worktree_recreated {
                     // No round began: return a dormant resident to its previous
@@ -387,7 +387,7 @@ pub(crate) fn resume(
             }
         }
     } else {
-        None
+        (None, None)
     };
     // Refusals leave the last reported round landable, even if rebasing
     // onto the current source would conflict.
@@ -431,6 +431,7 @@ pub(crate) fn resume(
             pi_trust_default: manifest.pi_trust_default,
             pi_trust_agent_dir: manifest.pi_trust_agent_dir.clone(),
             model_resolver: resolver,
+            route,
         },
     )?;
 

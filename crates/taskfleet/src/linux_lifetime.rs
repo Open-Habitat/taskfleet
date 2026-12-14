@@ -103,9 +103,16 @@ pub(crate) fn service(unit: &str, kind: &str, cwd: &Path) -> Result<Command, Cli
             continue;
         }
         let mut arg = std::ffi::OsString::from("--setenv=");
-        arg.push(key);
-        arg.push("=");
-        arg.push(value);
+        arg.push(&key);
+        // systemd-run copies a name-only --setenv from its own environment.
+        // Keep resolver route values out of the service-start argv too.
+        if !key
+            .to_str()
+            .is_some_and(|key| crate::run::model_resolver::RouteEnvironment::KEYS.contains(&key))
+        {
+            arg.push("=");
+            arg.push(value);
+        }
         cmd.arg(arg);
     }
     // The manager may not share the caller's mount namespace (PrivateTmp).
