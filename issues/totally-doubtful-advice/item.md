@@ -1,8 +1,8 @@
 ---
 created: 2026-12-13
-updated: 2026-12-13
+updated: 2026-12-14
 type: improvement
-status: untriaged
+status: open
 priority: normal
 provenance: ai-review
 source_ref: taskfleet:01m9pzmekmqj8xs1sqgavz3jp7/review-finding:sha1:4e8031636a88d2400ffe51a3654fd80e003c96d4
