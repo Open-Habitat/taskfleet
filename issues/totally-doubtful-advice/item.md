@@ -17,6 +17,7 @@ assessment_outcome: SPIN_OFF
 review_confidence: medium
 review_severity: medium
 review_target: Open Habitat part-b resolver diff against e47c24476; Taskfleet v0.27.0
+lane: model-resolver
 ---
 
 # Bind the model resolver to the worker launch environment

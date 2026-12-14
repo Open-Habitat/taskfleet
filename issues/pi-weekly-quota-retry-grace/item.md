@@ -2,12 +2,13 @@
 created: 2026-12-14
 updated: 2026-12-14
 type: bug
-status: untriaged
+status: open
 priority: normal
 provenance: agent
 source_ref: taskfleet:01m9skrnt5apqvr0xvaj41vsv1/pi-weekly-quota-retry-grace
 originating_run: 01m9skrnt5apqvr0xvaj41vsv1
 originating_run_kind: spinoff
+lane: worker-health
 ---
 
 # Weekly Pi subscription exhaustion is hidden by the retry grace

@@ -1,13 +1,14 @@
 ---
 created: 2026-12-09
-updated: 2026-12-09
+updated: 2026-12-14
 type: improvement
-status: untriaged
+status: open
 priority: normal
 provenance: other
 source_ref: taskfleet:01m9e8hpr1a4qx6nbwbaggtf8t/follow-up:bounded-run-inventory
 originating_run: 01m9e8hpr1a4qx6nbwbaggtf8t
 originating_run_kind: spinoff
+lane: snapshot-performance
 ---
 
 # Provide bounded machine queries for large run inventories

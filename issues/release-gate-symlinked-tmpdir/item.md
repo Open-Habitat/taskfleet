@@ -1,13 +1,14 @@
 ---
 created: 2026-12-13
-updated: 2026-12-13
+updated: 2026-12-14
 type: bug
-status: untriaged
+status: open
 priority: normal
 provenance: agent
 source_ref: taskfleet:01m9qb5eyvc56667csmamj9rv0/release-gate-symlinked-tmpdir
 originating_run: 01m9qb5eyvc56667csmamj9rv0
 originating_run_kind: spinoff
+lane: release-validation
 ---
 
 # Release validation fails when TMPDIR resolves through a symlink
