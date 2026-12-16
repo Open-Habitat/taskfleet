@@ -12,6 +12,7 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ### Changed
 
 - The `stint-handoff` and `stint-start` skills discard a preserved branch without asking once a later run harvested it and that run's landing is confirmed, with a `run discard` reason naming the harvesting run. Preserved work that has not landed, is unreviewed, or has unclear provenance remains the user's decision.
+- The `stint-handoff` skill is rewritten around one common handoff with tracker-specific parts, and ends by offering a prepared next-session prompt where the host can publish one.
 
 ### Fixed
 <!-- oss-changelog:unreleased-end -->

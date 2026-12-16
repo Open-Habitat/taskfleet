@@ -4,52 +4,19 @@ assertion_line: 1881
 expression: preservation
 ---
 
-These are separate outcomes. Unresolved retained resources or invalid scheduling
-prevent claiming full settlement, not saving the session. After inventorying
-what is known, continue permitted lesson capture, tool-friction reporting, and
-lightweight schedule/unlaned-issue checks through `/wrap-up` or the local
-fallback below. This applies with or without issuectl, including harvested
-work whose `run discard` was refused and genuinely unmerged work. A retained
-copy whose content a later run harvested and landed is redundant, and you
-discard it as described under "What is precious here". Anything else that is
-retained stays untouched unless the user has authorized a supported native
-lifecycle action. Do not control foreign runs or bypass native checks to make
-the handoff look clean.
+A handoff has three outcomes, and they are reported separately because one can
+fail while the others succeed: the session is preserved (answers, narrative,
+and lessons committed), the resources are settled (no owned run is live and
+every owned inventory is empty), and the schedule is verified. Retained work
+or an invalid schedule keeps you from claiming the second or third. Neither
+keeps you from the first, and the first is the one that cannot be redone
+later, since it lives only in this conversation.
 
-Read an available `/wrap-up` contract before using it. If one of its actions
-depends on settled resources, a valid schedule, or another missing prerequisite,
-skip only that action and disclose why; continue independent preservation.
-Record tool friction through the permitted reporting path, not invented tracker
-files. When the external skill is absent, use the repository-local fallback;
-its absence alone does not block saving the session. Report session preservation,
-resource settlement, and schedule verification separately, with unresolved run
-ids, failures, skipped actions, and the next authorized recovery action. Never
-claim all resources settled or the schedule valid without evidence.
-
-## Narrative root and product root
-
-Some projects keep the handoff in a private narrative root (your cwd) and the
-code, the issuectl tracker, and the worker source in a separate public product
-root; `/stint-start` describes the split and why it exists. A project is split
-only when its narrative-root instructions or handoff, or the user, name the
-product root as an absolute path; otherwise both are the same directory and
-nothing here changes.
-
-In a split project the handoff, private decision records, and lessons about
-the conductor workflow are committed in the narrative root. Everything you
-check about the product is read in the product root: landing by content in
-product git, the foreign-run list as `run list --repo <product root>`, and the
-schedule as `issuectl --root <product> dag --json --reservations <holds>`. An
-answer that belongs to a product issue goes there through `issuectl --root
-<product>`, since that is where the next round reads it, and is committed in
-the product by exact path; nothing private goes into the product.
-
-An owned run may have left private output under
-`<narrative root>/worker-results/<full-run-id>/`. Once that run's product
-landing is verified, commit its directory by explicit paths, in its own commit
-before the handoff commit so the handoff commit stays exactly the handoff
-files. This is also how a handoff after an interruption reconciles a run that
-landed while its notes were left uncommitted: from the run id in the path, not
-by asking for the work again. A directory whose run did not land is preserved
-work; leave it uncommitted and untouched, name it with its run id in the
-narrative, and report that the narrative root is therefore not clean.
+So an unresolved run or a broken schedule goes into the narrative and the
+report with its run id or slugs, the failure, and the next recovery action,
+and the saving continues. A `/wrap-up` action that depends on settled
+resources or a valid schedule is skipped with the reason given; its
+independent actions still run. Tool friction goes through whatever reporting
+path the repository permits. A handoff that looks clean because a native check
+was bypassed, a foreign run was controlled, or unlanded work was discarded has
+cost more than the untidiness it removed.

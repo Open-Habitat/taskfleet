@@ -195,33 +195,20 @@ and decision records only; product edits remain worktree workers' work.
 ## Without issuectl: repository-local handoff
 
 
-If the optional repository tracker is not enabled, use this path instead of
-the tracker-backed handoff below. Read the repository's handoff convention and
-record the user's decisions in the documents that own them, not in a new tracker.
-Inspect every full run id this session launched or explicitly adopted with
-`taskfleet run show`; do not infer ownership from a global list. Read reports,
-verify delivered content, and inventory retained work even for terminal runs.
-Do not cancel, recover, or discard foreign runs. A retained copy of work that
-a later run harvested and landed is redundant: discard it with
-`taskfleet run discard <id> --reason "harvested by <run>"`. A live owned run
-or any other retained work needs an explicit recovery/retention decision;
-record it honestly and do not claim the handoff resolved it.
+Without the tracker, everything in this skill applies except the schedule and
+the issue records. The user's decisions go into the documents that already own
+them, and the handoff file is the repository's existing one (default
+`TODO.md`): accepted intent, landed results with their validation evidence,
+decisions still needed, unresolved owned run ids with their recovery actions,
+and the next bounded task. There is nothing to verify as a schedule, and
+nothing to stand in for one: issue slugs, lanes, reservations, a backlog, or a
+private DAG written here would be a second tracker that nobody maintains.
 
-Write the repository's existing handoff file (default `TODO.md`) with accepted
-intent, landed results and validation evidence, decisions still needed, known
-unresolved owned run ids and recovery actions, and the next bounded task. Do
-not manufacture issue slugs, lanes, reservations, a backlog, or a private DAG.
-There is no DAG verification step in this mode. Preserve other sessions' edits;
-stage only your exact paths, inspect the staged diff, and commit the narrative
-separately from other changes. Push only if repository policy authorizes it.
-
-If an external session-saving skill is available, read its actual contract;
-otherwise save durable repository lessons in the most specific existing agent
-instructions or owning document and commit those separately. Do not write
-personal/global preferences implicitly. A test-account reset is neither assumed
-nor automatic: perform one only with explicit project/user authorization and
-disclose its result. Report what was saved, unresolved work and failures, and
-one next action; a required failure prevents claiming completion.
+Owned runs are inspected and settled as described above, redundant copies of
+landed harvests included, and other sessions' runs are left alone. Stage only
+your exact paths, inspect the staged diff, and commit the narrative separately
+from other changes; another session's edits stay as they are. The report says
+what was saved, what is unresolved, and one next action.
 
 
 # night-stint-prep

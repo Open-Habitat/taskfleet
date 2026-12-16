@@ -4,56 +4,63 @@ assertion_line: 1883
 expression: order
 ---
 
-Ownership is inventoried before the schedule is read, because unresolved holds
-must remain visible in the reservation-aware answer; cleanup need not succeed
-for independent preservation to proceed. The schedule is
-read before the narrative is written, because a verification failure is one
-of the things the narrative records. The narrative is committed before
-`/wrap-up` runs, because `/wrap-up` makes its own commits and the handoff
-record should not be folded into them.
+Three dependencies fix the order. Owned runs are inventoried before the
+schedule is read, because unresolved holds have to be visible in the
+reservation-aware answer. The schedule is read before the narrative is
+written, because a verification failure is one of the things the narrative
+records. The narrative is committed before `/wrap-up` runs, because `/wrap-up`
+makes its own commits and the handoff record should not be folded into them.
 
-So: start read-only. A clean index (`git diff --cached --quiet`) and no
-unstaged edits to the files this handoff would touch; anything else is
-someone's work and a stop. Inspect every owned run with `run show`; every
-live or resumable one needs its ownership accounted for, and every terminal
-one, `done` included, needs its `preserved_work` inspected. Discard a copy
-whose harvest has landed, then read the inventory again: an array that is
-still non-empty means resource settlement is incomplete. Record unresolved ownership, the owned run id and slug, the
-preserved-work fact, any native cleanup failure, and the next authorized
-recovery action in the narrative. Commit that record and continue independent
-`/wrap-up` work or the local fallback; do not salvage, harvest, or discard
-unlanded work merely to finish this skill.
+Start read-only: a clean index (`git diff --cached --quiet`) and no unstaged
+edits to the files this handoff would touch. Anything else is someone's work:
+stop and say what you found, because a handoff commit made around it either
+absorbs that work or leaves the tree ambiguous for the next session.
 
-Read the schedule with the foreign holds. An unmappable foreign run does not
-block a handoff, because the handoff spawns nothing; say in the terminal
-report, not in `TODO.md`, that the next `/stint-start` must resolve that
-reservation before spawning. The run's state will have changed by then and
-`/stint-start` rebuilds holds from the live list, so a note in `TODO.md`
-would outlive its truth. If verification fails, record the failure and the
-affected slugs for the narrative and commit it. Keep the invalid schedule
-explicit in the final report; skip only actions that require valid scheduling,
-not independent `/wrap-up` work or the local fallback. Do not fabricate holds,
-accept issues, or claim verification succeeded to get past a failure.
+Inspect every owned run with `run show`. A live or resumable one is recorded
+as unresolved with its id, slug, and next recovery action. For a terminal one,
+`done` included, read `preserved_work`: discard a copy whose harvest has
+landed, read the inventory again, and record whatever is still held together
+with any refused discard. None of this has to come out empty for the handoff
+to continue.
+
+Read the schedule with the foreign holds. A foreign run you cannot map to a
+hold does not block a handoff, because the handoff spawns nothing; mention it
+in the final report so the next `/stint-start` resolves that reservation
+before spawning. It does not go in `TODO.md`, because the run's state will
+have changed by then and `/stint-start` rebuilds holds from the live list. A
+failed verification is recorded with its affected slugs and stays explicit in
+the final report.
 
 Record the current-turn answers in the issue or document that already owns
-each decision, then update `## 🔄 Continue here` / `ALOITA TÄSTÄ`: where the
-round left off, what landed and how you confirmed it, the intended product
-direction, the unresolved decisions, a verification failure with its slugs, a
-run-ownership fact from preflight, and, as context only, an "awaiting human
-triage" note for `untriaged` candidates or a "not now" note for `deferred`
-work. Issue slugs give context; lane order, dependency edges, collision
-values, computed heads, spawnability, and any claim that an issue is currently
-ready or blocked do not belong there, because the next round reads them live
-and a prose copy is stale when it is written. No checkpoint file is invented
-for the same reason: a second copy is the thing that drifts.
+each decision, then update the handoff block (`## 🔄 Continue here` /
+`ALOITA TÄSTÄ`, or the project's own): where the round left off, what landed
+and how you confirmed it, the intended product direction, the unresolved
+decisions, unresolved owned runs, a verification failure with its slugs, and,
+as context only, an "awaiting human triage" note for `untriaged` candidates or
+a "not now" note for `deferred` work. Issue slugs give context. Lane order,
+dependency edges, collision values, computed heads, spawnability, and any
+statement that an issue is currently ready or blocked stay out, because the
+next round reads them live and a prose copy is stale when it is written. For
+the same reason there is no separate checkpoint file.
 
 Stage `TODO.md` and any answer file by exact path, check that
 `git diff --cached --name-only` is exactly that set, and commit; if nothing
-changed, there is nothing to commit. Then call `/wrap-up` and let it run its
-own contract, or do its work yourself when it is not installed. Perform a test-account reset only with explicit repository/user authorization;
-report its result rather than treating a preference as permission. Session
-preservation is complete when its permitted saving work is committed and
+changed, there is nothing to commit. Push where the repository's policy calls
+for it. Then let `/wrap-up` run its own contract,
+or do its work yourself where it is not installed. A test-account reset
+happens only with explicit repository or user authorization, since a stated
+preference for one is not permission, and its result is reported. Session
+preservation is complete when the saving work is committed and
 `git status --short` is clean; if `/wrap-up` wrote approved files without
-committing, follow its commit contract or ask. A clean checkout does not prove
-resource settlement or schedule validity: report either as incomplete when
-unresolved, even after session preservation succeeds.
+committing, follow its commit contract or ask. A clean checkout says nothing
+about resource settlement or schedule validity, so the final report states all
+three outcomes, each with its evidence or its gap, and one next action.
+
+Some hosts can publish a prepared next-session prompt as something the person
+opens to start a fresh conversation. When this harness offers such a facility,
+end by offering one. Its prompt is the handoff's next action, enough context
+to stand on its own in a conversation that has seen none of this one, and a
+pointer to the handoff file. It is a short pointer into the repository, not a
+copy of the session: a transcript goes stale and may carry secrets to wherever
+the host stores and shows the prompt. Where there is no such facility, the
+report and its next action are the ending.

@@ -106,7 +106,7 @@ expression: value
       },
       {
         "cli_version": "0.28.0",
-        "description": "Finish a work session (työrupeama, 'stint') on the user's explicit request: record the answers they gave this turn where those decisions live, account for every run this session launched or adopted, write the TODO.md handoff narrative, verify the repository schedule when enabled, then save repository lessons and perform only authorized resets. Use when the user says to wrap up or finish the stint, directly or after `/stint-start` named it as the next action. Not the round engine (`/stint-start`), not a bare `/wrap-up`, and not a worktree.",
+        "description": "Finish a work session (työrupeama, 'stint') on the user's explicit request: record the answers they gave this turn where those decisions live, account for every run this session launched or adopted, discard preserved copies whose harvest has landed, write the TODO.md handoff narrative, verify the repository schedule when enabled, save repository lessons, and offer a prepared continuation where the host has one. Use when the user says to wrap up or finish the stint, directly or after `/stint-start` named it as the next action. Not the round engine (`/stint-start`), not a bare `/wrap-up`, and not a worktree.",
         "name": "stint-handoff",
         "skill_schema_version": 1
       },
@@ -232,7 +232,7 @@ expression: value
     },
     {
       "cli_version": "0.28.0",
-      "description": "Finish a work session (työrupeama, 'stint') on the user's explicit request: record the answers they gave this turn where those decisions live, account for every run this session launched or adopted, write the TODO.md handoff narrative, verify the repository schedule when enabled, then save repository lessons and perform only authorized resets. Use when the user says to wrap up or finish the stint, directly or after `/stint-start` named it as the next action. Not the round engine (`/stint-start`), not a bare `/wrap-up`, and not a worktree.",
+      "description": "Finish a work session (työrupeama, 'stint') on the user's explicit request: record the answers they gave this turn where those decisions live, account for every run this session launched or adopted, discard preserved copies whose harvest has landed, write the TODO.md handoff narrative, verify the repository schedule when enabled, save repository lessons, and offer a prepared continuation where the host has one. Use when the user says to wrap up or finish the stint, directly or after `/stint-start` named it as the next action. Not the round engine (`/stint-start`), not a bare `/wrap-up`, and not a worktree.",
       "name": "stint-handoff",
       "skill_schema_version": 1
     },
