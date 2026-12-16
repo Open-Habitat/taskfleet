@@ -28,3 +28,9 @@ Expected: the tests set or clear the variable themselves, as they already do for
 ### 2026-12-16T10:29:47Z · @issuectl
 
 The two retry fixtures clear TASKFLEET_MODEL_RESOLVER under the existing test environment lock so a host resolver cannot bypass the fixture materializer. The tests also isolate the other caller overrides that can affect their retry paths. Production resolver behavior is unchanged.
+
+## Comments
+
+### 2026-12-16T10:39:28Z · @taskfleet-worker
+
+Both named unit tests passed with the worker profile resolver present and with it absent. The first resolver-present release gate also exposed the same leak in creation_reliability integration tests. NativeSpawnTools now removes the inherited resolver from child commands by default; resolver-specific tests still set their own executable explicitly.

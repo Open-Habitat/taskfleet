@@ -229,6 +229,8 @@ exit 1
             // `--headless` / `--tmux-session` placement through the public CLI.
             // Stripping TMUX here makes an omitted flag fail deterministically.
             .env_remove("TMUX")
+            // Resolver tests opt in with a fixture after configuring the command.
+            .env_remove("TASKFLEET_MODEL_RESOLVER")
             .env("GIT_BIN", fixture_git_binary())
             .env("NATIVE_TEST_REPO", self.repo.path())
             .env("TMUX_BIN", self.dir.path().join("tmux"))
