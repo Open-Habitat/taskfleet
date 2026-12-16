@@ -4289,9 +4289,8 @@ mod tests {
     // --- Bounded auto-retry on empty-handed agent-died (issue
     // `autoretry-agent-died-worker`) ------------------------------------------
 
-    /// RAII env guard: set on construct, restore prior value / unset on drop, so a
-    /// panicking assertion cannot leak the var into another test. Callers hold
-    /// `GRACE_ENV_LOCK` for the duration (these tests are `#[serial]`).
+    /// Set or clear a fixture's env override and restore the original value on
+    /// drop, even on panic. Callers hold the crate-wide test env lock.
     struct EnvGuard {
         key: &'static str,
         old: Option<std::ffi::OsString>,
@@ -4300,6 +4299,12 @@ mod tests {
         fn set(key: &'static str, val: &str) -> Self {
             let old = std::env::var_os(key);
             std::env::set_var(key, val);
+            Self { key, old }
+        }
+
+        fn clear(key: &'static str) -> Self {
+            let old = std::env::var_os(key);
+            std::env::remove_var(key);
             Self { key, old }
         }
     }
@@ -4823,6 +4828,9 @@ EOF
     fn profile_retry_uses_recorded_candidate_and_absolute_attempt() {
         let _env_lock = crate::harness::support::test_env::lock();
         let _create_lock = crate::run::spawn::tests::ENV_LOCK.lock().unwrap();
+        // The respawn script substitutes for materialization only without a resolver.
+        let _resolver = EnvGuard::clear("TASKFLEET_MODEL_RESOLVER");
+        let _git = EnvGuard::clear("GIT_BIN");
         let tmp = tempfile::TempDir::new().unwrap();
         let (repo, wt, base) = init_empty_handed_repo(&tmp);
         let paths = setup_autonomous_run(&tmp, &repo, &wt, &base, dead_pid());
@@ -4983,9 +4991,17 @@ EOF
         // `TASKFLEET_CREATE_SH` mutation cannot race their fixtures.
         let _create_lock = crate::run::spawn::tests::ENV_LOCK.lock().unwrap();
         let _grace = GraceGuard::zero();
+        let _max = EnvGuard::set(AGENT_RETRY_MAX_ATTEMPTS_ENV, "1");
         let _backoff = EnvGuard::set(AGENT_RETRY_BACKOFF_ENV, "0");
         let _tmux = EnvGuard::set("TMUX_BIN", "/nonexistent/tmux");
+        let _git = EnvGuard::clear("GIT_BIN");
+        // Keep the stub on the no-resolver path, launching its own sleeping worker.
+        let _resolver = EnvGuard::clear("TASKFLEET_MODEL_RESOLVER");
+        let _self_exe = EnvGuard::clear("TASKFLEET_TEST_SELF_EXE");
         let tmp = tempfile::TempDir::new().unwrap();
+        let pi_agent = tmp.path().join("pi-agent");
+        std::fs::create_dir(&pi_agent).unwrap();
+        let _pi_agent = EnvGuard::set("PI_CODING_AGENT_DIR", pi_agent.to_str().unwrap());
         let (repo, wt, base) = init_empty_handed_repo(&tmp);
         // A definitely-dead pid: spawn `true`, reap it, reuse its pid.
         let dead = PCommand::new("true").spawn().unwrap();
