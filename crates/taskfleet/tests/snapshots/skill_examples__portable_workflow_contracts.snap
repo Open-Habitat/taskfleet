@@ -201,9 +201,11 @@ record the user's decisions in the documents that own them, not in a new tracker
 Inspect every full run id this session launched or explicitly adopted with
 `taskfleet run show`; do not infer ownership from a global list. Read reports,
 verify delivered content, and inventory retained work even for terminal runs.
-Do not cancel, recover, or discard foreign runs. A live owned run or retained
-work needs an explicit recovery/retention decision; record it honestly and do
-not claim the handoff resolved it.
+Do not cancel, recover, or discard foreign runs. A retained copy of work that
+a later run harvested and landed is redundant: discard it with
+`taskfleet run discard <id> --reason "harvested by <run>"`. A live owned run
+or any other retained work needs an explicit recovery/retention decision;
+record it honestly and do not claim the handoff resolved it.
 
 Write the repository's existing handoff file (default `TODO.md`) with accepted
 intent, landed results and validation evidence, decisions still needed, known

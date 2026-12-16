@@ -568,12 +568,13 @@ project's `AGENTS.md` may say what heavy units normally take, and a `failed`
 status is the supervisor's positive statement that the worker is gone.
 `taskfleet run salvage <run-id>` is the fenced manual finish for a run whose
 report shows the gate and review already complete and only the merge call
-skipped, not for one whose evidence is incomplete. Once the harvest lands, the
-dead run's branch and worktree are orphans, and removing them is a deliberate
-operator step rather than something done in passing:
+skipped, not for one whose evidence is incomplete. Once the harvest run's
+landing is confirmed, the dead run's branch and worktree are a redundant copy.
+Discard them without asking, with a reason that names the harvesting run;
+`--dry-run --output json` shows the plan first:
 
 ```bash
-taskfleet run discard <run-id> --reason <text> --dry-run --output json
+taskfleet run discard <run-id> --reason "harvested by <run-id>"
 ```
 
 A clean exit with no merge is attention-required, not failed: the worker

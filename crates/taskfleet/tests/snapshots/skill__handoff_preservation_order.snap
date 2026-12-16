@@ -1,5 +1,6 @@
 ---
 source: crates/taskfleet/tests/skill.rs
+assertion_line: 1883
 expression: order
 ---
 
@@ -15,13 +16,13 @@ So: start read-only. A clean index (`git diff --cached --quiet`) and no
 unstaged edits to the files this handoff would touch; anything else is
 someone's work and a stop. Inspect every owned run with `run show`; every
 live or resumable one needs its ownership accounted for, and every terminal
-one, `done` included, needs its `preserved_work` inspected. A non-empty array
-means resource settlement is incomplete, even if git verifies that its work
-was harvested. Record unresolved ownership, the owned run id and slug, the
+one, `done` included, needs its `preserved_work` inspected. Discard a copy
+whose harvest has landed, then read the inventory again: an array that is
+still non-empty means resource settlement is incomplete. Record unresolved ownership, the owned run id and slug, the
 preserved-work fact, any native cleanup failure, and the next authorized
 recovery action in the narrative. Commit that record and continue independent
 `/wrap-up` work or the local fallback; do not salvage, harvest, or discard
-merely to finish this skill.
+unlanded work merely to finish this skill.
 
 Read the schedule with the foreign holds. An unmappable foreign run does not
 block a handoff, because the handoff spawns nothing; say in the terminal

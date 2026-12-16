@@ -61,11 +61,13 @@ These are separate outcomes. Unresolved retained resources or invalid scheduling
 prevent claiming full settlement, not saving the session. After inventorying
 what is known, continue permitted lesson capture, tool-friction reporting, and
 lightweight schedule/unlaned-issue checks through `/wrap-up` or the local
-fallback below. This applies with or without issuectl, including clean harvested
-work whose authorized native cleanup is blocked and genuinely unmerged work.
-Neither case grants deletion authority: leave retained resources untouched
-unless the user has authorized a supported native lifecycle action. Do not
-control foreign runs or bypass native checks to make the handoff look clean.
+fallback below. This applies with or without issuectl, including harvested
+work whose `run discard` was refused and genuinely unmerged work. A retained
+copy whose content a later run harvested and landed is redundant, and you
+discard it as described under "What is precious here". Anything else that is
+retained stays untouched unless the user has authorized a supported native
+lifecycle action. Do not control foreign runs or bypass native checks to make
+the handoff look clean.
 
 Read an available `/wrap-up` contract before using it. If one of its actions
 depends on settled resources, a valid schedule, or another missing prerequisite,
@@ -113,9 +115,11 @@ record the user's decisions in the documents that own them, not in a new tracker
 Inspect every full run id this session launched or explicitly adopted with
 `taskfleet run show`; do not infer ownership from a global list. Read reports,
 verify delivered content, and inventory retained work even for terminal runs.
-Do not cancel, recover, or discard foreign runs. A live owned run or retained
-work needs an explicit recovery/retention decision; record it honestly and do
-not claim the handoff resolved it.
+Do not cancel, recover, or discard foreign runs. A retained copy of work that
+a later run harvested and landed is redundant: discard it with
+`taskfleet run discard <id> --reason "harvested by <run>"`. A live owned run
+or any other retained work needs an explicit recovery/retention decision;
+record it honestly and do not claim the handoff resolved it.
 
 Write the repository's existing handoff file (default `TODO.md`) with accepted
 intent, landed results and validation evidence, decisions still needed, known
@@ -164,8 +168,8 @@ it does not carry facts a tool recomputes.
 without invention. When something at the end is not what you expected, the
 three questions that ran the round still apply. What does a primary source
 say: `run show` for what a run owns, git for what landed, the DAG for the
-schedule. Whose decision is it: preserved work, issue dispositions, and what
-`/wrap-up` may save belong to the user; another conductor's run belongs to
+schedule. Whose decision is it: preserved work that has not landed, issue
+dispositions, and what `/wrap-up` may save belong to the user; another conductor's run belongs to
 them; the record belongs to you. What would be lost: a deleted branch is
 irreplaceable, a paragraph in `TODO.md` is a minute. You spawn nothing, deploy
 nothing, and write no product code; the round engine is `/stint-start`.
@@ -176,8 +180,8 @@ decision questions into the same message as "wrap it up". Those answers exist
 only in this context, so recording them is part of the handoff rather than
 something that could wait. Ask only when the outcomes differ in a way they
 would care about and nothing tells you which they would choose: which
-document owns a decision they gave, what to do with preserved work, what
-`/wrap-up` may save. Everything else is reconstructable from git, Taskfleet,
+document owns a decision they gave, what to do with preserved work that has
+not landed, what `/wrap-up` may save. Everything else is reconstructable from git, Taskfleet,
 and issuectl, so choose, say what you chose, and continue.
 
 `/stint-start` normally names this skill as the next action, but that is
@@ -205,8 +209,17 @@ work was not merged. A terminal status is therefore not relinquishment; only
 an empty retained-resource inventory is. Raw-git deletion of a preserved
 branch bypasses the identity checks and the durable authorization record that
 `taskfleet run discard` keeps, so it can destroy unreviewed work and leaves no
-trace of who decided. Whether preserved work is salvaged, harvested, or
-discarded is the user's call, made with the inventory in front of them.
+trace of who decided.
+
+One case needs nobody's decision. When a later run harvested a preserved
+branch and that run's content is confirmed on the source branch (its
+`run show` says `landed`, or you found the content on the target), the
+preserved branch is a redundant copy. Discard it with
+`taskfleet run discard <id> --reason "harvested by <run>"`, naming the run
+that harvested it, so the record says why the copy was safe to remove. The
+user decides about everything else that is retained: work whose content is not
+on the target, work nobody reviewed, and anything whose provenance you cannot
+establish.
 
 **Other sessions' runs.** Runs in this repository that this session did not
 launch belong to another conductor. Their holds have to be reflected in the
@@ -263,10 +276,12 @@ taskfleet node show "$run_id" n-0001 --output json | jq '.data.report // .data.l
 done node's retained worktree and branch after recording explicit
 authorization; `--dry-run --output json` shows the plan, `--node` selects among
 several, and `--force` only acknowledges verified dirty content or populated
-submodules, never an identity or git-verification failure. Before discarding
-what a `done` run still owns, confirm where the delivery went and decide with
-the user whether the retained copy is for anything; discard is how it then goes
-away, not raw git. A `failed` run whose
+submodules, never an identity or git-verification failure. Dirty content is
+in no commit, so a harvest of the branch may not have carried it: a discard
+that asks for `--force` is covered by the harvest only when that content is
+on the target too. Before discarding what a `done` run still owns, confirm
+where the delivery went; a retained copy whose content is not on the target is
+the user's to decide. Discard is how a copy goes away, not raw git. A `failed` run whose
 worker died after committing carries `recoverable_work`; the usual answer is a
 fresh spinoff that harvests the branch, and `taskfleet run salvage` is the
 fenced manual finish when the report shows gate and review complete and only
@@ -340,13 +355,13 @@ So: start read-only. A clean index (`git diff --cached --quiet`) and no
 unstaged edits to the files this handoff would touch; anything else is
 someone's work and a stop. Inspect every owned run with `run show`; every
 live or resumable one needs its ownership accounted for, and every terminal
-one, `done` included, needs its `preserved_work` inspected. A non-empty array
-means resource settlement is incomplete, even if git verifies that its work
-was harvested. Record unresolved ownership, the owned run id and slug, the
+one, `done` included, needs its `preserved_work` inspected. Discard a copy
+whose harvest has landed, then read the inventory again: an array that is
+still non-empty means resource settlement is incomplete. Record unresolved ownership, the owned run id and slug, the
 preserved-work fact, any native cleanup failure, and the next authorized
 recovery action in the narrative. Commit that record and continue independent
 `/wrap-up` work or the local fallback; do not salvage, harvest, or discard
-merely to finish this skill.
+unlanded work merely to finish this skill.
 
 Read the schedule with the foreign holds. An unmappable foreign run does not
 block a handoff, because the handoff spawns nothing; say in the terminal

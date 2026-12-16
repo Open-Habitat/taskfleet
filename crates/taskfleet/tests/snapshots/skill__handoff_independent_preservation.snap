@@ -8,11 +8,13 @@ These are separate outcomes. Unresolved retained resources or invalid scheduling
 prevent claiming full settlement, not saving the session. After inventorying
 what is known, continue permitted lesson capture, tool-friction reporting, and
 lightweight schedule/unlaned-issue checks through `/wrap-up` or the local
-fallback below. This applies with or without issuectl, including clean harvested
-work whose authorized native cleanup is blocked and genuinely unmerged work.
-Neither case grants deletion authority: leave retained resources untouched
-unless the user has authorized a supported native lifecycle action. Do not
-control foreign runs or bypass native checks to make the handoff look clean.
+fallback below. This applies with or without issuectl, including harvested
+work whose `run discard` was refused and genuinely unmerged work. A retained
+copy whose content a later run harvested and landed is redundant, and you
+discard it as described under "What is precious here". Anything else that is
+retained stays untouched unless the user has authorized a supported native
+lifecycle action. Do not control foreign runs or bypass native checks to make
+the handoff look clean.
 
 Read an available `/wrap-up` contract before using it. If one of its actions
 depends on settled resources, a valid schedule, or another missing prerequisite,
