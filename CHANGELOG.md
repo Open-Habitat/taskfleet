@@ -9,14 +9,22 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+### Changed
+
+### Fixed
+<!-- oss-changelog:unreleased-end -->
+
+## [0.29.0] - 2026-12-17
+
+### Added
+
 - Start workers directly in tmux with `taskfleet run create --worker-launch direct`, without needing Workmux for those launches. Workmux remains the default. Use direct launch only for trusted repositories: it does not apply Workmux sandboxing, layouts, or file operations.
+- Launch workers without Workmux: create the worktree and start the launcher as the tmux window's command (`direct-worker-launch`).
 
 ### Changed
 
 - New runs write state schema 4. Older run records remain readable, but live runs using an older schema must settle before upgrading. No need to delete or migrate completed runs.
-
-### Fixed
-<!-- oss-changelog:unreleased-end -->
+- Fence structured worker attempts in durable run state (`structured-attempt-state`).
 
 ## [0.28.1] - 2026-12-17
 
