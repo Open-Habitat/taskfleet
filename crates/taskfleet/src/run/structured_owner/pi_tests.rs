@@ -156,8 +156,12 @@ fn scripted_pi_drains_dialog_before_ack_retries_usage_and_clears_native_queue_be
         })
         .unwrap();
         accepted(initial);
-        locked(&paths, |_, _, s| {
-            assert_eq!(s.ledger.receipts[&reply].phase, Phase::SentUnconfirmed);
+        super::super::maintain_outbox(&paths).unwrap();
+        locked(&paths, |paths, _, s| {
+            let receipt = &s.ledger.receipts[&reply];
+            assert_eq!(receipt.phase, Phase::SentUnconfirmed);
+            assert!(!receipt.body_available);
+            assert!(outbox::payload(paths, receipt).is_err());
             Ok(())
         })
         .unwrap();

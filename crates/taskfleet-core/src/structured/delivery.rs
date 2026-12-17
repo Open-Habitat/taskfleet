@@ -434,6 +434,9 @@ impl Ledger {
                     return Err("unconfirmed reply has no in-flight write");
                 }
                 r.phase = Phase::SentUnconfirmed;
+                // No later native receipt can resolve this write-only
+                // protocol operation. Keep its identity, not the answer.
+                r.body_available = false;
             }
             Fact::Uncertain { id } => {
                 let r = self.receipt(&epoch, id)?;
