@@ -353,7 +353,7 @@ default="local"
 
     // The person trusts the source checkout in Pi's trust store; the worker
     // inherits that decision as Pi's one-run `--approve`.
-    let source_checkout = home.path().parent().unwrap().canonicalize().unwrap();
+    let source_checkout = native.repo_path().canonicalize().unwrap();
     std::fs::create_dir_all(home.path().join(".pi/agent")).unwrap();
     std::fs::write(
         home.path().join(".pi/agent/trust.json"),
@@ -368,10 +368,13 @@ default="local"
         // this ambient placement so the explicit fixture session below is the
         // only placement contract the create can use.
         .env("TMUX", "/hostile/ambient-tmux,1,2")
-        .current_dir(home.path().parent().unwrap())
-        // A relative selected root must be made absolute before it crosses the
-        // worktree/self-exec boundary.
-        .env("TASKFLEET_HOME", home.path().file_name().unwrap())
+        .current_dir(native.repo_path())
+        // Use the fixture Git repo for preflight, while still crossing the
+        // worktree/self-exec boundary with a relative state-root input.
+        .env(
+            "TASKFLEET_HOME",
+            std::path::Path::new("..").join(home.path().file_name().unwrap()),
+        )
         .env("HOME", home.path())
         // Only the hostile product-name fixtures are searchable. Every tool
         // this scenario legitimately needs is addressed by absolute path.
