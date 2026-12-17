@@ -124,16 +124,16 @@ fn version_json_pins_envelope_and_payload_shape() {
         data["supported_schemas_by_name"],
         serde_json::json!({
             "envelope": [1],
-            "state": [1, 2, 3],
+            "state": [1, 2, 3, 4],
             "config": [2],
             "help": [3],
             "skill": [1],
         })
     );
-    assert_eq!(data["state_schema_version"], 3);
+    assert_eq!(data["state_schema_version"], 4);
     assert_eq!(
         data["supported_state_schemas"],
-        serde_json::json!([1, 2, 3])
+        serde_json::json!([1, 2, 3, 4])
     );
 
     // Version matches the CLI crate's Cargo version. Both the test
