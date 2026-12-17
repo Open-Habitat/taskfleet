@@ -49,6 +49,7 @@
 //! hand the conflict to, so it aborts the rebase it started instead
 //! ([`OnRebaseConflict`]).
 
+use std::borrow::Cow;
 use std::collections::HashSet;
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
@@ -716,12 +717,9 @@ fn execute_with(args: &Args<'_>, on_conflict: OnRebaseConflict) -> Result<MergeO
         .collect();
 
     if args.dry_run {
-        // Preview the same target-worktree safety condition that the real merge
-        // backend enforces after taking its serialization lock. This observer is
-        // deliberately read-only: a dry-run must not create the merge lock or
-        // open a merge transaction. The real backend still repeats the check
-        // inside the lock, because a preview cannot reserve a cleanliness result
-        // against a concurrent writer.
+        // Preview tracked overlap only if no rebase is needed. The real driver
+        // checks the post-rebase delta under its merge lock; a dry-run neither
+        // takes that lock nor opens a transaction.
         validate_dry_run_target(worktree_path, branch, effective_source.as_deref())?;
 
         return Ok(MergeOutcome {
@@ -1210,7 +1208,7 @@ fn execute_caller_merge(
 
 /// Perform the read-only part of merge target eligibility for `--dry-run`.
 ///
-/// Check target overlap when the existing commits already form a fast-forward.
+/// Check for overlapping tracked edits when the commits already form a fast-forward.
 /// A diverged worker needs a rebase to establish the actual delta. Dry-run
 /// neither rebases nor locks the repository, so it cannot predict that case.
 fn validate_dry_run_target(
@@ -1701,9 +1699,10 @@ fn git_bytes(git: &str, dir: &Path, args: &[&str], branch: &str) -> Result<Vec<u
 }
 
 /// Refuse even a staged change identical to the incoming one: Git can absorb
-/// it in a fast-forward, silently clearing its staged status. Use raw paths
-/// and both sides of renames (as delete/add), including file/dir collisions.
-/// Git's own checkout guards still protect files at the actual fast-forward.
+/// it in a fast-forward, silently clearing its staged status. Use raw Git
+/// paths and both sides of renames (as delete/add), including file/dir
+/// collisions. Let Git protect untracked and ignored files at checkout so a
+/// small merge does not have to enumerate unrelated build trees.
 fn check_target_overlap(
     git: &str,
     target: &str,
@@ -1729,10 +1728,26 @@ fn check_target_overlap(
         ],
         branch,
     )?;
-    let incoming: HashSet<_> = nul_paths(&changed).collect();
-    if incoming.is_empty() {
+    if changed.is_empty() {
         return Ok(());
     }
+    // Git's untracked-file protection can accept a case-folded match to an
+    // existing index entry. Check dirty index entries under the same policy.
+    let ignore_case = git_output(
+        git,
+        dir,
+        &[
+            "config",
+            "--type=bool",
+            "--default=false",
+            "--get",
+            "core.ignorecase",
+        ],
+        branch,
+    )? == "true";
+    let incoming: HashSet<_> = nul_paths(&changed)
+        .map(|p| path_key(p, ignore_case))
+        .collect();
     let incoming_dirs: HashSet<_> = incoming.iter().flat_map(|path| parents(path)).collect();
     let status = git_bytes(
         git,
@@ -1743,8 +1758,7 @@ fn check_target_overlap(
             "--porcelain=v1",
             "-z",
             "--no-renames",
-            "--untracked-files=all",
-            "--ignored=traditional",
+            "--untracked-files=no",
             "--ignore-submodules=none",
         ],
         branch,
@@ -1761,14 +1775,14 @@ fn check_target_overlap(
                     format!("could not parse target worktree status ({target})"),
                 )
             })?;
-        let path = raw.strip_suffix(b"/").unwrap_or(raw);
-        if incoming.contains(path)
-            || incoming_dirs.contains(path)
-            || parents(path).any(|parent| incoming.contains(parent))
+        let key = path_key(raw, ignore_case);
+        if incoming.contains(key.as_ref())
+            || incoming_dirs.contains(key.as_ref())
+            || parents(&key).any(|parent| incoming.contains(parent))
         {
-            paths.push(match std::str::from_utf8(path) {
+            paths.push(match std::str::from_utf8(raw) {
                 Ok(path) => path.to_owned(),
-                Err(_) => path.escape_ascii().to_string(),
+                Err(_) => raw.escape_ascii().to_string(),
             });
         }
     }
@@ -1792,6 +1806,14 @@ fn nul_paths(bytes: &[u8]) -> impl Iterator<Item = &[u8]> {
     bytes
         .split(|&byte| byte == 0)
         .filter(|path| !path.is_empty())
+}
+
+fn path_key(path: &[u8], ignore_case: bool) -> Cow<'_, [u8]> {
+    if ignore_case {
+        Cow::Owned(path.to_ascii_lowercase())
+    } else {
+        Cow::Borrowed(path)
+    }
 }
 
 fn parents(path: &[u8]) -> impl Iterator<Item = &[u8]> {
@@ -1930,8 +1952,8 @@ pub(crate) fn run_git_merge(
         }
         MergeTarget::RefOnly { .. } => probe_dir,
     };
-    let source_ref = format!("refs/heads/{source}");
-    let source_rev = source_ref.as_str();
+    let upstream_ref = format!("refs/heads/{source}");
+    let source_rev = upstream_ref.as_str();
     let worker_ref = format!("refs/heads/{branch}");
     // The source OID was recorded before the lock. Refuse if another writer
     // advanced it while we waited. Check again just before the FF below.
@@ -1991,9 +2013,10 @@ pub(crate) fn run_git_merge(
     // the recorded OIDs allow recovery to decide whether the ref moved.
     match &target {
         MergeTarget::Checkout { path, .. } => {
-            // Keep Git's final index/worktree checks, including for ignored
-            // files and edits made after our status snapshot. Never stash
-            // foreign work, even if merge.autostash is enabled.
+            // Leave checkout safety to Git after the overlap snapshot; the
+            // Taskfleet lock does not exclude external Git commands. Override
+            // defaults that would stash foreign work, overwrite ignored files,
+            // or stage a squash without moving the source ref.
             if g.head_branch(path).as_deref() != Some(source) {
                 return Err(merge_failed(branch, "target worktree changed branch"));
             }
@@ -2006,6 +2029,7 @@ pub(crate) fn run_git_merge(
                     "--ff-only",
                     "--no-overwrite-ignore",
                     "--no-autostash",
+                    "--no-squash",
                     "--",
                     &integrated_oid,
                 ],

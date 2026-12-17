@@ -319,11 +319,12 @@ The file is validated before the merge runs. `run merge` defaults to node
 branch. The supervisor then tears down the worktree, tmux window, and branch
 within a second or two and the worker's session ends as its window closes; the
 worker does not run `tmux kill-window`, `git worktree remove`, or
-`git branch -d` itself. On `error.code: "merge_failed"` no report was submitted
-and the node stays live: resolve the conflict (or `/complex-rebase` for a
-deeply diverged branch), commit, and re-run the same `run merge` command; the
-report file is still on disk. The issue's status and labels stay as they were
-throughout; the decision is the user's.
+`git branch -d` itself. Resolve rebase conflicts before retrying (see
+`worktree-merge`). If `merge_target_dirty` or Git names foreign target paths
+that would be overwritten or lost, tell the parent the paths. Do not edit the
+target or retry without confirmation the blocker is gone; otherwise report
+blocked. The issue's status and labels stay as they were throughout; the
+decision is the user's.
 
 ## Tool and sub-workflow failure disclosure
 

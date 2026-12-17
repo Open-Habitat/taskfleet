@@ -420,7 +420,7 @@ For the completed path, once the work is committed:
    does not run `tmux kill-window`, `git worktree remove`, or `git branch -d`
    itself, and does not resubmit because `run show` still reads `pending` for a
    moment. On `merge_target_dirty` (or a Git error naming local target paths
-   that would be overwritten), tell the parent the blocking paths. Do not
+   that would be overwritten or lost), tell the parent the blocking paths. Do not
    change the target checkout or retry on a timer. Retry only after the parent
    confirms the blocker is gone; otherwise report blocked and preserve work.
    For a worker-side rebase conflict, resolve it (or use `/complex-rebase` for

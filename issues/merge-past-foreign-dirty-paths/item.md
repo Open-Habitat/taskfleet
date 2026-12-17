@@ -30,9 +30,9 @@ A worker finished, passed its gate and called `taskfleet run merge`. The target 
 
 ## Implementation
 
-The merge driver refused every tracked or staged edit in the target checkout before asking Git to fast-forward. It now checks the actual delta from the source tip to the rebased worker tip. Disjoint edits stay in the target index and checkout; overlapping paths are reported as `merge_target_dirty`. Git performs the final fast-forward without autostash or permission to overwrite ignored files. Worker guidance requires a confirmed change before any retry.
+The merge driver refused every tracked or staged edit in the target checkout before asking Git to fast-forward. It now checks the actual delta from the source tip to the rebased worker tip. Disjoint edits stay in the target index and checkout; overlapping tracked paths are reported as `merge_target_dirty`, including case aliases when the target uses `core.ignorecase`. Git performs the final fast-forward without autostash, squash, or permission to overwrite ignored files. Git names untracked files or directories in the way without Taskfleet scanning unrelated ignored build output. Worker guidance requires a confirmed change before any retry.
 
 ## Tests
 
 - Reproduced the preserved staged and unstaged edits using a Git fast-forward in a disposable repository. Both new tracked-edit regressions failed against the original Taskfleet backend.
-- Release-mode `run_merge`, `run_salvage`, `e2e_spinoff`, and `skill` integration tests passed. Coverage includes changes on a diverged source, an identical staged edit, untracked and ignored collisions, and read-only previews.
+- Release-mode `run_merge`, `run_salvage`, `e2e_spinoff`, `resident`, and `skill` integration tests passed. Coverage includes changes on a diverged source, an identical staged edit, a case-folded staged collision, untracked and ignored collisions, and read-only previews. The case-folded test exercises Git’s case policy on Linux, not a case-insensitive filesystem.

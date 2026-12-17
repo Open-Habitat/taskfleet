@@ -366,7 +366,7 @@ No `--source` is needed; the integration branch is the child's recorded
 `source_branch`. On `merge_source_moved` or `merge_in_progress` nothing was
 merged and the node is still live: re-run the same command. On
 `merge_target_dirty` (or a Git error naming local target paths that would be
-overwritten), tell the parent the paths and retry only after it confirms the
+overwritten or lost), tell the parent the paths and retry only after it confirms the
 blocker is gone; otherwise report blocked. Do not edit the target or retry on
 a timer. For a worker-side rebase conflict, resolve it (or use `/complex-rebase`
 for a deeply diverged branch) and re-run. After a clean merge the supervisor

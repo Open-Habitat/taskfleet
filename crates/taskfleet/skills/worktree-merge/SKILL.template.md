@@ -163,9 +163,10 @@ taskfleet run merge "$run_id" \
 `--source` overrides the recorded `source_branch`; with neither, the backend
 auto-detects the `main`/`master` worktree. `--node-id` defaults to `n-0001`,
 the only node a single-worker run has. `--dry-run` reads the report file,
-resolves the target, and checks for overlap if the worker can already
-fast-forward it. It does not take the lock, rebase, or append events, so it
-cannot predict the overlap after a rebase. Output defaults to `--output jsonl`.
+resolves the target, and checks for overlapping tracked edits if the worker
+can already fast-forward it. It does not take the lock, rebase, or append
+events, so it cannot predict the overlap after a rebase. Git checks for
+untracked collisions during the merge. Output defaults to `--output jsonl`.
 
 Inside the call, in order: the report file is validated; a `merge.started`
 transaction records the source tip and worker commit; the bundled backend takes
@@ -216,8 +217,10 @@ can be re-run once the cause is fixed.
   reset, or otherwise edit that checkout. Do not retry on a timer: tell the
   parent or checkout owner the named paths and retry only if they confirm the
   blocker is gone. Otherwise report blocked and preserve the worker branch.
-  Treat a `merge_failed` whose Git message names local paths that would be
-  overwritten in the target the same way (Git also checks during checkout).
+  Treat a `merge_failed` whose Git message names target files that would be
+  overwritten or lost the same way. If the owner sees a clean `git status`,
+  `git ls-files -v -- <path>` can reveal assume-unchanged or skip-worktree flags
+  that hide local changes.
 - `merge_failed` — the backend refused or the rebase conflicted; the message
   carries its stderr. Commit uncommitted worker changes, correct a missing
   `--source`, or resolve the rebase conflict (`/complex-rebase` for deeply

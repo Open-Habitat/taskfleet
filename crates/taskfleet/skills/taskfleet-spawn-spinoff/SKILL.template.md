@@ -233,8 +233,10 @@ with nothing structured to say may run `taskfleet run merge "$run_id"` alone
 and get a minimal `{success, summary}` report. `run merge` defaults to node
 `n-0001`, the only node a spinoff has.
 
-On `error.code: "merge_failed"` no report was submitted and the node is still
-live: resolve the conflict, commit, and re-run the same `run merge` command.
+Resolve worker-side rebase conflicts before retrying. If `merge_target_dirty`
+or Git names foreign target paths that would be overwritten or lost, tell the
+parent the paths. Do not edit the target or retry without confirmation the
+blocker is gone; otherwise report blocked.
 The worker does not run `git worktree remove`, `git branch -d`, or
 `tmux kill-window` itself, and does not resubmit because `run show` still
 reads `pending` for a moment after the merge.

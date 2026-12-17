@@ -4,9 +4,7 @@
 use std::path::Path;
 use std::process::Command;
 
-#[cfg(target_os = "linux")]
-use serde_json::json;
-use serde_json::Value;
+use serde_json::{json, Value};
 #[cfg(target_os = "linux")]
 use taskfleet_core::{append_and_apply_event, NodeId, RunPaths};
 use tempfile::TempDir;
@@ -921,14 +919,12 @@ fn hold_lock_dirty_then_clean(repo: &Path, dirty: &Path, ready: &Path) -> ChildG
     ChildGuard(child)
 }
 
-#[cfg(target_os = "linux")]
 fn commit_worker_change(worktree: &Path) {
     std::fs::write(worktree.join("WORKER.txt"), "worker change\n").unwrap();
     git(worktree, &["add", "WORKER.txt"]);
     git(worktree, &["commit", "-qm", "worker change"]);
 }
 
-#[cfg(target_os = "linux")]
 fn oid(repo: &Path, rev: &str) -> String {
     let out = Command::new("git")
         .current_dir(repo)
@@ -1189,8 +1185,10 @@ fn overlapping_untracked_target_file_refuses_without_losing_work() {
         .unwrap();
     assert!(!out.status.success());
     let err: Value = serde_json::from_slice(&out.stderr).unwrap();
-    assert_eq!(err["error"]["code"], "merge_target_dirty");
-    assert_eq!(err["error"]["details"]["paths"], json!(["prototype.txt"]));
+    assert_eq!(err["error"]["code"], "merge_failed");
+    let message = err["error"]["message"].as_str().unwrap();
+    assert!(message.contains("prototype.txt"), "{message}");
+    assert!(message.contains("untracked"), "{message}");
     assert_eq!(
         std::fs::read_to_string(repo.join("prototype.txt")).unwrap(),
         "local version\n"
@@ -1231,11 +1229,10 @@ fn ignored_untracked_collision_is_not_overwritten() {
         .unwrap();
     assert!(!out.status.success());
     let err: Value = serde_json::from_slice(&out.stderr).unwrap();
-    assert_eq!(err["error"]["code"], "merge_target_dirty");
-    assert_eq!(
-        err["error"]["details"]["paths"],
-        json!(["scratch/notes.txt"])
-    );
+    assert_eq!(err["error"]["code"], "merge_failed");
+    let message = err["error"]["message"].as_str().unwrap();
+    assert!(message.contains("scratch"), "{message}");
+    assert!(message.contains("untracked"), "{message}");
     assert_eq!(
         std::fs::read_to_string(repo.join("scratch/notes.txt")).unwrap(),
         "local ignored scratch\n"
@@ -1248,7 +1245,7 @@ fn ignored_untracked_collision_is_not_overwritten() {
 
 /// A diverged worker must be checked against the source-to-rebased-tip delta,
 /// not a diff that includes source-only commits. Both layers of a foreign edit
-/// must survive, even when the target has merge.autostash enabled.
+/// must survive, even when local merge defaults would autostash or squash.
 #[test]
 fn disjoint_dirty_target_preserves_index_and_worktree() {
     let home = TestHome::new();
@@ -1258,6 +1255,7 @@ fn disjoint_dirty_target_preserves_index_and_worktree() {
     std::fs::write(repo.join("README"), "source-only commit\n").unwrap();
     git(&repo, &["commit", "-qam", "change only on source"]);
     git(&repo, &["config", "merge.autostash", "true"]);
+    git(&repo, &["config", "branch.main.mergeOptions", "--squash"]);
     std::fs::write(repo.join("README"), "foreign staged edit\n").unwrap();
     git(&repo, &["add", "README"]);
     std::fs::write(repo.join("README"), "foreign unstaged edit\n").unwrap();
@@ -1272,11 +1270,13 @@ fn disjoint_dirty_target_preserves_index_and_worktree() {
         out.stdout
     };
     let before = git_bytes(&["status", "--porcelain"]);
+    let head_before = oid(&repo, "HEAD");
     let run_id = create_run(&home, "spinoff", "disjoint-dirty-target");
     forge_worker_node(&home, &run_id, "spinoff", &wt, "wt/foo");
 
     let v = run_ok(bin(&home).args(["--output", "json", "run", "merge", &run_id]));
     assert_eq!(v["data"]["merged"], true);
+    assert_ne!(oid(&repo, "HEAD"), head_before);
     assert_eq!(git_bytes(&["status", "--porcelain"]), before);
     assert_eq!(git_bytes(&["show", ":README"]), b"foreign staged edit\n");
     assert_eq!(
@@ -1343,7 +1343,43 @@ fn overlapping_dirty_target_names_paths_and_preserves_edits() {
         .output()
         .unwrap();
     assert_eq!(staged.stdout, format!("{unusual}\0").as_bytes());
-    assert!(node_reports(&run_dir(&home, &run_id).join("events.jsonl")).is_empty());
+    assert_eq!(
+        node_reports(&run_dir(&home, &run_id).join("events.jsonl")).len(),
+        0
+    );
+}
+
+/// Use the target repository's case policy even on a case-sensitive test disk.
+#[test]
+fn case_insensitive_overlap_names_foreign_index_path() {
+    let home = TestHome::new();
+    let gitroot = TempDir::new().unwrap();
+    let (repo, wt) = init_repo_with_worktree(gitroot.path());
+    git(&repo, &["config", "core.ignorecase", "true"]);
+    std::fs::write(wt.join("draft.txt"), "worker replacement\n").unwrap();
+    git(&wt, &["add", "draft.txt"]);
+    git(&wt, &["commit", "-qm", "worker draft"]);
+    std::fs::write(repo.join("Draft.txt"), "foreign staged edit\n").unwrap();
+    git(&repo, &["add", "Draft.txt"]);
+    let head_before = oid(&repo, "HEAD");
+    let index_before = oid(&repo, ":Draft.txt");
+    let run_id = create_run(&home, "spinoff", "case-insensitive-target");
+    forge_worker_node(&home, &run_id, "spinoff", &wt, "wt/foo");
+
+    let out = bin(&home)
+        .args(["--output", "json", "run", "merge", &run_id])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let err: Value = serde_json::from_slice(&out.stderr).unwrap();
+    assert_eq!(err["error"]["code"], "merge_target_dirty", "{err}");
+    assert_eq!(err["error"]["details"]["paths"], json!(["Draft.txt"]));
+    assert_eq!(oid(&repo, "HEAD"), head_before);
+    assert_eq!(
+        std::fs::read(repo.join("Draft.txt")).unwrap(),
+        b"foreign staged edit\n"
+    );
+    assert_eq!(oid(&repo, ":Draft.txt"), index_before);
 }
 
 /// The PRIMARY behavior the fix enables: a merge that starts while a concurrent
