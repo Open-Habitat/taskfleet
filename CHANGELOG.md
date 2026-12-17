@@ -11,15 +11,30 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+### Fixed
+<!-- oss-changelog:unreleased-end -->
+
+## [0.28.1] - 2026-12-17
+
+### Added
+
+- run merge cannot land while the target checkout has unrelated uncommitted changes (`merge-past-foreign-dirty-paths`).
+
+### Changed
+
 - The `stint-handoff` and `stint-start` skills discard a preserved branch without asking once a later run harvested it and that run's landing is confirmed, with a `run discard` reason naming the harvesting run. Preserved work that has not landed, is unreviewed, or has unclear provenance remains the user's decision.
 - The `stint-handoff` skill is rewritten around one common handoff with tracker-specific parts, and ends by offering a prepared next-session prompt where the host can publish one.
+- Bind the model resolver to the worker launch environment (`totally-doubtful-advice`).
 
 ### Fixed
 
 - `run merge` lands a branch while the target checkout has uncommitted edits in paths the branch does not touch; a real overlap is refused promptly and names the paths.
 - A `run create` that times out waiting for the worker handshake reports what it left behind and whether retrying is safe, cleans up only what it can prove is safe, and keeps work it cannot. The underlying lost first pane command is a Workmux issue (raine/workmux#155).
 - Tests no longer read the caller's model resolver from the environment.
-<!-- oss-changelog:unreleased-end -->
+- Release validation fails when TMPDIR resolves through a symlink (`release-gate-symlinked-tmpdir`).
+- Two supervise tests fail when TASKFLEET_MODEL_RESOLVER is set in the environment (`tests-read-ambient-model-resolver`).
+- Weekly Pi subscription exhaustion is hidden by the retry grace (`pi-weekly-quota-retry-grace`).
+- run create sometimes fails with worker_handshake_timeout on the first try (`first-create-handshake-timeout`).
 
 ## [0.28.0] - 2026-12-13
 
