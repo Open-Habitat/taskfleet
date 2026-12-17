@@ -141,6 +141,20 @@ fn scripted_pi_drains_dialog_before_ack_retries_usage_and_clears_native_queue_be
         });
     };
     let events = || std::fs::read_to_string(paths.events()).unwrap();
+    let turn_error = || {
+        taskfleet_core::RunLock::with_shared_lock(&paths.lock(), || {
+            let manifest = taskfleet_core::read_manifest(&paths)?;
+            let node = taskfleet_core::read_node(&paths, &epoch.node_id)?;
+            Ok(crate::run::turn_error::detect(
+                &paths,
+                &manifest,
+                &node,
+                false,
+                jiff::Timestamp::now(),
+            ))
+        })
+        .unwrap()
+    };
     std::thread::scope(|threads| {
         let owner = threads
             .spawn(|| pipes.operate(&paths, &listener, &epoch, &claim, checkout, &mut child.0));
@@ -187,15 +201,11 @@ fn scripted_pi_drains_dialog_before_ack_retries_usage_and_clears_native_queue_be
         wait_for(|| events().contains("\"total_tokens\":12").then_some(()));
         assert!(!events().contains("pi-rate-limit"));
         accepted(post("error", Target::Message, b"quota"));
-        wait_for(|| events().contains("pi-rate-limit").then_some(()));
-        let manifest = taskfleet_core::read_manifest(&paths).unwrap();
-        let node = taskfleet_core::read_node(&paths, &epoch.node_id).unwrap();
-        let error =
-            crate::run::turn_error::detect(&paths, &manifest, &node, false, jiff::Timestamp::now())
-                .unwrap();
+        let error = wait_for(turn_error);
         assert_eq!(error.kind, crate::run::turn_error::TurnErrorKind::RateLimit);
         accepted(post("clear", Target::Message, b"new turn"));
         wait_for(|| events().contains("pi-error-cleared").then_some(()));
+        assert!(turn_error().is_none());
         // Observe the active turn before queueing either live operation.
         wait_for(|| {
             taskfleet_core::read_telemetry(&paths, &epoch.node_id)
