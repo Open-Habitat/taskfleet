@@ -90,13 +90,6 @@ enum Command {
     /// Internal — invoked by the worker-launch path, not by AI callers.
     #[command(name = "run-worker", hide = true)]
     RunWorker(crate::run_worker::RunWorkerArgs),
-    /// Fixture-only structured owner entry points; no profile enables them.
-    #[cfg(target_os = "linux")]
-    #[command(hide = true)]
-    Attempt {
-        #[command(subcommand)]
-        action: crate::run::structured_owner::Action,
-    },
     /// Private one-shot PID/start-identity publisher invoked only by a generated
     /// worker launcher immediately before it execs the recorded candidate.
     #[command(name = "worker-handshake", hide = true)]
@@ -183,9 +176,38 @@ impl From<SkillAgentArg> for crate::skill::AgentTarget {
     }
 }
 
+#[cfg(target_os = "linux")]
+fn internal_attempt(args: &[OsString]) -> ExitCode {
+    #[derive(Parser)]
+    #[command(name = "taskfleet attempt", color = ColorChoice::Never)]
+    struct Internal {
+        #[command(subcommand)]
+        action: crate::run::structured_owner::Action,
+    }
+    let cmd = std::iter::once(OsString::from("taskfleet attempt")).chain(args.iter().cloned());
+    let action = match Internal::try_parse_from(cmd) {
+        Ok(cmd) => cmd.action,
+        Err(err) => return handle_clap_error(err, &[]),
+    };
+    match crate::run::structured_owner::dispatch(action) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => {
+            err.emit();
+            ExitCode::from(err.kind as u8)
+        }
+    }
+}
+
 pub(crate) fn run() -> ExitCode {
     // Capture arguments once and parse them through the one canonical identity.
     let raw_args_os: Vec<OsString> = std::env::args_os().skip(1).collect();
+    // Hidden Clap subcommands still enter the public machine-help contract.
+    // Until a structured adapter ships, parse the internal Linux fixture and
+    // its service re-entries separately, before config or logging side effects.
+    #[cfg(target_os = "linux")]
+    if raw_args_os.first().is_some_and(|arg| arg == "attempt") {
+        return internal_attempt(&raw_args_os[1..]);
+    }
     // Structured-help recognition only compares flag/subcommand spellings. A
     // lossy view is safe there, while clap receives the original OsStrings so
     // path-valued arguments retain arbitrary platform bytes.
@@ -338,17 +360,6 @@ pub(crate) fn run() -> ExitCode {
         };
     }
 
-    #[cfg(target_os = "linux")]
-    if let Command::Attempt { action } = cli.command {
-        return match crate::run::structured_owner::dispatch(action) {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(err) => {
-                err.emit();
-                ExitCode::from(err.kind as u8)
-            }
-        };
-    }
-
     let internal_worker_root = matches!(&cli.command, Command::RunWorker(_))
         .then(|| std::env::var_os("TASKFLEET_INTERNAL_WORKER_STATE_ROOT").map(PathBuf::from))
         .flatten();
@@ -415,8 +426,6 @@ pub(crate) fn run() -> ExitCode {
         Command::Node { action } => crate::node::dispatch(action, output, &logging_warnings),
         Command::Supervise(args) => crate::supervise::dispatch(args, output, &logging_warnings),
         Command::RunWorker(args) => crate::run_worker::dispatch(args),
-        #[cfg(target_os = "linux")]
-        Command::Attempt { .. } => unreachable!("attempt returns before logging"),
         Command::WorkerHandshake(_) | Command::ClaudeHook(_) => {
             unreachable!("handshake returns before home resolution")
         }
@@ -490,8 +499,6 @@ fn command_writes_state(command: &Command) -> bool {
             crate::node::NodeAction::List { .. } | crate::node::NodeAction::Show { .. } => false,
         },
         Command::Supervise(_) | Command::RunWorker(_) | Command::Session { .. } => true,
-        #[cfg(target_os = "linux")]
-        Command::Attempt { .. } => false,
         Command::Version
         | Command::Config { .. }
         | Command::WorkerHandshake(_)
