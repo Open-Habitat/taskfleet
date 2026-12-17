@@ -258,7 +258,10 @@ pub(super) fn queue(
         return Err(error("delivery is fenced, full, or its dialog is closed"));
     }
     match target {
-        Target::Message => {
+        Target::FollowUp if a.candidate.adapter_revision != delivery::PI_RPC => {
+            return Err(error("adapter does not support follow-up input"));
+        }
+        Target::Message | Target::FollowUp => {
             std::str::from_utf8(bytes).map_err(|_| error("message must be UTF-8"))?;
         }
         Target::Reply { dialog } => {
@@ -295,6 +298,10 @@ pub(super) fn payload(paths: &RunPaths, r: &Receipt) -> Result<Vec<u8>, CliError
         return Err(error("private body differs from its durable intent"));
     }
     Ok(bytes)
+}
+
+pub(super) fn dialog_detail(paths: &RunPaths, id: Uuid) -> Result<Vec<u8>, CliError> {
+    read_private(&dir(paths, false, false)?, &dialog_name(id), 4097)
 }
 
 pub(super) fn pending_dialog(
@@ -406,7 +413,7 @@ pub(super) fn maintain(paths: &RunPaths, w: &LockedRun<'_>, s: &State) -> Result
 impl State {
     pub(super) fn v2(&self) -> bool {
         self.attempt()
-            .is_ok_and(|a| a.candidate.adapter_revision == delivery::FIXTURE)
+            .is_ok_and(|a| delivery::uses_outbox(&a.candidate.adapter_revision))
     }
 
     pub(super) fn fenced(&self) -> bool {

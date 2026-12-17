@@ -276,6 +276,32 @@ pub fn update_telemetry_with_clock(
     update: &TelemetryUpdate,
     clock: &impl TelemetryClock,
 ) -> Result<TelemetryAccepted, TelemetryError> {
+    validate_request(paths, update)?;
+    // Unlike the canonical creating lock path, never resurrect a deleted run.
+    let guard = RunLock::acquire_existing(&paths.lock())?;
+    store(paths, update, clock, &guard.witness(), None)
+}
+
+/// The Pi owner uses the same v1 validator, while binding authority to its
+/// current private epoch and invocation under the held run lock, not to wire fields.
+pub fn update_structured_telemetry(
+    paths: &RunPaths,
+    update: &TelemetryUpdate,
+    lock: &crate::LockedRun<'_>,
+    epoch: &crate::structured::AttemptEpoch,
+    invocation: uuid::Uuid,
+) -> Result<TelemetryAccepted, TelemetryError> {
+    validate_request(paths, update)?;
+    store(
+        paths,
+        update,
+        &SystemTelemetryClock,
+        lock,
+        Some((epoch, invocation)),
+    )
+}
+
+fn validate_request(paths: &RunPaths, update: &TelemetryUpdate) -> Result<(), TelemetryError> {
     validate_update_shape(update)?;
     let normalized = serde_json::to_vec(update).map_err(TelemetryError::InvalidRequest)?;
     ensure_size("normalized request", normalized.len())?;
@@ -286,16 +312,24 @@ pub fn update_telemetry_with_clock(
         });
     }
 
-    // Unlike the canonical creating lock path, telemetry must never resurrect
-    // a deleted/unknown run merely by trying to validate it.
-    let guard = RunLock::acquire_existing(&paths.lock())?;
+    Ok(())
+}
+
+fn store(
+    paths: &RunPaths,
+    update: &TelemetryUpdate,
+    clock: &impl TelemetryClock,
+    _lock: &crate::LockedRun<'_>,
+    owner: Option<(&crate::structured::AttemptEpoch, uuid::Uuid)>,
+) -> Result<TelemetryAccepted, TelemetryError> {
     // Telemetry must neither observe stale canonical state nor heal it by
     // advancing applied_seq. Fail closed and let an ordinary event writer own
     // crash-tail recovery.
     if !canonical_projections_current(paths)? {
         return Err(TelemetryError::RunStateNotCurrent);
     }
-    if crate::read_manifest_opt(paths)?.is_some_and(|m| !m.transport.is_terminal()) {
+    let structured = crate::read_manifest_opt(paths)?.is_some_and(|m| !m.transport.is_terminal());
+    if structured != owner.is_some() {
         return Err(TelemetryError::StructuredTransport);
     }
     let node = match crate::read_node_opt(paths, &update.node_id)? {
@@ -306,6 +340,23 @@ pub fn update_telemetry_with_clock(
             })
         }
     };
+    if let Some((epoch, invocation)) = owner {
+        if node.worker_exit.is_some()
+            || !node.structured_attempt.as_deref().is_some_and(|a| {
+                &a.epoch == epoch
+                    && a.session.is_some()
+                    && !a.contained
+                    && a.claim
+                        .as_ref()
+                        .is_some_and(|c| c.invocation_id == invocation)
+                    && a.candidate.harness == "pi"
+                    && a.candidate.adapter_revision == crate::structured::delivery::PI_RPC
+                    && a.candidate.capabilities.iter().any(|c| c == "worker-v1")
+            })
+        {
+            return Err(TelemetryError::StructuredTransport);
+        }
+    }
     if node.status.is_terminal() {
         return Err(TelemetryError::TerminalNode {
             node_id: node.node_id,
@@ -352,7 +403,6 @@ pub fn update_telemetry_with_clock(
     let stored = serde_json::to_vec(&sample).map_err(TelemetryError::InvalidRequest)?;
     ensure_size("stored sample", stored.len())?;
     write_atomic(&path, &stored)?;
-    drop(guard);
 
     Ok(TelemetryAccepted {
         accepted: true,

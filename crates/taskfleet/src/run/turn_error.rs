@@ -145,13 +145,15 @@ pub struct LastTurnError {
     pub errored_at: Option<Timestamp>,
     /// When the transcript was last written.
     pub last_write: Timestamp,
-    grace: SignedDuration,
+    // Native final evidence needs no transcript quiet period.
+    grace: Option<SignedDuration>,
 }
 
 impl LastTurnError {
     /// A wait re-arms from its own start if the transcript is already quiet.
     pub fn wakes_wait(&self, wait_started_at: Timestamp, now: Timestamp) -> bool {
-        now.duration_since(self.last_write.max(wait_started_at)) > self.grace
+        self.grace
+            .is_none_or(|grace| now.duration_since(self.last_write.max(wait_started_at)) > grace)
     }
 }
 
@@ -211,11 +213,11 @@ fn read_transcript(path: &Path) -> Option<LastTurnError> {
     let resets_hint = resets_hint(raw);
     Some(LastTurnError {
         kind: classify(raw),
-        grace: grace(
+        grace: Some(grace(
             std::env::var(GRACE_ENV).ok().as_deref(),
             raw,
             resets_hint.is_some(),
-        ),
+        )),
         error_message: bounded(raw.trim(), MESSAGE_LIMIT),
         resets_hint,
         errored_at,
@@ -299,6 +301,16 @@ pub fn detect(
     other_attention: bool,
     now: Timestamp,
 ) -> Option<LastTurnError> {
+    if !manifest.transport.is_terminal() {
+        return (!other_attention
+            && !manifest.status.is_terminal()
+            && !node.status.is_terminal()
+            && node.worker_exit.is_none()
+            && node.awaiting_input.is_none()
+            && node.open_ask.is_none())
+        .then(|| structured_turn_error(paths, node, manifest.applied_seq))
+        .flatten();
+    }
     let eligible = manifest.lifecycle == Lifecycle::Autonomous
         && manifest.agent_owner == AgentOwner::Taskfleet
         && manifest.node_count == 1
@@ -320,6 +332,79 @@ pub fn detect(
     }
     let error = last_turn_error(paths, node)?;
     error.wakes_wait(error.last_write, now).then_some(error)
+}
+
+// The Pi adapter tells final failure after retry/recovery rather than waiting
+// for a quiet transcript. Read only observed facts of the current epoch.
+fn structured_turn_error(paths: &RunPaths, node: &Node, applied_seq: u64) -> Option<LastTurnError> {
+    use taskfleet_core::structured::{
+        delivery, AttemptChange, AttemptControl, AttemptControlFact, AttemptTransition,
+        FixtureActivity, ATTEMPT_CONTROL, ATTEMPT_TRANSITION,
+    };
+    let attempt = node.structured_attempt.as_deref()?;
+    if attempt.contained || attempt.candidate.adapter_revision != delivery::PI_RPC {
+        return None;
+    }
+    for event in taskfleet_core::read_all_events(&paths.events())
+        .ok()?
+        .into_iter()
+        .rev()
+    {
+        if event.seq > applied_seq || event.node_id.as_ref() != Some(&node.node_id) {
+            continue;
+        }
+        if event.kind == ATTEMPT_CONTROL {
+            let control: AttemptControl = serde_json::from_value(event.data).ok()?;
+            if control.epoch == attempt.epoch
+                && matches!(
+                    control.fact,
+                    AttemptControlFact::Cancelled | AttemptControlFact::TransportLost
+                )
+            {
+                return None;
+            }
+            continue;
+        }
+        if event.kind != ATTEMPT_TRANSITION {
+            continue;
+        }
+        let t: AttemptTransition = serde_json::from_value(event.data).ok()?;
+        if t.epoch != attempt.epoch {
+            continue;
+        }
+        if let AttemptChange::Observed {
+            activity,
+            observation,
+        } = t.change
+        {
+            if observation.seq > attempt.owner_seq
+                || attempt.claim.as_ref().map(|c| c.invocation_id)
+                    != Some(observation.invocation_id)
+            {
+                continue;
+            }
+            let (kind, message) = match activity {
+                FixtureActivity::PiRateLimit => (
+                    TurnErrorKind::RateLimit,
+                    "Pi reported a final quota or rate limit error",
+                ),
+                FixtureActivity::PiModelError => {
+                    (TurnErrorKind::ModelError, "Pi reported a final model error")
+                }
+                FixtureActivity::PiErrorCleared => return None,
+                _ => continue,
+            };
+            return Some(LastTurnError {
+                kind,
+                error_message: message.into(),
+                resets_hint: None,
+                errored_at: Some(event.ts),
+                last_write: event.ts,
+                grace: None,
+            });
+        }
+    }
+    None
 }
 
 /// [`detect`] rendered as the read-surface view.
@@ -380,7 +465,7 @@ impl TurnErrorView {
             errored_at: error.errored_at,
             last_write_at: error.last_write,
             idle_secs: now.duration_since(error.last_write).as_secs().max(0),
-            grace_secs: error.grace.as_secs(),
+            grace_secs: error.grace.map_or(0, |grace| grace.as_secs()),
             worker_pid: node.agent_pid,
             resume_hint: resume_hint(manifest.run_id.as_str(), error.kind),
         }
@@ -558,12 +643,12 @@ mod tests {
             let error = LastTurnError {
                 kind: classify(message),
                 error_message: message.into(),
-                grace: grace(override_secs, message, resets_hint.is_some()),
+                grace: Some(grace(override_secs, message, resets_hint.is_some())),
                 resets_hint,
                 errored_at: None,
                 last_write: last,
             };
-            assert_eq!(error.grace.as_secs(), seconds, "{message}");
+            assert_eq!(error.grace.unwrap().as_secs(), seconds, "{message}");
             assert!(!error.wakes_wait(at(-5), at(seconds)));
             assert!(error.wakes_wait(at(-5), at(seconds + 1)));
             assert_eq!(error.wakes_wait(at(-5), at(270)), seconds < 270);

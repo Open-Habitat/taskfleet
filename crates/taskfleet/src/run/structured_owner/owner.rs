@@ -23,14 +23,17 @@ use taskfleet_core::RunPaths;
 use uuid::Uuid;
 
 use super::{
-    append, digest, duplex, error, locked, manager, outbox, request, transition, uid, writer_fence,
-    Dispatch, Fact,
+    append, digest, duplex, error, locked, manager, outbox, pi, request, transition, uid,
+    writer_fence, Dispatch, Fact,
 };
 use crate::error::CliError;
 
 #[cfg(test)]
 #[path = "delivery_tests.rs"]
 mod delivery_tests;
+#[cfg(test)]
+#[path = "pi_tests.rs"]
+mod pi_tests;
 #[cfg(test)]
 #[path = "owner_tests.rs"]
 mod tests;
@@ -256,7 +259,7 @@ fn observe(a: &StructuredAttempt) -> Result<OwnerObservation, CliError> {
 
 pub(super) fn run(paths: &RunPaths, generation: Uuid) -> Result<(), CliError> {
     let _writer = attempt_lock(&paths.root, 3, "structured-n-0001.lock")?;
-    let (epoch, checkout) = locked(paths, |_, _, s| {
+    let (epoch, checkout, is_pi) = locked(paths, |_, _, s| {
         let a = s.attempt()?;
         if a.epoch.generation != generation || a.claim.is_some() || a.contained {
             return Err(error("generation cannot be claimed"));
@@ -265,7 +268,9 @@ pub(super) fn run(paths: &RunPaths, generation: Uuid) -> Result<(), CliError> {
             a.epoch.clone(),
             s.node
                 .worktree_path
+                .clone()
                 .ok_or_else(|| error("no prepared checkout"))?,
+            pi::qualified(&a.candidate),
         ))
     })?;
     let unit = manager::unit(&epoch);
@@ -297,10 +302,14 @@ pub(super) fn run(paths: &RunPaths, generation: Uuid) -> Result<(), CliError> {
     let listener = Listener::bind(generation)?;
     let home = crate::home::root_dir()?;
     let session_dir = crate::linux_lifetime::private_dir()?;
-    // Fixture sessions are bound to physical checkout identity, not to the
-    // run or node label. Adapters later supply their canonical native key.
-    let session_key = format!("session-{}.lock", super::home_digest(Path::new(&checkout)));
+    let session_identity = if is_pi {
+        pi::session_path(paths)
+    } else {
+        PathBuf::from(&checkout)
+    };
+    let session_key = format!("session-{}.lock", super::home_digest(&session_identity));
     let _session = attempt_lock(&session_dir, 2, &session_key)?;
+    let pi_session = is_pi.then(|| pi::prepare(paths, &checkout)).transpose()?;
     let child = crate::self_exec::command()
         .map_err(error)?
         .args([
@@ -330,6 +339,7 @@ pub(super) fn run(paths: &RunPaths, generation: Uuid) -> Result<(), CliError> {
         )
     })?;
     let mut pipes = Pipes::take(&mut child.0);
+    pipes.pi_session = pi_session;
     let exit = if let Ok(exit) =
         pipes.operate(paths, &listener, &epoch, &claim, &checkout, &mut child.0)
     {
@@ -406,7 +416,7 @@ pub(super) fn held_exec(paths: &RunPaths, generation: Uuid) -> Result<(), CliErr
         return Err(error("held child did not receive an exec release"));
     }
     let mine = manager::birth(std::process::id())?;
-    let (executable, expected_digest, checkout, attempt) = locked(paths, |_, _, s| {
+    let (candidate, checkout, attempt) = locked(paths, |_, _, s| {
         let a = s.attempt()?;
         if s.cancelled
             || a.contained
@@ -416,8 +426,7 @@ pub(super) fn held_exec(paths: &RunPaths, generation: Uuid) -> Result<(), CliErr
             return Err(error("held child has no current birth registration"));
         }
         Ok((
-            a.candidate.executable.clone(),
-            a.candidate.executable_digest.clone(),
+            a.candidate.clone(),
             s.node
                 .worktree_path
                 .clone()
@@ -426,17 +435,36 @@ pub(super) fn held_exec(paths: &RunPaths, generation: Uuid) -> Result<(), CliErr
         ))
     })?;
     super::direct::verify_structured(&paths.root, paths.run_id.as_str(), attempt, &checkout)?;
-    let path = Path::new(&executable);
-    if path.canonicalize().map_err(error)? != path
-        || digest(&mut File::open(path).map_err(error)?)? != expected_digest
-    {
-        return Err(error("fixture executable differs from its recorded pin"));
-    }
+    let path = Path::new(&candidate.executable);
+    let verify_executable = || {
+        if path.canonicalize().map_err(error)? != path
+            || digest(&mut File::open(path).map_err(error)?)? != candidate.executable_digest
+        {
+            return Err(error("fixture executable differs from its recorded pin"));
+        }
+        Ok(())
+    };
+    verify_executable()?;
     let mut cmd = Command::new(path);
-    cmd.current_dir(checkout)
+    cmd.current_dir(&checkout)
         .env_clear()
         .env("PATH", "/usr/bin:/bin");
-    if let Some(home) = std::env::var_os("HOME") {
+    if pi::qualified(&candidate) {
+        // This is the single-threaded held-exec shim, not the owner process.
+        unsafe { libc::umask(0o077) };
+        let expected = pi::verify_session(paths, &checkout)?;
+        let mut probe = Command::new(path);
+        probe
+            .current_dir(&paths.root)
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("HOME", &paths.root)
+            .arg("--version");
+        pi::check_version(probe)?;
+        verify_executable()?;
+        cmd.env("HOME", &paths.root);
+        pi::configure(&mut cmd, paths, &expected);
+    } else if let Some(home) = std::env::var_os("HOME") {
         cmd.env("HOME", home);
     }
     Err(error(cmd.exec()))
@@ -465,6 +493,7 @@ struct Pipes {
     stderr: ChildStderr,
     frame: duplex::Frames,
     stderr_tail: duplex::StderrTail,
+    pi_session: Option<AttemptSession>,
 }
 
 impl Pipes {
@@ -475,6 +504,7 @@ impl Pipes {
             stderr: child.stderr.take().unwrap(),
             frame: duplex::Frames::default(),
             stderr_tail: duplex::StderrTail::default(),
+            pi_session: None,
         }
     }
 
@@ -504,10 +534,18 @@ impl Pipes {
         let mut closing_since = None;
         let mut last_progress = Instant::now();
         let mut writer = duplex::Writer::default();
+        let mut pi = self
+            .pi_session
+            .take()
+            .map(|session| pi::Adapter::start(session, &mut writer))
+            .transpose()?;
         let mut next_maintenance = Instant::now();
         loop {
             let s = snapshot()?;
             if s.cancelled {
+                if pi.as_ref().is_some_and(|p| !p.has_pending_command()) && !writer.writing() {
+                    self.abort_pi();
+                }
                 return Err(error("cancelled"));
             }
             let a = s.attempt()?;
@@ -552,6 +590,9 @@ impl Pipes {
                         return Err(error("cancelled while observing fixture"));
                     }
                     let a = s.attempt()?;
+                    if let Some(pi) = pi.as_mut() {
+                        return Self::incoming_pi(paths, w, &s, &mut writer, pi, bytes, checkout);
+                    }
                     if s.v2() && bytes.starts_with(b"{") {
                         return Self::incoming(paths, w, &s, &mut writer, bytes);
                     }
@@ -608,6 +649,12 @@ impl Pipes {
                         return Err(error("fixture exited with unresolved delivery"));
                     }
                 }
+                if let Some(pi) = pi.as_mut() {
+                    locked(paths, |paths, w, s| {
+                        current(&s, epoch, claim)?;
+                        Self::publish_pi(paths, w, &s, pi, true)
+                    })?;
+                }
                 return Ok(status);
             }
             // Waitpid and EOF are independently observable. Do not spend the
@@ -631,13 +678,25 @@ impl Pipes {
                 // slow child holds the only serialized writer in WouldBlock.
                 let progress = locked(paths, |paths, w, s| {
                     current(&s, epoch, claim)?;
-                    Self::next_write(paths, w, &s, &mut writer)
+                    if let Some(pi) = pi.as_mut() {
+                        Self::publish_pi(paths, w, &s, pi, false)?;
+                    }
+                    Self::next_write(paths, w, &s, &mut writer, pi.as_mut())
                 });
                 progress?;
                 let was_writing = writer.writing();
-                writer.tick(&mut self.input, Instant::now())?;
+                let write_only = writer.tick(&mut self.input, Instant::now())?;
                 if was_writing && !writer.writing() {
                     super::direct::crash_at("delivery-written");
+                }
+                if let Some(id) = write_only {
+                    locked(paths, |paths, w, s| {
+                        current(&s, epoch, claim)?;
+                        if s.fenced() {
+                            return Err(error("reply write raced with the fence"));
+                        }
+                        s.delivery(paths, w, Delivery::SentUnconfirmed { id })
+                    })?;
                 }
             }
             if drain != Drain::Progress {
@@ -651,6 +710,7 @@ impl Pipes {
         w: &taskfleet_core::LockedRun<'_>,
         s: &super::State,
         writer: &mut duplex::Writer,
+        pi: Option<&mut pi::Adapter>,
     ) -> Result<(), CliError> {
         let a = s.attempt()?;
         if s.fenced() {
@@ -667,13 +727,21 @@ impl Pipes {
                 "dialog expired; stopping the attempt without assuming approval",
             ));
         }
+        if pi
+            .as_ref()
+            .is_some_and(|p| p.queue_stranded() && !p.has_pending_command())
+        {
+            // Pi can accept a steer after the observed turn settles. Its
+            // receipt stays accepted, but no later prompt can consume it.
+            return Err(error("Pi retained native input after settlement"));
+        }
         if !s.can_deliver() || writer.writing() {
             return Ok(());
         }
         let queued = || {
-            s.ledger
-                .queued(&a.epoch)
-                .filter(|r| s.ledger.can_claim(r, now))
+            s.ledger.queued(&a.epoch).filter(|r| {
+                s.ledger.can_claim(r, now) && pi.as_ref().is_none_or(|p| p.can_encode(r.target))
+            })
         };
         // Control has its own queue quota and is selected before ordinary
         // input, even while the initial prompt is awaiting its receipt.
@@ -688,10 +756,27 @@ impl Pipes {
             Target::Reply { dialog } => Some(s.ledger.dialogs[&dialog].dialog.native),
             _ => None,
         };
-        let bytes = duplex::encode(native, r.target, dialog, &outbox::payload(paths, r)?)?;
+        let body = outbox::payload(paths, r)?;
+        let acknowledged = pi.is_none() || dialog.is_none();
+        let bytes = if let Some(pi) = pi {
+            let detail = match r.target {
+                Target::Reply { dialog } => {
+                    let pending = &s.ledger.dialogs[&dialog].dialog;
+                    Some((
+                        pending.native,
+                        pending.answer,
+                        outbox::dialog_detail(paths, dialog)?,
+                    ))
+                }
+                _ => None,
+            };
+            pi.encode(native, r.target, detail, &body)?
+        } else {
+            duplex::encode(native, r.target, dialog, &body)?
+        };
         s.delivery(paths, w, Delivery::Claim { id: r.id, native })?;
         super::direct::crash_at("delivery-claimed");
-        writer.install(r.id, native, bytes, Instant::now());
+        writer.install_frame(r.id, native, bytes, Instant::now(), acknowledged);
         Ok(())
     }
 
@@ -763,6 +848,208 @@ impl Pipes {
                     deadline,
                 };
                 outbox::pending_dialog(paths, w, s, dialog, detail.as_bytes())
+            }
+        }
+    }
+
+    fn incoming_pi(
+        paths: &RunPaths,
+        w: &taskfleet_core::LockedRun<'_>,
+        s: &super::State,
+        writer: &mut duplex::Writer,
+        pi: &mut pi::Adapter,
+        bytes: &[u8],
+        checkout: &str,
+    ) -> Result<(), CliError> {
+        let a = s.attempt()?;
+        let record = pi::decode(bytes)?;
+        if record["type"] == "response" {
+            let id = record["id"]
+                .as_str()
+                .and_then(|id| Uuid::parse_str(id).ok());
+            // A duplicate may not add authority, even after the writer's
+            // acknowledgement slot has been reclaimed.
+            if id.is_some()
+                && s.ledger.receipts.values().any(|r| {
+                    r.epoch == a.epoch
+                        && r.native == id
+                        && match r.phase {
+                            Phase::Accepted => record["success"] == true,
+                            Phase::Rejected => record["success"] == false,
+                            _ => false,
+                        }
+                })
+            {
+                return Ok(());
+            }
+        }
+        match pi.receive(&record, writer, s.ledger.began(&a.epoch))? {
+            pi::Incoming::None => (),
+            pi::Incoming::Bound(session) => {
+                if session != pi::verify_session(paths, checkout)? {
+                    return Err(error("Pi session changed during readiness"));
+                }
+                transition(
+                    paths,
+                    w,
+                    &a.epoch,
+                    AttemptChange::SessionBound {
+                        observation: observe(a)?,
+                        session,
+                    },
+                )?;
+            }
+            pi::Incoming::Ack {
+                id: native,
+                accepted,
+                clear_error,
+            } => {
+                let id = writer
+                    .ack(native, Instant::now())
+                    .ok_or_else(|| error("uncorrelated or late Pi acknowledgement"))?;
+                super::direct::crash_at("delivery-ack-received");
+                s.delivery(
+                    paths,
+                    w,
+                    Delivery::Ack {
+                        id,
+                        native,
+                        accepted,
+                    },
+                )?;
+                super::direct::crash_at("delivery-ack-committed");
+                if !accepted && s.ledger.receipts[&id].target == Target::Initial {
+                    return Err(error("Pi refused initial input"));
+                }
+                if clear_error {
+                    Self::pi_observe(paths, w, a, FixtureActivity::PiErrorCleared)?;
+                }
+            }
+            pi::Incoming::Dialog { dialog, detail } => {
+                if s.ledger
+                    .dialogs
+                    .values()
+                    .any(|d| d.epoch == a.epoch && d.dialog.native == dialog.native)
+                {
+                    return Err(error("duplicate Pi dialog identity"));
+                }
+                outbox::pending_dialog(paths, w, s, dialog, &detail)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn pi_observe(
+        paths: &RunPaths,
+        w: &taskfleet_core::LockedRun<'_>,
+        a: &StructuredAttempt,
+        activity: FixtureActivity,
+    ) -> Result<(), CliError> {
+        // Multiple observations from a single drain may share the same State
+        // snapshot. Mint each sequence from the latest projection under lock.
+        let node = taskfleet_core::read_node(paths, &a.epoch.node_id).map_err(error)?;
+        let a = node
+            .structured_attempt
+            .as_deref()
+            .filter(|current| current.epoch == a.epoch)
+            .ok_or_else(|| error("Pi observation epoch changed"))?;
+        transition(
+            paths,
+            w,
+            &a.epoch,
+            AttemptChange::Observed {
+                observation: observe(a)?,
+                activity,
+            },
+        )
+    }
+
+    fn publish_pi(
+        paths: &RunPaths,
+        w: &taskfleet_core::LockedRun<'_>,
+        s: &super::State,
+        pi: &mut pi::Adapter,
+        shutdown: bool,
+    ) -> Result<(), CliError> {
+        let a = s.attempt()?;
+        if s.fenced() || a.session.is_none() {
+            return Ok(());
+        }
+        let dialog_open = s
+            .ledger
+            .dialogs
+            .values()
+            .any(|d| d.epoch == a.epoch && s.ledger.active_dialog(d));
+        for activity in [pi.error_change(dialog_open), pi.usage_change(dialog_open)]
+            .into_iter()
+            .flatten()
+        {
+            Self::pi_observe(paths, w, a, activity)?;
+        }
+        if let Some((state, active_tool_count)) = pi.sample(Instant::now(), dialog_open, shutdown) {
+            use taskfleet_core::telemetry::{self, TelemetryUpdate};
+            let update = TelemetryUpdate {
+                schema_version: telemetry::TELEMETRY_SCHEMA_VERSION,
+                protocol_version: telemetry::TELEMETRY_PROTOCOL_VERSION,
+                run_id: a.epoch.run_id.clone(),
+                node_id: a.epoch.node_id.clone(),
+                attempt: a.epoch.attempt,
+                state,
+                active_tool_count,
+                tool_name: None,
+            };
+            // Advisory telemetry failure must not close a productive pipe.
+            let _ = telemetry::update_structured_telemetry(
+                paths,
+                &update,
+                w,
+                &a.epoch,
+                observe(a)?.invocation_id,
+            );
+        }
+        Ok(())
+    }
+
+    fn abort_pi(&mut self) {
+        // The cancellation event has already fenced all user input. Do not
+        // send abort unless the same pipe confirmed clearing the native queue;
+        // Pi may otherwise continue queued work. Neither ack proves tool exit.
+        let end = Instant::now() + Duration::from_millis(250);
+        let mut writer = duplex::Writer::default();
+        for command in ["clear_queue", "abort"] {
+            let id = Uuid::new_v4();
+            let Ok(bytes) = pi::frame(&json!({"type":command,"id":id})) else {
+                return;
+            };
+            writer.install(id, id, bytes, Instant::now());
+            let mut ack = false;
+            while Instant::now() < end && !ack {
+                if writer.tick(&mut self.input, Instant::now()).is_err() {
+                    return;
+                }
+                let drain = self.drain_frames(|bytes| {
+                    let record = pi::decode(bytes)?;
+                    if record["type"] == "response"
+                        && record["id"].as_str().and_then(|s| Uuid::parse_str(s).ok()) == Some(id)
+                    {
+                        if record["command"] != command
+                            || record["success"] != true
+                            || writer.ack(id, Instant::now()) != Some(id)
+                        {
+                            return Err(error("Pi did not confirm cancellation control"));
+                        }
+                        ack = true;
+                    }
+                    Ok(())
+                });
+                match drain {
+                    Ok(Drain::Progress) => (),
+                    Ok(Drain::Idle) => std::thread::sleep(TICK),
+                    _ => return,
+                }
+            }
+            if !ack {
+                return;
             }
         }
     }

@@ -76,6 +76,7 @@ pub(super) fn encode(
     let text = || std::str::from_utf8(body).map_err(|_| error("invalid private text body"));
     let value = match target {
         Target::Initial => json!({"id": native, "kind": "initial", "text": text()?}),
+        Target::FollowUp => return Err(error("fixture does not support follow-ups")),
         Target::Message => json!({"id": native, "kind": "message", "text": text()?}),
         Target::Reply { .. } => {
             let answer: serde_json::Value =
@@ -98,6 +99,7 @@ struct WriteFrame {
     deadline: Instant,
     offset: usize,
     bytes: Vec<u8>,
+    acknowledged: bool,
 }
 
 #[derive(Default)]
@@ -112,6 +114,17 @@ impl Writer {
     }
 
     pub(super) fn install(&mut self, id: Uuid, native: Uuid, bytes: Vec<u8>, now: Instant) {
+        self.install_frame(id, native, bytes, now, true);
+    }
+
+    pub(super) fn install_frame(
+        &mut self,
+        id: Uuid,
+        native: Uuid,
+        bytes: Vec<u8>,
+        now: Instant,
+        acknowledged: bool,
+    ) {
         assert!(self.pending.is_none());
         self.pending = Some(WriteFrame {
             id,
@@ -119,15 +132,21 @@ impl Writer {
             bytes,
             offset: 0,
             deadline: now + WRITE_LIMIT,
+            acknowledged,
         });
     }
 
-    pub(super) fn tick(&mut self, output: &mut impl Write, now: Instant) -> Result<(), CliError> {
+    // Return a write-only request once its entire frame was written (not accepted).
+    pub(super) fn tick(
+        &mut self,
+        output: &mut impl Write,
+        now: Instant,
+    ) -> Result<Option<Uuid>, CliError> {
         if self.awaiting.values().any(|(_, deadline)| now >= *deadline) {
             return Err(error("structured acknowledgement timed out"));
         }
         let Some(p) = self.pending.as_mut() else {
-            return Ok(());
+            return Ok(None);
         };
         if now >= p.deadline {
             return Err(error("structured pipe write timed out"));
@@ -141,15 +160,19 @@ impl Writer {
                     io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
                 ) =>
             {
-                return Ok(())
+                return Ok(None)
             }
             Err(_) => return Err(error("structured write failed")),
         }
         if p.offset == p.bytes.len() {
-            self.awaiting.insert(p.native, (p.id, now + ACK_LIMIT));
-            self.pending = None;
+            let p = self.pending.take().expect("completed frame");
+            if p.acknowledged {
+                self.awaiting.insert(p.native, (p.id, now + ACK_LIMIT));
+                return Ok(None);
+            }
+            return Ok(Some(p.id));
         }
-        Ok(())
+        Ok(None)
     }
 
     pub(super) fn ack(&mut self, native: Uuid, now: Instant) -> Option<Uuid> {

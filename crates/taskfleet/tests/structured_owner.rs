@@ -26,6 +26,7 @@ struct Fixture {
     manager: PathBuf,
     preflight: PathBuf,
     manager_log: PathBuf,
+    pi: bool,
 }
 
 impl Fixture {
@@ -101,6 +102,7 @@ with open(os.environ['FAKE_MANAGER_LOG'], 'a') as f:
             manager,
             preflight,
             manager_log,
+            pi: false,
         };
         common::create_private_dir_all(&this.root().join("runtime"));
         this
@@ -140,6 +142,9 @@ with open(os.environ['FAKE_MANAGER_LOG'], 'a') as f:
         }
         if no_hooks {
             cmd.arg("--no-hooks");
+        }
+        if self.pi {
+            cmd.arg("--pi-rpc-fixture");
         }
         let mut cmd = cmd
             .stdin(Stdio::piped())
@@ -336,12 +341,60 @@ fn birth(pid: u32) -> ProcessBirth {
 
 #[test]
 fn shim_requires_release_and_exact_registered_birth_in_a_published_tree() {
-    for behavior in ["eof", "unregistered", "cancelled", "registered"] {
-        let f = Fixture::new();
+    for behavior in [
+        "eof",
+        "unregistered",
+        "cancelled",
+        "registered",
+        "pi-pinned",
+        "pi-incompatible",
+    ] {
+        let mut f = Fixture::new();
+        f.pi = behavior.starts_with("pi-");
+        if f.pi {
+            let version = if behavior == "pi-pinned" {
+                "1.10.0"
+            } else {
+                "9.9.9"
+            };
+            exec_file(
+                &f.executable,
+                &format!(
+                    r"#!/usr/bin/python3
+import os, sys
+args = sys.argv[1:]
+if args == ['--version']:
+    assert os.getcwd() == os.environ['HOME']
+    print('{version}')
+    sys.exit(0)
+assert args[:3] == ['--mode', 'rpc', '--session']
+assert args[4:] == ['--provider', 'fixture', '--model', 'model', '--no-approve',
+    '--no-extensions', '--no-context-files', '--no-prompt-templates', '--no-skills',
+    '--no-themes', '--agent-dir', os.path.join(os.environ['HOME'], 'pi-rpc-config')]
+assert args[3] == os.path.join(os.environ['HOME'], 'pi-rpc-session.jsonl')
+assert 'TASKFLEET_HOME' not in os.environ and 'TMUX' not in os.environ
+open('.entered', 'w').close()
+"
+                ),
+            );
+        }
         let id = f.publish();
         let paths = f.paths(&id);
         let node = f.node(&id);
-        let entry = PathBuf::from(node.worktree_path.unwrap()).join(".entered");
+        let checkout = node.worktree_path.unwrap();
+        if f.pi {
+            use sha2::{Digest, Sha256};
+            let hash = Sha256::digest(format!("taskfleet-pi-session-v1\0{id}"));
+            let session_id = Uuid::from_bytes(hash[..16].try_into().unwrap());
+            let header =
+                serde_json::json!({"type":"session", "version":3, "id":session_id,"cwd":checkout});
+            common::write_private_file(
+                &paths.root.join("pi-rpc-session.jsonl"),
+                format!("{header}\n").as_bytes(),
+            );
+            common::create_private_dir_all(&paths.root.join("pi-rpc-config"));
+        }
+        let entry = PathBuf::from(checkout).join(".entered");
         let epoch = node.structured_attempt.unwrap().epoch;
         let unit = "fixture-held-exec.service".to_owned();
         let inv = Uuid::new_v4();
@@ -372,7 +425,7 @@ fn shim_requires_release_and_exact_registered_birth_in_a_published_tree() {
             .spawn()
             .unwrap();
         assert!(!entry.exists());
-        if matches!(behavior, "eof" | "cancelled" | "registered") {
+        if behavior != "unregistered" {
             transition(
                 &paths,
                 &epoch,
@@ -396,10 +449,13 @@ fn shim_requires_release_and_exact_registered_birth_in_a_published_tree() {
         let output = child.wait_with_output().unwrap();
         assert_eq!(
             output.status.success(),
-            behavior == "registered",
+            matches!(behavior, "registered" | "pi-pinned"),
             "{behavior}: {:?}",
             String::from_utf8_lossy(&output.stderr)
         );
-        assert_eq!(entry.exists(), behavior == "registered");
+        assert_eq!(
+            entry.exists(),
+            matches!(behavior, "registered" | "pi-pinned")
+        );
     }
 }

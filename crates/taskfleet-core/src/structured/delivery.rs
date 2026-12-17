@@ -19,6 +19,13 @@ pub const EVENT: &str = "attempt.delivery";
 /// Distinct from v1 so older schema-5 binaries cannot launch or reattach it.
 /// The older reducer rejects this event rather than dropping a safety field.
 pub const FIXTURE: &str = "owner-fixture-v2";
+/// Pi 1.10 RPC protocol fixture; not a production compatibility admission.
+pub const PI_RPC: &str = "pi-rpc-v1";
+
+/// Adapters that use the one-use delivery journal instead of the legacy fixture input.
+pub fn uses_outbox(revision: &str) -> bool {
+    matches!(revision, FIXTURE | PI_RPC)
+}
 /// Per-request private body limit; separate count limits bound total intake.
 pub const MAX_BODY: usize = 32 * 1024;
 /// When unresolved bodies become eligible for erasure (not resubmission).
@@ -34,6 +41,8 @@ pub enum Target {
     Initial,
     /// An ordinary message.
     Message,
+    /// Follow-up after current work, not a steer.
+    FollowUp,
     /// A control reply to a particular dialog.
     Reply {
         /// Taskfleet's opaque dialog identity.
@@ -68,6 +77,8 @@ pub enum Phase {
     Accepted,
     /// The peer definitively refused the request.
     Rejected,
+    /// The full reply was written to a protocol with no reply receipt.
+    SentUnconfirmed,
     /// May have been submitted; never reclaim.
     Uncertain,
     /// Cancelled before dispatch.
@@ -189,6 +200,11 @@ pub enum Fact {
         /// Native decision, not a successful outcome.
         accepted: bool,
     },
+    /// Confirm only a complete write of a native reply that has no acknowledgement.
+    SentUnconfirmed {
+        /// Taskfleet request ID.
+        id: Uuid,
+    },
     /// The write may have happened but receipt is unknown.
     Uncertain {
         /// Taskfleet request ID.
@@ -245,7 +261,10 @@ impl Ledger {
     pub fn active_dialog(&self, d: &PendingDialog) -> bool {
         !d.expired
             && d.reply.is_none_or(|id| {
-                !matches!(self.receipts[&id].phase, Phase::Accepted | Phase::Rejected)
+                !matches!(
+                    self.receipts[&id].phase,
+                    Phase::Accepted | Phase::Rejected | Phase::SentUnconfirmed
+                )
             })
     }
 
@@ -282,9 +301,9 @@ impl Ledger {
         }
         match target {
             Target::Initial => self.initial(epoch).is_none(),
-            Target::Message => {
+            Target::Message | Target::FollowUp => {
                 self.queued(epoch)
-                    .filter(|r| r.target == Target::Message)
+                    .filter(|r| matches!(r.target, Target::Message | Target::FollowUp))
                     .count()
                     < MAX_INPUTS
             }
@@ -308,7 +327,7 @@ impl Ledger {
                 .dialogs
                 .get(&dialog)
                 .is_some_and(|d| d.reply == Some(r.id) && !d.expired && now < d.dialog.deadline),
-            Target::Initial | Target::Message => {
+            Target::Initial | Target::Message | Target::FollowUp => {
                 (r.target == Target::Initial
                     || self
                         .initial(&r.epoch)
@@ -408,6 +427,13 @@ impl Ledger {
                     Phase::Rejected
                 };
                 r.body_available = false;
+            }
+            Fact::SentUnconfirmed { id } => {
+                let r = self.receipt(&epoch, id)?;
+                if r.phase != Phase::Sending || !matches!(r.target, Target::Reply { .. }) {
+                    return Err("unconfirmed reply has no in-flight write");
+                }
+                r.phase = Phase::SentUnconfirmed;
             }
             Fact::Uncertain { id } => {
                 let r = self.receipt(&epoch, id)?;

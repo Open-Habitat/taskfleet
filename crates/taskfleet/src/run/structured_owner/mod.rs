@@ -6,6 +6,7 @@ mod duplex;
 mod manager;
 mod outbox;
 mod owner;
+mod pi;
 
 use std::fs::File;
 use std::io::{self, Read};
@@ -43,6 +44,8 @@ pub(crate) enum Action {
         #[arg(long)]
         fixture: PathBuf,
         #[arg(long)]
+        pi_rpc_fixture: bool,
+        #[arg(long)]
         key: String,
         #[arg(long)]
         no_hooks: bool,
@@ -62,8 +65,10 @@ pub(crate) enum Action {
         run: String,
         #[arg(long)]
         key: String,
-        #[arg(long)]
+        #[arg(long, conflicts_with = "follow_up")]
         dialog: Option<Uuid>,
+        #[arg(long)]
+        follow_up: bool,
     },
     Receipt {
         run: String,
@@ -77,9 +82,10 @@ pub(crate) fn dispatch(action: Action) -> Result<(), CliError> {
             repo,
             source,
             fixture,
+            pi_rpc_fixture,
             key,
             no_hooks,
-        } => create(&repo, &source, &fixture, &key, no_hooks),
+        } => create(&repo, &source, &fixture, &key, no_hooks, pi_rpc_fixture),
         Action::Owner { run, generation } => owner::run(&exact(&run)?, generation),
         Action::HeldExec { run, generation } => owner::held_exec(&exact(&run)?, generation),
         Action::Cancel { run } => locked(&exact(&run)?, |paths, w, state| {
@@ -88,7 +94,12 @@ pub(crate) fn dispatch(action: Action) -> Result<(), CliError> {
             }
             Ok(())
         }),
-        Action::Post { run, key, dialog } => {
+        Action::Post {
+            run,
+            key,
+            dialog,
+            follow_up,
+        } => {
             let paths = exact(&run)?;
             fixture_opt_in(outbox::root(&paths))?;
             let mut bytes = vec![];
@@ -96,7 +107,14 @@ pub(crate) fn dispatch(action: Action) -> Result<(), CliError> {
                 .take((delivery::MAX_BODY + 1) as u64)
                 .read_to_end(&mut bytes)
                 .map_err(error)?;
-            let target = dialog.map_or(Target::Message, |dialog| Target::Reply { dialog });
+            let target = dialog.map_or(
+                if follow_up {
+                    Target::FollowUp
+                } else {
+                    Target::Message
+                },
+                |dialog| Target::Reply { dialog },
+            );
             let id = locked(&paths, |paths, w, state| {
                 outbox::queue(paths, w, &state, &key, target, &bytes)
             })?;
@@ -195,6 +213,7 @@ fn create(
     fixture: &Path,
     key: &str,
     no_hooks: bool,
+    pi_rpc_fixture: bool,
 ) -> Result<(), CliError> {
     let root = crate::home::root_dir()?;
     fixture_opt_in(&root)?;
@@ -228,12 +247,20 @@ fn create(
             "require a key and one newline-terminated fixture input frame (at most 4096 bytes)",
         ));
     }
+    if pi_rpc_fixture && !no_hooks {
+        return Err(error("Pi protocol fixtures require --no-hooks"));
+    }
+    let revision = if pi_rpc_fixture {
+        delivery::PI_RPC
+    } else {
+        delivery::FIXTURE
+    };
     let secret = outbox::create_secret(&root)?;
     let signature = outbox::mac(
         &secret,
         &(
             "fixture-create",
-            delivery::FIXTURE,
+            revision,
             executable,
             &executable_digest,
             no_hooks,
@@ -273,11 +300,9 @@ fn create(
                         )
                     )
                 };
-                if prior
-                    .structured_request
-                    .as_ref()
-                    .is_none_or(|value| value != &signature && value != &legacy())
-                {
+                if prior.structured_request.as_ref().is_none_or(|value| {
+                    value != &signature && (pi_rpc_fixture || value != &legacy())
+                }) {
                     return Err(error(
                         "idempotency key already used for a different operation",
                     ));
@@ -306,17 +331,21 @@ fn create(
             attempt: 0,
             generation: Uuid::new_v4(),
         };
-        let candidate = AttemptCandidate {
-            candidate_index: 0,
-            harness: delivery::FIXTURE.into(),
-            executable: executable.into(),
-            version: "2".into(),
-            executable_digest,
-            adapter_revision: delivery::FIXTURE.into(),
-            model: "fixture".into(),
-            settings_sources: vec![],
-            trust_policy: "fixture-only".into(),
-            capabilities: vec!["correlated-delivery".into(), "typed-dialog".into()],
+        let candidate = if pi_rpc_fixture {
+            pi::candidate(executable, executable_digest)
+        } else {
+            AttemptCandidate {
+                candidate_index: 0,
+                harness: delivery::FIXTURE.into(),
+                executable: executable.into(),
+                version: "2".into(),
+                executable_digest,
+                adapter_revision: delivery::FIXTURE.into(),
+                model: "fixture".into(),
+                settings_sources: vec![],
+                trust_policy: "fixture-only".into(),
+                capabilities: vec!["correlated-delivery".into(), "typed-dialog".into()],
+            }
         };
         RunLock::with_lock(&stage, |w| {
             let append = |kind, node, data| taskfleet_core::append_and_apply_unlocked(w, &stage, kind, node, None, data);
@@ -378,9 +407,10 @@ enum Dispatch {
 
 fn is_fixture(a: &StructuredAttempt) -> bool {
     let c = &a.candidate;
-    matches!(c.adapter_revision.as_str(), ADAPTER | delivery::FIXTURE)
-        && c.harness == c.adapter_revision
-        && c.trust_policy == "fixture-only"
+    pi::qualified(c)
+        || (matches!(c.adapter_revision.as_str(), ADAPTER | delivery::FIXTURE)
+            && c.harness == c.adapter_revision
+            && c.trust_policy == "fixture-only")
 }
 
 struct State {

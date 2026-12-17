@@ -64,6 +64,13 @@ fn reconnect_rejects_recycled_birth_wrong_invocation_and_partial_cursor() {
 }
 
 pub(super) fn fixture(v2: bool) -> (tempfile::TempDir, RunPaths, AttemptEpoch, AttemptClaim) {
+    fixture_with_candidate(v2, None)
+}
+
+pub(super) fn fixture_with_candidate(
+    v2: bool,
+    candidate: Option<taskfleet_core::structured::AttemptCandidate>,
+) -> (tempfile::TempDir, RunPaths, AttemptEpoch, AttemptClaim) {
     use super::super::{home_digest, node_id, ADAPTER, REQUEST};
     use taskfleet_core::structured::delivery::FIXTURE;
     let adapter = if v2 { FIXTURE } else { ADAPTER };
@@ -95,7 +102,12 @@ pub(super) fn fixture(v2: bool) -> (tempfile::TempDir, RunPaths, AttemptEpoch, A
     };
     let claim = fake_claim();
     let unit = manager::unit(&epoch);
-    let candidate = AttemptCandidate {
+    let input: &[u8] = if candidate.is_some() {
+        b"/private fixture payload\n"
+    } else {
+        b"private fixture payload\n"
+    };
+    let candidate = candidate.unwrap_or_else(|| AttemptCandidate {
         candidate_index: 0,
         harness: adapter.into(),
         executable: "/usr/bin/python3".into(),
@@ -106,7 +118,7 @@ pub(super) fn fixture(v2: bool) -> (tempfile::TempDir, RunPaths, AttemptEpoch, A
         settings_sources: vec![],
         trust_policy: "fixture-only".into(),
         capabilities: vec!["initial-frame".into()],
-    };
+    });
     RunLock::with_lock(&paths, |w| {
         taskfleet_core::append_and_apply_unlocked(w, &paths, "run.created", None, None, json!({"kind":"spinoff", "title":"fake child", "lifecycle":"autonomous", "transport":"structured"}))?;
         taskfleet_core::append_and_apply_unlocked(w, &paths, "node.created", Some(&epoch.node_id), None, json!({"kind":"spinoff", "worktree_path":checkout}))?;
@@ -116,7 +128,7 @@ pub(super) fn fixture(v2: bool) -> (tempfile::TempDir, RunPaths, AttemptEpoch, A
     let w = &lock.witness();
     transition(&paths, w, &epoch, AttemptChange::Prepared { candidate }).unwrap();
     if v2 {
-        outbox::stage(&paths, w, &epoch, false, b"private fixture payload\n").unwrap();
+        outbox::stage(&paths, w, &epoch, false, input).unwrap();
     }
     transition(
         &paths,

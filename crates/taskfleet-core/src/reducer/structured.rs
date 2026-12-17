@@ -154,8 +154,18 @@ fn advance(a: &mut StructuredAttempt, change: AttemptChange, exited: bool) -> bo
         {
             a.session = Some(session);
         }
-        AttemptChange::Observed { observation, .. }
-            if a.session.is_some() && !exited && observe(a, &observation) => {}
+        AttemptChange::Observed {
+            observation,
+            activity,
+        } if a.session.is_some()
+            && !exited
+            && (a.candidate.adapter_revision == delivery::PI_RPC
+                || matches!(
+                    activity,
+                    crate::structured::FixtureActivity::ToolStarted
+                        | crate::structured::FixtureActivity::ToolFinished
+                ))
+            && observe(a, &observation) => {}
         AttemptChange::Contained { invocation_id }
             if invocation_id == a.claim.as_ref().map(|claim| claim.invocation_id) =>
         {
@@ -231,7 +241,7 @@ pub(super) fn reduce_control(paths: &RunPaths, ev: &Event) -> Result<Vec<Project
                 && label(&cgroup) => {}
         AttemptControlFact::Authorize if may_send && !authorized => {}
         AttemptControlFact::Sending
-            if may_send && authorized && a.candidate.adapter_revision != delivery::FIXTURE => {}
+            if may_send && authorized && !delivery::uses_outbox(&a.candidate.adapter_revision) => {}
         AttemptControlFact::Cancelled if !cancelled => {}
         AttemptControlFact::TransportLost if !lost && a.child.is_some() => {}
         AttemptControlFact::ReconnectUnverified if !disconnected => {}
@@ -296,7 +306,7 @@ pub(super) fn reduce_delivery(paths: &RunPaths, ev: &Event) -> Result<Vec<Projec
     // Historical body expiry has no send authority, even after advancement.
     if !matches!(entry.fact, Fact::ExpireBody { .. }) {
         if a.epoch != entry.epoch
-            || a.candidate.adapter_revision != delivery::FIXTURE
+            || !delivery::uses_outbox(&a.candidate.adapter_revision)
             || entry.invocation_id != a.claim.as_ref().map(|c| c.invocation_id)
         {
             return Err(fail("stale delivery epoch or invocation"));
@@ -319,6 +329,8 @@ pub(super) fn reduce_delivery(paths: &RunPaths, ev: &Event) -> Result<Vec<Projec
             | Fact::Dialog { .. }
             | Fact::ExpireDialog { .. }
                 if ready => {}
+            Fact::SentUnconfirmed { .. }
+                if ready && a.candidate.adapter_revision == delivery::PI_RPC => {}
             Fact::Uncertain { .. } if !live => {}
             Fact::Withdraw { .. } => {}
             _ => return Err(fail("delivery is outside its authorization fence")),

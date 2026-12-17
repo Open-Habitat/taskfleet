@@ -212,6 +212,17 @@ pub enum FixtureActivity {
     ToolStarted,
     /// Fixture tool finished.
     ToolFinished,
+    /// Pi settled after an exhausted model error; no provider text retained.
+    PiModelError,
+    /// Pi settled after a quota or rate limit failure.
+    PiRateLimit,
+    /// Pi accepted a new model run or recovered from the error.
+    PiErrorCleared,
+    /// Cumulative observed final assistant token usage for this attempt.
+    PiUsage {
+        /// Observed total (missing message usage is not charged).
+        total_tokens: u64,
+    },
 }
 
 /// Reserved journal-only control facts for the internal owner path.
