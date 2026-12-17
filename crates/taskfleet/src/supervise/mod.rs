@@ -460,7 +460,7 @@ fn boot_supervisor(run_id: &str) -> Result<SupervisorBoot, CliError> {
         }
         #[cfg(target_os = "linux")]
         Some(m) if m.transport == taskfleet_core::structured::WorkerTransport::Structured => {
-            crate::run::structured_owner::verify_fixture(&paths)?;
+            crate::run::structured_owner::verify_fixture(&paths, &m)?;
         }
         Some(m) => crate::run::require_terminal_transport(&m)?,
     }

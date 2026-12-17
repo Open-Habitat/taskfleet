@@ -95,7 +95,7 @@ fn reopened_supervisor_reads_the_durable_cursor_without_dispatching_twice() {
         adapter_revision: ADAPTER.into(),
         model: "fake".into(),
         settings_sources: vec![],
-        trust_policy: "fixture".into(),
+        trust_policy: "fixture-only".into(),
         capabilities: vec!["initial-frame".into()],
     };
     RunLock::with_lock(&paths, |w| {

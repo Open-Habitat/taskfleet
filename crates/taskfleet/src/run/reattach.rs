@@ -88,7 +88,7 @@ pub fn spawn_supervisor(
     let run_id = if let Some(manifest) = &manifest {
         #[cfg(target_os = "linux")]
         if manifest.transport == taskfleet_core::structured::WorkerTransport::Structured {
-            super::structured_owner::verify_fixture(paths)?;
+            super::structured_owner::verify_fixture(paths, manifest)?;
         } else {
             super::require_terminal_transport(manifest)?;
         }

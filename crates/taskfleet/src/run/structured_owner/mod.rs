@@ -18,7 +18,7 @@ use taskfleet_core::structured::{
     AttemptCandidate, AttemptChange, AttemptControl, AttemptControlFact as Fact, AttemptEpoch,
     AttemptTransition, StructuredAttempt, WorkerTransport, ATTEMPT_CONTROL, ATTEMPT_TRANSITION,
 };
-use taskfleet_core::{LockedRun, Node, NodeId, RunId, RunLock, RunPaths};
+use taskfleet_core::{LockedRun, Manifest, Node, NodeId, RunId, RunLock, RunPaths};
 use uuid::Uuid;
 
 use super::{admission, direct, from_core, supervisor_spawn, writer_fence};
@@ -291,6 +291,11 @@ enum Dispatch {
     Claimed,
 }
 
+fn is_fixture(a: &StructuredAttempt) -> bool {
+    let c = &a.candidate;
+    c.adapter_revision == ADAPTER && c.harness == ADAPTER && c.trust_policy == "fixture-only"
+}
+
 struct State {
     node: Node,
     cgroup: Option<String>,
@@ -383,8 +388,7 @@ fn locked<T>(
             reconnect_unverified: false,
         };
         let a = state.attempt()?;
-        if a.epoch.state_home_digest != home_digest(root) || a.candidate.adapter_revision != ADAPTER
-        {
+        if a.epoch.state_home_digest != home_digest(root) || !is_fixture(a) {
             return Err(error("no qualified fixture attempt for this state home"));
         }
         let epoch = a.epoch.clone();
@@ -411,7 +415,18 @@ fn locked<T>(
     f(paths, &guard.witness(), state)
 }
 
-pub(crate) fn verify_fixture(paths: &RunPaths) -> Result<(), CliError> {
+pub(crate) fn verify_fixture(paths: &RunPaths, manifest: &Manifest) -> Result<(), CliError> {
+    // Older dormant structured records keep their read-only refusal. Check
+    // without replay or writing any owner/supervisor state for such records.
+    let known = RunLock::with_shared_lock(&paths.lock(), || {
+        Ok(taskfleet_core::read_node_opt(paths, &node_id())?
+            .and_then(|n| n.structured_attempt)
+            .is_some_and(|a| is_fixture(&a)))
+    })
+    .is_ok_and(|known| known);
+    if !known {
+        return super::require_terminal_transport(manifest);
+    }
     locked(paths, |_, _, _| Ok(()))
 }
 
