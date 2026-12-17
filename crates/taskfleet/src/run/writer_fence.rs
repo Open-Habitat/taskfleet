@@ -30,7 +30,7 @@ fn unavailable(why: impl std::fmt::Display) -> CliError {
         format!("caller writer fence unavailable: {why}; preserve the run and checkout"),
     )
 }
-fn open_at(dir: &File, name: &str, flags: i32, mode: u32) -> Result<File, CliError> {
+pub(super) fn open_at(dir: &File, name: &str, flags: i32, mode: u32) -> Result<File, CliError> {
     let name = CString::new(name).expect("constant lock filename");
     // SAFETY: the directory fd and NUL terminated name are valid for openat.
     let fd = unsafe {
@@ -73,7 +73,11 @@ pub(super) fn preflight(root: &Path) -> Result<(), CliError> {
     Ok(())
 }
 
-fn open_directory(path: &Path, private_count: usize, create: bool) -> Result<File, String> {
+pub(super) fn open_directory(
+    path: &Path,
+    private_count: usize,
+    create: bool,
+) -> Result<File, String> {
     let mut current = File::open("/").map_err(|e| e.to_string())?;
     if !path.is_absolute() {
         return Err("state root is not absolute".into());

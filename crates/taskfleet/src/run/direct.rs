@@ -16,7 +16,8 @@ use super::spawn::{self, AgentLauncher, LaunchFailure, LaunchGate, SpawnOutcome,
 use crate::error::CliError;
 use crate::git::repo::Git;
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(super) struct Plan {
     run_id: String,
     attempt: u32,
@@ -323,7 +324,37 @@ pub(super) fn materialize(
         Option<super::model_resolver::RouteEnvironment>,
     ) -> BuilderResult,
 ) -> Result<Materialized, LaunchFailure> {
-    let repo = req.cwd.unwrap_or_else(|| Path::new("."));
+    let (plan, preparation) = plan_checkout(
+        req.cwd.unwrap_or_else(|| Path::new(".")),
+        req.source_branch,
+        req.branch,
+        run_dir,
+        attempt,
+    )?;
+    let mut owned = DirectOutcome {
+        ledger: intent(run_dir, attempt),
+        plan,
+        pane: None,
+        worker: None,
+        delivery: "unsent",
+    };
+    match start(req, &mut owned, &preparation, resolver, selection, build) {
+        Ok((identity, handshake, launcher, model)) => {
+            let outcome = SpawnOutcome::from_direct(preparation.name, handshake, owned, identity);
+            Ok((outcome, launcher, model))
+        }
+        Err(LaunchFailure::Launch(e)) => Err(owned.failure(e).into()),
+        Err(e @ LaunchFailure::Model(_)) => Err(e),
+    }
+}
+
+fn plan_checkout(
+    repo: &Path,
+    source_branch: Option<&str>,
+    branch: &str,
+    run_dir: &Path,
+    attempt: u32,
+) -> Result<(Plan, Preparation), CliError> {
     let repo = PathBuf::from(git(repo, &["rev-parse", "--show-toplevel"])?);
     let repo = repo.canonicalize().map_err(|e| io_error(&repo, e))?;
     let main = Git::with_bin(crate::supervise::cleanup::git_bin())
@@ -340,7 +371,7 @@ pub(super) fn materialize(
         )
     })?;
     let parent = main.with_file_name(format!("{project}__worktrees"));
-    let handle = req.branch.replace('/', "-");
+    let handle = branch.replace('/', "-");
     let checkout = parent.join(&handle);
     if spawn::path_presence(&checkout) != Some(false) {
         return Err(CliError::user(
@@ -349,10 +380,9 @@ pub(super) fn materialize(
                 "checkout already exists or could not be checked: {}",
                 checkout.display()
             ),
-        )
-        .into());
+        ));
     }
-    let source = match req.source_branch {
+    let source = match source_branch {
         Some(source) => source.to_owned(),
         None => git(&repo, &["symbolic-ref", "HEAD"]).ok()
             .and_then(|reference| reference.strip_prefix("refs/heads/").map(str::to_owned))
@@ -396,32 +426,53 @@ pub(super) fn materialize(
         repo,
         source,
         base,
-        branch: req.branch.into(),
+        branch: branch.into(),
         checkout: text(&checkout)?.into(),
     };
     record(&ledger, &plan)?;
     crash_at("intent");
-    let mut owned = DirectOutcome {
+    Ok((
         plan,
-        ledger,
-        pane: None,
-        worker: None,
-        delivery: "unsent",
-    };
-    let preparation = Preparation {
-        setup,
-        main,
-        handle,
-        name,
-    };
-    match start(req, &mut owned, &preparation, resolver, selection, build) {
-        Ok((identity, handshake, launcher, model)) => {
-            let outcome = SpawnOutcome::from_direct(preparation.name, handshake, owned, identity);
-            Ok((outcome, launcher, model))
-        }
-        Err(LaunchFailure::Launch(e)) => Err(owned.failure(e).into()),
-        Err(e @ LaunchFailure::Model(_)) => Err(e),
+        Preparation {
+            setup,
+            main,
+            handle,
+            name,
+        },
+    ))
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn prepare_structured(
+    repo: &Path,
+    source: &str,
+    branch: &str,
+    dir: &Path,
+    no_hooks: bool,
+) -> Result<Plan, CliError> {
+    let (plan, preparation) = plan_checkout(repo, Some(source), branch, dir, 0)?;
+    prepare_checkout(&plan, &intent(dir, 0), &preparation, no_hooks)?;
+    Ok(plan)
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn verify_structured(
+    dir: &Path,
+    run_id: &str,
+    attempt: u32,
+    checkout: &str,
+) -> Result<(), CliError> {
+    let ledger = intent(dir, attempt);
+    let plan: Plan =
+        serde_json::from_slice(&std::fs::read(&ledger).map_err(|e| io_error(&ledger, e))?)
+            .map_err(|e| CliError::system("direct_record_failed", e.to_string()))?;
+    if plan.run_id != run_id || plan.attempt != attempt || plan.checkout != checkout {
+        return Err(CliError::system(
+            "direct_checkout_unverified",
+            "checkout does not match the journaled preparation",
+        ));
     }
+    verify(&plan)
 }
 
 struct Preparation {
@@ -455,42 +506,8 @@ fn start(
         .ledger
         .parent()
         .expect("direct launch intent has a parent");
+    prepare_checkout(plan, &owned.ledger, preparation, req.no_hooks)?;
     let checkout = Path::new(&plan.checkout);
-    real_directory(checkout.parent().expect("checkout has a parent"))?;
-    // `git worktree add` can adopt an empty directory; reject existing paths
-    // rather than adopt someone else's checkout or force-create a branch.
-    if spawn::path_presence(checkout) != Some(false) {
-        return Err(CliError::user(
-            "direct_checkout_exists",
-            format!("checkout path is no longer absent: {}", plan.checkout),
-        )
-        .into());
-    }
-    git(
-        &plan.repo,
-        &[
-            "worktree",
-            "add",
-            "--no-track",
-            "-b",
-            &plan.branch,
-            &plan.checkout,
-            &plan.base,
-        ],
-    )?;
-    crash_at("git");
-    verify(plan)?;
-    write_comparison_base(plan)?;
-    if !req.no_hooks {
-        preparation.setup.run(
-            plan,
-            &preparation.main,
-            &preparation.handle,
-            &owned.ledger.with_extension("setup.log"),
-        )?;
-        verify(plan)?;
-    }
-    crash_at("setup");
     let (model, route) = match resolver {
         Some(resolver) => {
             let approval = super::model_resolver::resolve(resolver, selection, checkout, None)
@@ -557,6 +574,49 @@ fn start(
         &handshake.start_identity,
     )?;
     Ok((identity, handshake, launcher, model))
+}
+
+fn prepare_checkout(
+    plan: &Plan,
+    ledger: &Path,
+    preparation: &Preparation,
+    no_hooks: bool,
+) -> Result<(), CliError> {
+    let checkout = Path::new(&plan.checkout);
+    real_directory(checkout.parent().expect("checkout has a parent"))?;
+    // `git worktree add` can adopt an empty directory. Never adopt one.
+    if spawn::path_presence(checkout) != Some(false) {
+        return Err(CliError::user(
+            "direct_checkout_exists",
+            format!("checkout path is no longer absent: {}", plan.checkout),
+        ));
+    }
+    git(
+        &plan.repo,
+        &[
+            "worktree",
+            "add",
+            "--no-track",
+            "-b",
+            &plan.branch,
+            &plan.checkout,
+            &plan.base,
+        ],
+    )?;
+    crash_at("git");
+    verify(plan)?;
+    write_comparison_base(plan)?;
+    if !no_hooks {
+        preparation.setup.run(
+            plan,
+            &preparation.main,
+            &preparation.handle,
+            &ledger.with_extension("setup.log"),
+        )?;
+        verify(plan)?;
+    }
+    crash_at("setup");
+    Ok(())
 }
 
 fn new_pane(

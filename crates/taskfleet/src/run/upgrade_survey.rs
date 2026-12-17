@@ -241,9 +241,26 @@ fn read_run(paths: &RunPaths, id: &str, deadline: Instant) -> Result<RunFacts, C
         .map_err(from_core)?
         .ok_or_else(|| unverifiable(format!("missing manifest for run {id}")))?;
     if !manifest.transport.is_terminal() {
-        // Step one has no manager probe. Neither terminal status nor absence of
-        // the terminal PIDs can establish quiescence for a structured owner.
-        return Err(unverifiable(format!("structured run {id}: manager invocation and teardown cannot yet be verified; preserve its state")));
+        // The fixture owner records containment but intentionally cannot settle
+        // or tear down a run. Do not admit a mixed-schema writer on the strength
+        // of a terminal PID probe (or even an isolated contained attempt).
+        let reason = match NodeId::parse_str("n-0001").ok().and_then(|node_id| {
+            read_node_opt(paths, &node_id)
+                .ok()
+                .flatten()?
+                .structured_attempt
+        }) {
+            Some(a) if a.contained => {
+                "contained, but no structured settlement or teardown authority"
+            }
+            Some(a) if a.claim.is_some() => "claimed invocation has not been verified contained",
+            Some(a) if a.unit.is_some() => "start requested without a verified claim",
+            Some(_) => "pending launch",
+            None => "missing or unreadable attempt evidence",
+        };
+        return Err(unverifiable(format!(
+            "structured run {id}: {reason}; preserve its state"
+        )));
     }
     let mut state_schemas = BTreeSet::from([manifest.schema_version]);
     // Terminal status alone is insufficient: merge recovery, live worker

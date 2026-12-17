@@ -277,7 +277,11 @@ pub fn run(args: Args<'_>) -> Result<(), CliError> {
         Some(k) => Some(require_nonempty(k, "idempotency-key")?),
         None => None,
     };
-    if kind == taskfleet_core::structured::ATTEMPT_TRANSITION {
+    if matches!(
+        kind,
+        taskfleet_core::structured::ATTEMPT_TRANSITION
+            | taskfleet_core::structured::ATTEMPT_CONTROL
+    ) {
         return Err(CliError::user(
             "kind_not_routable",
             "attempt transitions are internal and are not accepted via `event create`",

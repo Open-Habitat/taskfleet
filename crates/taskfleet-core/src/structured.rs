@@ -188,11 +188,66 @@ pub enum AttemptChange {
         /// Verified session identity.
         session: AttemptSession,
     },
+    /// Metadata-only activity from the internal fixture adapter.
+    Observed {
+        /// Owner observation identity.
+        observation: OwnerObservation,
+        /// Typed stand-in for a tool observation; no native frame bytes.
+        activity: FixtureActivity,
+    },
     /// Record verified containment from outside the attempt unit.
     Contained {
         /// Exact claimed invocation, or absent when no claim was recorded.
         invocation_id: Option<uuid::Uuid>,
     },
+}
+
+/// Typed observations emitted by the internal test adapter only.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum FixtureActivity {
+    /// Fixture tool started.
+    ToolStarted,
+    /// Fixture tool finished.
+    ToolFinished,
+}
+
+/// Reserved journal-only control facts for the internal owner path.
+pub const ATTEMPT_CONTROL: &str = "attempt.control";
+
+/// Invocation-scoped metadata, with no request contents or native frames.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AttemptControl {
+    /// Target generation.
+    pub epoch: AttemptEpoch,
+    /// Current invocation, absent only before claim.
+    pub invocation_id: Option<uuid::Uuid>,
+    /// Durable control fact.
+    pub fact: AttemptControlFact,
+}
+
+/// Supervisor and owner facts consumed from the log under the run lock.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "fact", rename_all = "kebab-case", deny_unknown_fields)]
+pub enum AttemptControlFact {
+    /// Verified cgroup v2 scope, persisted before there can be descendants.
+    Scope {
+        /// Exact kernel cgroup path.
+        cgroup: String,
+    },
+    /// The run supervisor proved readiness and authorized initial input.
+    Authorize,
+    /// The sole owner irrevocably claimed dispatch, before touching the pipe.
+    Sending,
+    /// Cancellation fence, serialized with dispatch claim.
+    Cancelled,
+    /// The byte stream cannot be recovered; never resend a dispatch claim.
+    TransportLost,
+    /// A bounded socket handshake failed; no stop or retry authority.
+    ReconnectUnverified,
+    /// Verified socket handshake recovered after a failure.
+    Reconnected,
 }
 
 /// Epoch metadata carried by a structured `worker.exited` event alongside its

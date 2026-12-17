@@ -1,0 +1,207 @@
+use std::os::unix::fs::DirBuilderExt;
+
+use taskfleet_core::structured::AttemptCandidate;
+use taskfleet_core::{RunId, RunLock};
+
+use super::*;
+
+fn private_dir() -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    dir
+}
+
+fn fake_claim() -> AttemptClaim {
+    AttemptClaim {
+        invocation_id: Uuid::new_v4(),
+        boot_id: manager::boot_id().unwrap(),
+        uid: uid(),
+        owner: manager::birth(std::process::id()).unwrap(),
+    }
+}
+
+#[test]
+fn reconnect_rejects_recycled_birth_wrong_invocation_and_partial_cursor() {
+    let dir = private_dir();
+    let path = dir.path().join("control.sock");
+    let listener = UnixListener::bind(&path).unwrap();
+    let generation = Uuid::new_v4();
+    let claim = fake_claim();
+    let mut frame = [0; HELLO_SIZE];
+    frame[..16].copy_from_slice(generation.as_bytes());
+    frame[16..32].copy_from_slice(claim.invocation_id.as_bytes());
+    frame[32..].copy_from_slice(&12_u64.to_be_bytes());
+    let check = |frame: &[u8], claim: &AttemptClaim, floor| {
+        std::thread::scope(|s| {
+            let worker = s.spawn(|| {
+                let (mut stream, _) = listener.accept().unwrap();
+                for chunk in frame.chunks(7) {
+                    if stream.write_all(chunk).is_err() {
+                        break;
+                    }
+                }
+            });
+            let result = read_hello(&path, generation, claim, floor);
+            worker.join().unwrap();
+            result
+        })
+    };
+    assert_eq!(check(&frame, &claim, 10).unwrap(), 12);
+    assert!(check(&frame, &claim, 13).is_err());
+    assert!(check(&frame[..32], &claim, 10).is_err());
+    let mut foreign = claim.clone();
+    foreign.invocation_id = Uuid::new_v4();
+    assert!(check(&frame, &foreign, 10).is_err());
+    let mut recycled = claim;
+    recycled.owner.start_ticks += 1;
+    assert!(check(&frame, &recycled, 10).is_err());
+}
+
+#[test]
+fn reopened_supervisor_reads_the_durable_cursor_without_dispatching_twice() {
+    use super::super::{authorize_reconnect, home_digest, node_id, ADAPTER, REQUEST};
+    let dir = private_dir();
+    let root = dir.path().canonicalize().unwrap();
+    let checkout = root.to_str().unwrap();
+    let run_id = RunId::parse_str(&taskfleet_core::new_run_id()).unwrap();
+    let paths =
+        RunPaths::from_validated(root.join("runs").join(run_id.as_str()), run_id.clone()).unwrap();
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&paths.root)
+        .unwrap();
+    std::fs::write(paths.root.join(REQUEST), b"private fixture payload\n").unwrap();
+    std::fs::set_permissions(
+        paths.root.join(REQUEST),
+        std::fs::Permissions::from_mode(0o600),
+    )
+    .unwrap();
+    let epoch = AttemptEpoch {
+        state_home_digest: home_digest(&root),
+        run_id,
+        node_id: node_id(),
+        attempt: 0,
+        generation: Uuid::new_v4(),
+    };
+    let claim = fake_claim();
+    let unit = manager::unit(&epoch);
+    let candidate = AttemptCandidate {
+        candidate_index: 0,
+        harness: ADAPTER.into(),
+        executable: "/usr/bin/python3".into(),
+        version: "fixture".into(),
+        executable_digest: "a".repeat(64),
+        adapter_revision: ADAPTER.into(),
+        model: "fake".into(),
+        settings_sources: vec![],
+        trust_policy: "fixture".into(),
+        capabilities: vec!["initial-frame".into()],
+    };
+    RunLock::with_lock(&paths, |w| {
+        taskfleet_core::append_and_apply_unlocked(w, &paths, "run.created", None, None, json!({"kind":"spinoff", "title":"fake child", "lifecycle":"autonomous", "transport":"structured"}))?;
+        taskfleet_core::append_and_apply_unlocked(w, &paths, "node.created", Some(&epoch.node_id), None, json!({"kind":"spinoff", "worktree_path":checkout}))?;
+        Ok(())
+    }).unwrap();
+    let lock = RunLock::acquire_existing(&paths.lock()).unwrap();
+    let w = &lock.witness();
+    transition(&paths, w, &epoch, AttemptChange::Prepared { candidate }).unwrap();
+    transition(
+        &paths,
+        w,
+        &epoch,
+        AttemptChange::LaunchRequested { unit: unit.clone() },
+    )
+    .unwrap();
+    transition(
+        &paths,
+        w,
+        &epoch,
+        AttemptChange::Claimed {
+            unit,
+            claim: claim.clone(),
+        },
+    )
+    .unwrap();
+    drop(lock);
+    let script = r"import os, select, time
+assert os.read(0, 1) == b'X'
+os.write(1, b'RE')
+os.write(1, b'ADY\n')
+if not select.select([0],[],[],5)[0]: raise SystemExit(4)
+assert os.read(0, 4096) == b'private fixture payload\n'
+os.write(1, b'TOOL_STARTED\n')
+until = time.monotonic() + 5
+while not os.path.exists('finish'):
+    if time.monotonic() >= until: raise SystemExit(5)
+    if select.select([0],[],[],0.02)[0]: raise SystemExit(6)
+if select.select([0],[],[],0)[0]: raise SystemExit(7)
+os.write(1, b'TOOL_FINISHED\n')";
+    let mut child = HeldChild(
+        Command::new("/usr/bin/python3")
+            .args(["-c", script])
+            .current_dir(&root)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    locked(&paths, |paths, w, s| {
+        s.control(
+            paths,
+            w,
+            Fact::Scope {
+                cgroup: "/fake.service".into(),
+            },
+        )?;
+        transition(
+            paths,
+            w,
+            &epoch,
+            AttemptChange::ChildRegistered {
+                observation: observe(s.attempt()?)?,
+                child: manager::birth(child.0.id())?,
+            },
+        )
+    })
+    .unwrap();
+    let path = root.join("worker.sock");
+    let listener = Listener {
+        socket: UnixListener::bind(&path).unwrap(),
+        path: path.clone(),
+    };
+    listener.socket.set_nonblocking(true).unwrap();
+    let mut pipes = Pipes::take(&mut child.0);
+    let await_seq = |seq| {
+        let until = Instant::now() + Duration::from_secs(5);
+        loop {
+            let a = locked(&paths, |_, _, s| Ok(s.attempt()?.clone())).unwrap();
+            if a.owner_seq >= seq {
+                break a;
+            }
+            assert!(Instant::now() < until, "no owner observation {seq}");
+            std::thread::sleep(TICK);
+        }
+    };
+    std::thread::scope(|threads| {
+        let owner = threads
+            .spawn(|| pipes.operate(&paths, &listener, &epoch, &claim, checkout, &mut child.0));
+        let ready = await_seq(2);
+        assert!(locked(&paths, |_, _, s| Ok(s.dispatch == Dispatch::Held)).unwrap());
+        let cursor = read_hello(&path, epoch.generation, &claim, ready.owner_seq).unwrap();
+        authorize_reconnect(&paths, &ready, cursor).unwrap();
+        let tool = await_seq(3);
+        // A new supervisor has no in-memory state. Its first reconnect
+        // discovers the missed tool observation and the existing send claim.
+        let cursor = read_hello(&path, epoch.generation, &claim, tool.owner_seq).unwrap();
+        assert_eq!(cursor, 3);
+        authorize_reconnect(&paths, &tool, cursor).unwrap();
+        std::fs::write(root.join("finish"), []).unwrap();
+        assert!(owner.join().unwrap().unwrap().success());
+    });
+    assert_eq!(await_seq(4).owner_seq, 4);
+    let log = std::fs::read_to_string(paths.events()).unwrap();
+    assert_eq!(log.matches("\"sending\"").count(), 1);
+    assert!(!log.contains("private fixture payload"));
+}

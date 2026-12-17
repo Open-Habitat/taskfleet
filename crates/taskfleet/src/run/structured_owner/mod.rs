@@ -1,0 +1,566 @@
+//! Internal, fixture-only structured path. A published attempt is never handed
+//! to the terminal watchdog. The run supervisor requests one unit and observes
+//! it; only the separately managed owner can touch the harness pipes.
+
+mod manager;
+mod owner;
+
+use std::fs::{File, Permissions};
+use std::io::{self, Read, Write};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use serde_json::json;
+use sha2::{Digest, Sha256};
+use taskfleet_core::structured::{
+    AttemptCandidate, AttemptChange, AttemptControl, AttemptControlFact as Fact, AttemptEpoch,
+    AttemptTransition, StructuredAttempt, WorkerTransport, ATTEMPT_CONTROL, ATTEMPT_TRANSITION,
+};
+use taskfleet_core::{LockedRun, Node, NodeId, RunId, RunLock, RunPaths};
+use uuid::Uuid;
+
+use super::{admission, direct, from_core, supervisor_spawn, writer_fence};
+use crate::error::CliError;
+use crate::idempotency::{self, CreatorLease, MaterializerLease, Reservation, ReservationRecord};
+
+const ADAPTER: &str = "owner-fixture-v1";
+const REQUEST: &str = "structured-initial";
+const MAX_INPUT: usize = 4096;
+const POLL: Duration = Duration::from_millis(100);
+
+#[derive(clap::Subcommand, Debug)]
+pub(crate) enum Action {
+    Create {
+        #[arg(long)]
+        repo: PathBuf,
+        #[arg(long)]
+        source: String,
+        #[arg(long)]
+        fixture: PathBuf,
+        #[arg(long)]
+        key: String,
+        #[arg(long)]
+        no_hooks: bool,
+    },
+    Owner {
+        run: String,
+        generation: Uuid,
+    },
+    HeldExec {
+        run: String,
+        generation: Uuid,
+    },
+    Cancel {
+        run: String,
+    },
+}
+
+pub(crate) fn dispatch(action: Action) -> Result<(), CliError> {
+    match action {
+        Action::Create {
+            repo,
+            source,
+            fixture,
+            key,
+            no_hooks,
+        } => create(&repo, &source, &fixture, &key, no_hooks),
+        Action::Owner { run, generation } => owner::run(&exact(&run)?, generation),
+        Action::HeldExec { run, generation } => owner::held_exec(&exact(&run)?, generation),
+        Action::Cancel { run } => locked(&exact(&run)?, |paths, w, state| {
+            if !state.cancelled && !state.attempt()?.contained {
+                state.control(paths, w, Fact::Cancelled)?;
+            }
+            Ok(())
+        }),
+    }
+}
+
+fn error(message: impl std::fmt::Display) -> CliError {
+    CliError::system("structured_owner_unverified", message.to_string())
+}
+
+fn node_id() -> NodeId {
+    NodeId::parse_str("n-0001").expect("internal single-node run")
+}
+
+fn exact(run: &str) -> Result<RunPaths, CliError> {
+    super::run_paths_exact(
+        &crate::home::root_dir()?,
+        &RunId::parse_str(run).map_err(error)?,
+    )
+}
+
+fn home_digest(home: &Path) -> String {
+    format!("{:x}", Sha256::digest(home.as_os_str().as_bytes()))
+}
+
+fn digest(file: &mut File) -> Result<String, CliError> {
+    let mut hash = Sha256::new();
+    io::copy(file, &mut hash).map_err(error)?;
+    Ok(format!("{:x}", hash.finalize()))
+}
+
+fn uid() -> u32 {
+    // SAFETY: geteuid has no preconditions.
+    unsafe { libc::geteuid() }
+}
+
+fn ensure_private_file(file: &File) -> Result<(), CliError> {
+    let m = file.metadata().map_err(error)?;
+    if !m.is_file() || m.uid() != uid() || m.mode() & 0o7777 != 0o600 || m.nlink() != 1 {
+        return Err(error("expected a private, same-user regular file"));
+    }
+    Ok(())
+}
+
+fn request(paths: &RunPaths) -> Result<Vec<u8>, CliError> {
+    let dir = writer_fence::open_directory(&paths.root, 3, false).map_err(error)?;
+    let file = writer_fence::open_at(&dir, REQUEST, libc::O_RDONLY | libc::O_NONBLOCK, 0)?;
+    ensure_private_file(&file)?;
+    let mut bytes = vec![];
+    file.take((MAX_INPUT + 1) as u64)
+        .read_to_end(&mut bytes)
+        .map_err(error)?;
+    if bytes.is_empty() || bytes.len() > MAX_INPUT || bytes.last() != Some(&b'\n') {
+        return Err(error("invalid fixture request size or framing"));
+    }
+    Ok(bytes)
+}
+
+fn create(
+    repo: &Path,
+    source: &str,
+    fixture: &Path,
+    key: &str,
+    no_hooks: bool,
+) -> Result<(), CliError> {
+    let root = crate::home::root_dir()?;
+    writer_fence::preflight(&root)?;
+    if root.canonicalize().map_err(error)? != root {
+        return Err(error("use a canonical state home"));
+    }
+    let keys = root.join(".structured-fixtures");
+    writer_fence::open_directory(&keys, 2, true).map_err(error)?;
+    let repo = repo.canonicalize().map_err(error)?;
+    let repo_text = repo
+        .to_str()
+        .ok_or_else(|| error("fixture repo path is not UTF-8"))?;
+    let fixture = fixture.canonicalize().map_err(error)?;
+    let executable = fixture
+        .to_str()
+        .ok_or_else(|| error("fixture executable path is not UTF-8"))?;
+    let executable_digest = digest(&mut File::open(&fixture).map_err(error)?)?;
+    let mut bytes = vec![];
+    io::stdin()
+        .take((MAX_INPUT + 1) as u64)
+        .read_to_end(&mut bytes)
+        .map_err(error)?;
+    if bytes.last() != Some(&b'\n')
+        || bytes.len() > MAX_INPUT
+        || bytes[..bytes.len() - 1].contains(&b'\n')
+        || key.trim().is_empty()
+    {
+        return Err(error(
+            "require a key and one newline-terminated fixture input frame (at most 4096 bytes)",
+        ));
+    }
+    let signature = format!(
+        "{:x}",
+        Sha256::digest(
+            serde_json::to_vec(&json!([
+                ADAPTER,
+                executable,
+                executable_digest,
+                no_hooks,
+                bytes
+            ]))
+            .map_err(error)?
+        )
+    );
+    let id = {
+        let _admission = admission::admit(&root)?;
+        let proposed = taskfleet_core::new_run_id();
+        let lease = MaterializerLease::acquire(&root, &proposed)?;
+        let mut reservation = ReservationRecord::new(
+            &proposed,
+            CreatorLease {
+                pid: std::process::id(),
+                pid_start_secs: crate::supervise::watchdog::pid_start_time(std::process::id()),
+                started_at: jiff::Timestamp::now(),
+                materializer_lease_path: Some(lease.path().display().to_string()),
+            },
+        );
+        reservation.structured_request = Some(signature.clone());
+        match idempotency::reserve_in(&keys, Some(repo_text), Some(source), key, &reservation)? {
+            Reservation::AlreadyReserved(prior) => {
+                if prior.structured_request.as_ref() != Some(&signature) {
+                    return Err(error(
+                        "idempotency key already used for a different operation",
+                    ));
+                }
+                let paths = exact(&prior.run_id)?;
+                if !paths.manifest().is_file() {
+                    return Err(error(format!("run {}: reserved but not published; preserve staging and inspect the direct preparation journal before any new invocation", prior.run_id)));
+                }
+                // A lost response is a lookup, not new launch authority.
+                println!("{}", json!({"run_id": prior.run_id, "phase": "published"}));
+                return Ok(());
+            }
+            Reservation::Reserved => (),
+        }
+        direct::crash_at("reservation");
+        let public = exact(&proposed)?;
+        let dir = root.join(".creating/runs").join(&proposed);
+        let stage_dir = writer_fence::open_directory(&dir, 4, true).map_err(error)?;
+        let stage = RunPaths::from_validated(&dir, public.run_id.clone()).map_err(from_core)?;
+        let mut file = writer_fence::open_at(
+            &stage_dir,
+            REQUEST,
+            libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL,
+            0o600,
+        )?;
+        file.set_permissions(Permissions::from_mode(0o600))
+            .map_err(error)?;
+        file.write_all(&bytes)
+            .and_then(|()| file.sync_all())
+            .map_err(error)?;
+        stage_dir.sync_all().map_err(error)?;
+        direct::crash_at("request");
+        let plan =
+            direct::prepare_structured(&repo, source, &format!("wt/{proposed}"), &dir, no_hooks)?;
+        let epoch = AttemptEpoch {
+            state_home_digest: home_digest(&root),
+            run_id: public.run_id.clone(),
+            node_id: node_id(),
+            attempt: 0,
+            generation: Uuid::new_v4(),
+        };
+        let candidate = AttemptCandidate {
+            candidate_index: 0,
+            harness: ADAPTER.into(),
+            executable: executable.into(),
+            version: "1".into(),
+            executable_digest,
+            adapter_revision: ADAPTER.into(),
+            model: "fixture".into(),
+            settings_sources: vec![],
+            trust_policy: "fixture-only".into(),
+            capabilities: vec!["initial-frame".into()],
+        };
+        RunLock::with_lock(&stage, |w| {
+            let append = |kind, node, data| taskfleet_core::append_and_apply_unlocked(w, &stage, kind, node, None, data);
+            append("run.created", None, json!({"kind":"spinoff", "title":"structured owner fixture", "lifecycle":"autonomous", "transport":"structured", "repo": repo, "source_branch":plan.source}))?;
+            direct::crash_at("manifest");
+            append("node.created", Some(&epoch.node_id), json!({"kind":"spinoff", "branch":plan.branch, "base_sha":plan.base, "worktree_path":plan.checkout}))?;
+            direct::crash_at("node");
+            append(ATTEMPT_TRANSITION, Some(&epoch.node_id), json!(AttemptTransition { epoch: epoch.clone(), change: AttemptChange::Prepared { candidate } }))?;
+            Ok(())
+        }).map_err(from_core)?;
+        direct::crash_at("prepared");
+        std::fs::rename(&dir, &public.root).map_err(error)?;
+        for path in [&dir, &public.root] {
+            File::open(path.parent().expect("run parent"))
+                .and_then(|f| f.sync_all())
+                .map_err(error)?;
+        }
+        direct::crash_at("published");
+        proposed
+    };
+    let paths = exact(&id)?;
+    let phase = match supervisor_spawn::spawn_for_run(&paths, &id) {
+        Ok(supervisor_spawn::SupervisorSpawn::Confirmed { .. }) => "supervisor-confirmed",
+        _ => "published",
+    };
+    println!("{}", json!({"run_id": id, "phase": phase}));
+    Ok(())
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Dispatch {
+    Held,
+    Authorized,
+    Claimed,
+}
+
+struct State {
+    node: Node,
+    cgroup: Option<String>,
+    dispatch: Dispatch,
+    cancelled: bool,
+    lost: bool,
+    reconnect_unverified: bool,
+}
+
+impl State {
+    fn attempt(&self) -> Result<&StructuredAttempt, CliError> {
+        self.node
+            .structured_attempt
+            .as_deref()
+            .ok_or_else(|| error("no prepared attempt"))
+    }
+
+    fn control(&self, paths: &RunPaths, w: &LockedRun<'_>, fact: Fact) -> Result<(), CliError> {
+        let a = self.attempt()?;
+        append(
+            paths,
+            w,
+            ATTEMPT_CONTROL,
+            json!(AttemptControl {
+                epoch: a.epoch.clone(),
+                invocation_id: a.claim.as_ref().map(|c| c.invocation_id),
+                fact,
+            }),
+        )
+    }
+}
+
+fn append(
+    paths: &RunPaths,
+    w: &LockedRun<'_>,
+    kind: &str,
+    data: serde_json::Value,
+) -> Result<(), CliError> {
+    taskfleet_core::append_and_apply_unlocked(w, paths, kind, Some(&node_id()), None, data)
+        .map(|_| ())
+        .map_err(from_core)
+}
+
+fn transition(
+    paths: &RunPaths,
+    w: &LockedRun<'_>,
+    epoch: &AttemptEpoch,
+    change: AttemptChange,
+) -> Result<(), CliError> {
+    append(
+        paths,
+        w,
+        ATTEMPT_TRANSITION,
+        json!(AttemptTransition {
+            epoch: epoch.clone(),
+            change
+        }),
+    )
+}
+
+fn locked<T>(
+    paths: &RunPaths,
+    f: impl FnOnce(&RunPaths, &LockedRun<'_>, State) -> Result<T, CliError>,
+) -> Result<T, CliError> {
+    writer_fence::open_directory(&paths.root, 3, false).map_err(error)?;
+    let root = paths
+        .root
+        .parent()
+        .and_then(Path::parent)
+        .ok_or_else(|| error("run has no state root"))?;
+    if paths.root != root.join("runs").join(paths.run_id.as_str()) {
+        return Err(error(
+            "attempt is not in the canonical published state home",
+        ));
+    }
+    let (guard, state) = {
+        let guard = RunLock::acquire_existing(&paths.lock()).map_err(from_core)?;
+        taskfleet_core::replay_unapplied_unlocked(&guard.witness(), paths).map_err(from_core)?;
+        let manifest = taskfleet_core::read_manifest(paths).map_err(from_core)?;
+        let node = taskfleet_core::read_node(paths, &node_id()).map_err(from_core)?;
+        if manifest.transport != WorkerTransport::Structured || manifest.status.is_terminal() {
+            return Err(error("not a live structured run"));
+        }
+        let mut state = State {
+            node,
+            cgroup: None,
+            dispatch: Dispatch::Held,
+            cancelled: false,
+            lost: false,
+            reconnect_unverified: false,
+        };
+        let a = state.attempt()?;
+        if a.epoch.state_home_digest != home_digest(root) || a.candidate.adapter_revision != ADAPTER
+        {
+            return Err(error("no qualified fixture attempt for this state home"));
+        }
+        let epoch = a.epoch.clone();
+        for ev in taskfleet_core::read_all_events(&paths.events()).map_err(from_core)? {
+            if ev.kind != ATTEMPT_CONTROL {
+                continue;
+            }
+            let control: AttemptControl = serde_json::from_value(ev.data).map_err(error)?;
+            if control.epoch != epoch {
+                continue;
+            }
+            match control.fact {
+                Fact::Scope { cgroup } => state.cgroup = Some(cgroup),
+                Fact::Authorize => state.dispatch = Dispatch::Authorized,
+                Fact::Sending => state.dispatch = Dispatch::Claimed,
+                Fact::Cancelled => state.cancelled = true,
+                Fact::TransportLost => state.lost = true,
+                Fact::ReconnectUnverified => state.reconnect_unverified = true,
+                Fact::Reconnected => state.reconnect_unverified = false,
+            }
+        }
+        (guard, state)
+    };
+    f(paths, &guard.witness(), state)
+}
+
+pub(crate) fn verify_fixture(paths: &RunPaths) -> Result<(), CliError> {
+    locked(paths, |_, _, _| Ok(()))
+}
+
+fn request_launch(paths: &RunPaths) -> Result<(), CliError> {
+    let root = crate::home::root_dir()?;
+    let _admission = admission::admit(&root)?;
+    let launch = locked(paths, |paths, w, state| {
+        let a = state.attempt()?;
+        if a.unit.is_some() || a.contained {
+            return Ok(None);
+        }
+        if state.cancelled {
+            transition(
+                paths,
+                w,
+                &a.epoch,
+                AttemptChange::Contained {
+                    invocation_id: None,
+                },
+            )?;
+            return Ok(None);
+        }
+        let unit = manager::unit(&a.epoch);
+        transition(
+            paths,
+            w,
+            &a.epoch,
+            AttemptChange::LaunchRequested { unit: unit.clone() },
+        )?;
+        Ok(Some((unit, a.epoch.clone())))
+    })?;
+    if let Some((unit, epoch)) = launch {
+        direct::crash_at("launch-intent");
+        // Intent without proof of a claim is ambiguous, including when the
+        // start client times out. Never issue StartTransientUnit twice.
+        manager::start(&root, &unit, &epoch)?;
+        direct::crash_at("unit-requested");
+    }
+    Ok(())
+}
+
+pub(crate) fn supervise(
+    paths: &RunPaths,
+    stop: impl Fn() -> bool,
+    limit: Option<u32>,
+) -> Result<(), CliError> {
+    if stop() {
+        return Ok(());
+    }
+    request_launch(paths)?;
+    let mut since = Instant::now();
+    for _ in 0..limit.unwrap_or(u32::MAX) {
+        if stop() || tick(paths, &mut since)? {
+            return Ok(());
+        }
+        std::thread::sleep(POLL);
+    }
+    Ok(())
+}
+
+fn tick(paths: &RunPaths, since: &mut Instant) -> Result<bool, CliError> {
+    let (a, cgroup, worker_exited, cancelled) = locked(paths, |_, _, s| {
+        Ok((
+            s.attempt()?.clone(),
+            s.cgroup,
+            s.node.worker_exit.is_some(),
+            s.cancelled,
+        ))
+    })?;
+    if a.contained {
+        return Ok(true);
+    }
+    let unit = manager::unit(&a.epoch);
+    if a.unit.as_ref() != Some(&unit) {
+        return Err(error("recorded unit is not the expected generation"));
+    }
+    let (Some(claim), Some(cgroup)) = (&a.claim, cgroup) else {
+        if since.elapsed() >= Duration::from_secs(3) {
+            record_reconnect_failure(paths, &a)?;
+        }
+        return Ok(false);
+    };
+    if let Ok(cursor) = owner::reconnect(&a) {
+        *since = Instant::now();
+        authorize_reconnect(paths, &a, cursor)?;
+    } else if manager::contained(&unit, claim, &cgroup) {
+        return locked(paths, |paths, w, s| {
+            let current = s.attempt()?;
+            if current.epoch != a.epoch || current.claim != a.claim || current.contained {
+                return Ok(false);
+            }
+            if current.child.is_some() && s.node.worker_exit.is_none() && !s.lost {
+                s.control(paths, w, Fact::TransportLost)?;
+            }
+            transition(
+                paths,
+                w,
+                &a.epoch,
+                AttemptChange::Contained {
+                    invocation_id: Some(claim.invocation_id),
+                },
+            )?;
+            Ok(true)
+        });
+    } else if since.elapsed() >= Duration::from_secs(3) {
+        record_reconnect_failure(paths, &a)?;
+        if cancelled && !worker_exited {
+            // Containment may finish between the query and pidfd acquisition.
+            // No fallback signal on a stale or unverifiable observation.
+            let _ = manager::stop_owner(&unit, claim, &cgroup);
+        }
+    }
+    Ok(false)
+}
+
+fn authorize_reconnect(
+    paths: &RunPaths,
+    observed: &StructuredAttempt,
+    cursor: u64,
+) -> Result<(), CliError> {
+    locked(paths, |paths, w, s| {
+        let current = s.attempt()?;
+        if current.epoch != observed.epoch || current.claim != observed.claim || current.contained {
+            return Ok(());
+        }
+        if current.owner_seq < cursor {
+            return Err(error(
+                "owner advertised a cursor not present in the journal",
+            ));
+        }
+        if s.reconnect_unverified {
+            s.control(paths, w, Fact::Reconnected)?;
+        }
+        if current.session.is_some()
+            && s.node.worker_exit.is_none()
+            && s.dispatch == Dispatch::Held
+            && !s.cancelled
+            && !s.lost
+        {
+            s.control(paths, w, Fact::Authorize)?;
+            direct::crash_at("authorized");
+        }
+        Ok(())
+    })
+}
+
+fn record_reconnect_failure(paths: &RunPaths, a: &StructuredAttempt) -> Result<(), CliError> {
+    locked(paths, |paths, w, s| {
+        let current = s.attempt()?;
+        if current.epoch == a.epoch
+            && current.claim == a.claim
+            && !current.contained
+            && !s.reconnect_unverified
+        {
+            s.control(paths, w, Fact::ReconnectUnverified)?;
+        }
+        Ok(())
+    })
+}

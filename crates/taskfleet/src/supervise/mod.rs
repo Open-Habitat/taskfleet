@@ -404,6 +404,8 @@ pub struct SuperviseArgs {
 /// boot success/failure down the readiness pipe at a single, clear seam before
 /// entering the loop.
 struct SupervisorBoot {
+    #[cfg(target_os = "linux")]
+    structured: bool,
     root: PathBuf,
     paths: RunPaths,
     pid_path: PathBuf,
@@ -423,7 +425,12 @@ fn boot_supervisor(run_id: &str) -> Result<SupervisorBoot, CliError> {
     // The supervised run id is always a full ULID; parse to the typed id and take
     // the exact path — the supervisor never fuzzy-resolves.
     let paths = run_paths_exact(root.as_path(), &parse_run_id(run_id)?)?;
-    match read_manifest_opt(&paths).map_err(from_core)? {
+    let manifest = read_manifest_opt(&paths).map_err(from_core)?;
+    #[cfg(target_os = "linux")]
+    let structured = manifest
+        .as_ref()
+        .is_some_and(|m| m.transport == taskfleet_core::structured::WorkerTransport::Structured);
+    match manifest {
         None => {
             return Err(CliError {
                 kind: ExitKind::User,
@@ -450,6 +457,10 @@ fn boot_supervisor(run_id: &str) -> Result<SupervisorBoot, CliError> {
                 ),
             )
             .with_invalid_value(run_id));
+        }
+        #[cfg(target_os = "linux")]
+        Some(m) if m.transport == taskfleet_core::structured::WorkerTransport::Structured => {
+            crate::run::structured_owner::verify_fixture(&paths)?;
         }
         Some(m) => crate::run::require_terminal_transport(&m)?,
     }
@@ -551,6 +562,8 @@ fn boot_supervisor(run_id: &str) -> Result<SupervisorBoot, CliError> {
     };
 
     Ok(SupervisorBoot {
+        #[cfg(target_os = "linux")]
+        structured,
         root,
         paths,
         pid_path,
@@ -593,6 +606,8 @@ pub fn dispatch(
         }
     };
     let SupervisorBoot {
+        #[cfg(target_os = "linux")]
+        structured,
         root,
         paths,
         pid_path,
@@ -630,6 +645,31 @@ pub fn dispatch(
         );
         finish_signal_exit(&run_id, our_pid, boot_signal);
     }
+    #[cfg(target_os = "linux")]
+    if structured {
+        readiness.ready(our_pid);
+        let stop = || SIGNAL_RECEIVED.load(Ordering::SeqCst) != 0;
+        let limit = if args.once { Some(1) } else { args.max_iter };
+        let result = crate::run::structured_owner::supervise(&paths, stop, limit);
+        let signal = SIGNAL_RECEIVED.load(Ordering::SeqCst);
+        let _ = append_and_apply_event(
+            &paths,
+            "supervisor.exited",
+            None,
+            None,
+            if signal == 0 {
+                json!({"pid": our_pid, "reason": "structured-owner-supervision-ended"})
+            } else {
+                json!({"pid": our_pid, "reason": "signal", "signal": term_signal_name(signal)})
+            },
+        );
+        pid_file::remove_if_owner(&pid_path, our_pid);
+        if signal != 0 {
+            finish_signal_exit(&run_id, our_pid, signal);
+        }
+        return result;
+    }
+
     // A keyed caller-owned retry must be able to distinguish a claimed PID
     // from a supervisor that actually finished boot when the create response
     // was lost. Persist the receipt before signalling readiness. Ordinary runs

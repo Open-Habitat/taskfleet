@@ -1,7 +1,8 @@
 use serde_json::{json, Value};
 use taskfleet_core::structured::{
-    AttemptCandidate, AttemptChange, AttemptClaim, AttemptEpoch, AttemptSession, AttemptTransition,
-    OwnerObservation, ProcessBirth, StructuredExit, WorkerTransport, ATTEMPT_TRANSITION,
+    AttemptCandidate, AttemptChange, AttemptClaim, AttemptControl, AttemptControlFact as Fact,
+    AttemptEpoch, AttemptSession, AttemptTransition, OwnerObservation, ProcessBirth,
+    StructuredExit, WorkerTransport, ATTEMPT_CONTROL, ATTEMPT_TRANSITION,
 };
 use taskfleet_core::{
     append_and_apply_unlocked, read_manifest, read_node, replay_unapplied_unlocked, NodeId,
@@ -372,6 +373,52 @@ fn conflicting_and_stale_mutations_do_not_enter_the_log() {
     assert!(n.worker_exit.is_none());
     assert_eq!(n.retry_attempts, 1);
     assert_eq!(n.structured_attempt.unwrap().epoch, next);
+}
+
+#[test]
+fn release_and_cancellation_are_ordered_and_replay_from_the_journal() {
+    for cancel_before_send in [true, false] {
+        let f = Fixture::new();
+        let invocation = Uuid::new_v4();
+        let row = |fact| {
+            json!(AttemptControl {
+                epoch: f.epoch.clone(),
+                invocation_id: Some(invocation),
+                fact
+            })
+        };
+        let check = |fact| f.check_crash_cuts(ATTEMPT_CONTROL, true, row(fact));
+        let reject = |fact| {
+            let before = std::fs::read(f.paths.events()).unwrap();
+            assert!(f.append(ATTEMPT_CONTROL, true, row(fact)).is_err());
+            assert_eq!(std::fs::read(f.paths.events()).unwrap(), before);
+        };
+        f.change(&f.epoch, prepared()).unwrap();
+        f.change(&f.epoch, requested()).unwrap();
+        f.change(&f.epoch, claim(invocation)).unwrap();
+        reject(Fact::Authorize);
+        check(Fact::Scope {
+            cgroup: "/example.service".into(),
+        });
+        f.change(&f.epoch, registered(observation(invocation, 1)))
+            .unwrap();
+        f.change(&f.epoch, bound(observation(invocation, 2)))
+            .unwrap();
+        reject(Fact::Sending);
+        check(Fact::Authorize);
+        reject(Fact::Authorize);
+        if !cancel_before_send {
+            check(Fact::Sending);
+        }
+        check(Fact::Cancelled);
+        reject(Fact::Sending);
+        check(Fact::TransportLost);
+        reject(Fact::TransportLost);
+        assert_eq!(
+            read_node(&f.paths, &f.node).unwrap().status,
+            Status::Pending
+        );
+    }
 }
 
 #[test]

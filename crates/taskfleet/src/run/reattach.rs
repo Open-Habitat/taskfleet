@@ -84,9 +84,24 @@ pub fn spawn_supervisor(
     // holding a per-run lock (both callers release read locks before entry).
     let root = crate::home::root_dir()?;
     let _admission = super::admission::admit(&root)?;
-    if let Some(manifest) = read_manifest_opt(paths).map_err(from_core)? {
-        super::require_terminal_transport(&manifest)?;
-    }
+    let manifest = read_manifest_opt(paths).map_err(from_core)?;
+    let run_id = if let Some(manifest) = &manifest {
+        #[cfg(target_os = "linux")]
+        if manifest.transport == taskfleet_core::structured::WorkerTransport::Structured {
+            super::structured_owner::verify_fixture(paths)?;
+        } else {
+            super::require_terminal_transport(manifest)?;
+        }
+        #[cfg(not(target_os = "linux"))]
+        super::require_terminal_transport(manifest)?;
+        if manifest.transport == taskfleet_core::structured::WorkerTransport::Structured {
+            paths.run_id.as_str()
+        } else {
+            run_id
+        }
+    } else {
+        run_id
+    };
     let pid_path = paths.supervisor_pid();
     if let Some((existing, start)) = pid_file::read_pid_record(&pid_path) {
         if pid_file::pid_live_with_identity(existing, &start) {

@@ -211,6 +211,9 @@ pub struct ReservationRecord {
     /// Immutable Git plan, persisted before the external effect.
     #[serde(default)]
     pub caller_plan: Option<Box<CallerPlan>>,
+    /// Request fingerprint in the separate internal structured-fixture namespace.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub structured_request: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -229,6 +232,7 @@ impl ReservationRecord {
             creator: Some(creator),
             stale_run_ids: Vec::new(),
             caller_plan: None,
+            structured_request: None,
         }
     }
 }
@@ -303,7 +307,7 @@ pub fn reserve(
     reserve_in(&root, repo, branch, key, record)
 }
 
-fn reserve_in(
+pub(crate) fn reserve_in(
     root: &Path,
     repo: Option<&str>,
     branch: Option<&str>,
@@ -456,6 +460,7 @@ fn read_record(path: &Path) -> Result<Option<ReservationRecord>, CliError> {
             creator: None,
             stale_run_ids: Vec::new(),
             caller_plan: None,
+            structured_request: None,
         }))
     }
 }

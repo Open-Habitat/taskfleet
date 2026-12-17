@@ -38,6 +38,8 @@ pub mod show;
 pub mod spawn;
 pub mod stalled;
 pub mod startup;
+#[cfg(target_os = "linux")]
+pub(crate) mod structured_owner;
 pub mod supervisor_readiness;
 pub mod supervisor_spawn;
 pub mod telemetry;

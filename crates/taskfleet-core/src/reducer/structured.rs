@@ -13,7 +13,15 @@ pub(super) fn guard_transport(paths: &RunPaths, ev: &Event) -> Result<()> {
     // two attempt producers below validate the exact epoch before folding.
     if matches!(
         ev.kind.as_str(),
-        "run.created" | "node.created" | ATTEMPT_TRANSITION | "worker.exited"
+        "run.created"
+            | "node.created"
+            | ATTEMPT_TRANSITION
+            | "worker.exited"
+            | "supervisor.started"
+            | "supervisor.exited"
+            | "supervisor.reattach-requested"
+            | "supervisor.reattached"
+            | crate::structured::ATTEMPT_CONTROL
     ) {
         return Ok(());
     }
@@ -144,6 +152,8 @@ fn advance(a: &mut StructuredAttempt, change: AttemptChange, exited: bool) -> bo
         {
             a.session = Some(session);
         }
+        AttemptChange::Observed { observation, .. }
+            if a.session.is_some() && !exited && observe(a, &observation) => {}
         AttemptChange::Contained { invocation_id }
             if invocation_id == a.claim.as_ref().map(|claim| claim.invocation_id) =>
         {
@@ -152,6 +162,84 @@ fn advance(a: &mut StructuredAttempt, change: AttemptChange, exited: bool) -> bo
         _ => return false,
     }
     true
+}
+
+// These facts remain in the journal. Keeping them out of schema-5 projections
+// also prevents a dormant schema-5 binary from erasing a release fence.
+pub(super) fn reduce_control(paths: &RunPaths, ev: &Event) -> Result<Vec<ProjectionOp>> {
+    use crate::structured::{AttemptControl, AttemptControlFact};
+    let path = paths.events();
+    let fail = |reason| corrupt(&path, ev, reason);
+    let id = require_envelope_node_id(&path, ev)?;
+    if !read_manifest_opt(paths)?
+        .is_some_and(|m| m.transport == WorkerTransport::Structured && !m.status.is_terminal())
+    {
+        return Err(fail("no live structured run"));
+    }
+    let control: AttemptControl =
+        serde_json::from_value(ev.data.clone()).map_err(|_| fail("invalid attempt control"))?;
+    let node = read_node_opt(paths, &id)?.ok_or_else(|| fail("no structured node"))?;
+    let a = node
+        .structured_attempt
+        .as_deref()
+        .filter(|a| a.epoch == control.epoch && !a.contained)
+        .ok_or_else(|| fail("stale attempt control"))?;
+    if control.invocation_id != a.claim.as_ref().map(|c| c.invocation_id) {
+        return Err(fail("attempt control has the wrong invocation"));
+    }
+    let mut scoped = false;
+    let mut authorized = false;
+    let mut sending = false;
+    let mut cancelled = false;
+    let mut lost = false;
+    let mut disconnected = false;
+    // During replay the event being validated (and possibly later rows) is
+    // already on disk. Only its strict prefix may decide this transition.
+    for prior in crate::read_all_events(&paths.checked_events()?)? {
+        if prior.seq >= ev.seq || prior.kind != crate::structured::ATTEMPT_CONTROL {
+            continue;
+        }
+        let prior: AttemptControl = serde_json::from_value(prior.data)
+            .map_err(|_| fail("invalid prior attempt control"))?;
+        if prior.epoch != control.epoch {
+            continue;
+        }
+        match prior.fact {
+            AttemptControlFact::Scope { .. } => scoped = true,
+            AttemptControlFact::Authorize => authorized = true,
+            AttemptControlFact::Sending => sending = true,
+            AttemptControlFact::Cancelled => cancelled = true,
+            AttemptControlFact::TransportLost => lost = true,
+            AttemptControlFact::ReconnectUnverified => disconnected = true,
+            AttemptControlFact::Reconnected => disconnected = false,
+        }
+    }
+    let may_send = scoped
+        && a.session.is_some()
+        && node.worker_exit.is_none()
+        && !cancelled
+        && !lost
+        && !sending;
+    match control.fact {
+        AttemptControlFact::Scope { cgroup }
+            if !scoped
+                && a.claim.is_some()
+                && a.child.is_none()
+                && cgroup.starts_with('/')
+                && label(&cgroup) => {}
+        AttemptControlFact::Authorize if may_send && !authorized => {}
+        AttemptControlFact::Sending if may_send && authorized => {}
+        AttemptControlFact::Cancelled if !cancelled => {}
+        AttemptControlFact::TransportLost if !lost && a.child.is_some() => {}
+        AttemptControlFact::ReconnectUnverified if !disconnected => {}
+        AttemptControlFact::Reconnected if disconnected => {}
+        _ => {
+            return Err(fail(
+                "attempt control lacks prerequisite evidence or repeats a committed fact",
+            ))
+        }
+    }
+    Ok(vec![])
 }
 
 pub(super) fn reduce_transition(paths: &RunPaths, ev: &Event) -> Result<Vec<ProjectionOp>> {
