@@ -13,6 +13,7 @@ mod caller_create;
 pub(crate) mod caller_discard;
 pub mod cancel;
 pub(crate) mod control_files;
+mod controls;
 pub mod create;
 mod direct;
 pub mod discard;
@@ -375,6 +376,8 @@ pub enum RunAction {
     /// from the same native session (Pi `--session`, Claude `--resume`) in the
     /// same worktree with the message as first input, closing the open round.
     /// Acceptance does not prove the message was read or acted on.
+    /// Structured workers require --idempotency-key and return a durable
+    /// request ID; use `run receipt` to inspect native delivery.
     Message {
         /// Run id, unambiguous prefix, or resident name (this repository).
         run_id: String,
@@ -388,6 +391,27 @@ pub enum RunAction {
         /// reported its round but is still stopping.
         #[arg(long, value_parser = wait::parse_duration, default_value = "2m")]
         wait_exit: Duration,
+        /// Structured only: stable logical request key; reuse only for the same input.
+        #[arg(long)]
+        idempotency_key: Option<String>,
+        /// Structured only: queue after active work instead of steering it.
+        #[arg(long, requires = "idempotency_key")]
+        follow_up: bool,
+    },
+    /// Inspect a structured request by ID without sending input again.
+    Receipt { run: String, request_id: uuid::Uuid },
+    /// Read private details of an open native dialog; do not log the output.
+    Dialog { run: String, dialog_id: uuid::Uuid },
+    /// Reply to one native dialog with a typed JSON value from stdin or a private file.
+    Reply {
+        run: String,
+        dialog_id: uuid::Uuid,
+        /// Stable key for this reply; a different key cannot answer a closed dialog.
+        #[arg(long)]
+        idempotency_key: String,
+        /// Owner-only JSON file (0600 in a 0700 directory); otherwise read stdin.
+        #[arg(long)]
+        body_file: Option<PathBuf>,
     },
     /// Land a resident worker's committed rounds (ADR 0003): rebase its branch
     /// onto the source tip and fast-forward the source, recorded and
@@ -651,11 +675,12 @@ pub enum RunAction {
         /// ended in an error or rate limit, `turn_error`, or a live worker with no
         /// transcript progress for the interval, `no_progress`). Default wait still
         /// wakes for attention, and at once for an open `node ask` question
-        /// (`asked: true`, `open_ask`): answer it with `run answer`.
+        /// (`asked: true`, `open_ask`): answer it with `run answer`. A structured
+        /// `pending_dialog` also wakes a default wait; inspect it with `run dialog`.
         #[arg(long)]
         terminal: bool,
-        /// Exit `3` if the condition is met but a settled run was
-        /// `failed`/`cancelled` (default: exit `0` for any terminal state).
+        /// Exit `3` for failure or error attention (including a final turn error
+        /// or structured transport failure), not for a question or native dialog.
         #[arg(long)]
         fail_on_error: bool,
         /// Emit one JSONL line per run state-transition to stderr for live UIs.
@@ -1001,15 +1026,48 @@ pub fn dispatch(action: RunAction, spec: &OutputSpec, warnings: &[String]) -> Re
             text,
             body_file,
             wait_exit,
-        } => message::run(
-            &run_id,
-            &node,
-            text.as_deref(),
-            body_file.as_deref(),
+            idempotency_key,
+            follow_up,
+        } => message::run(message::Args {
+            run_id: &run_id,
+            node: &node,
+            text: text.as_deref(),
+            body_file: body_file.as_deref(),
             wait_exit,
+            idempotency_key: idempotency_key.as_deref(),
+            follow_up,
+            spec,
+            warnings,
+        }),
+        #[cfg(target_os = "linux")]
+        RunAction::Receipt { run, request_id } => {
+            structured_owner::parent::receipt(&run, request_id, spec, warnings)
+        }
+        #[cfg(target_os = "linux")]
+        RunAction::Dialog { run, dialog_id } => {
+            structured_owner::parent::dialog(&run, dialog_id, spec, warnings)
+        }
+        #[cfg(target_os = "linux")]
+        RunAction::Reply {
+            run,
+            dialog_id,
+            idempotency_key,
+            body_file,
+        } => structured_owner::parent::reply(
+            &run,
+            dialog_id,
+            &idempotency_key,
+            body_file.as_deref(),
             spec,
             warnings,
         ),
+        #[cfg(not(target_os = "linux"))]
+        RunAction::Receipt { .. } | RunAction::Dialog { .. } | RunAction::Reply { .. } => {
+            Err(CliError::user(
+                "structured_controls_unsupported",
+                "structured controls require Linux",
+            ))
+        }
         RunAction::Land {
             run,
             node,

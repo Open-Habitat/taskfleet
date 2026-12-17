@@ -50,10 +50,16 @@ work and submits a terminal `success: false` report with the decision in
 can decide and respawn with that answer and the preserved branch in the new
 brief.
 
-`run message` delivers only to live Taskfleet-launched Pi workers with the
-acknowledged message adapter, and to named residents between rounds; it is not
-how questions are answered, and an accepted message is not proof it was read or
-acted on. `node.awaiting_input` remains the signal for a prompt that waits at
+On terminal transport, `run message` delivers to live Taskfleet-launched Pi
+workers with the message adapter, and to named residents between rounds. On
+structured transport, send with `run message --idempotency-key <stable-key>`
+and inspect uncertain or delayed delivery with `run receipt <run-id> <request-id>`;
+do not repost under a new key just because an acknowledgement was lost.
+An accepted message is not proof it was read or acted on. For a structured
+`pending_dialog`, inspect it privately with `run dialog <run-id> <dialog-id>`
+and pipe the typed JSON answer to `run reply <run-id> <dialog-id>
+--idempotency-key <stable-key>`. This is not `node ask`; use `run answer` for
+an `open_ask`. `node.awaiting_input` remains the signal for a prompt that waits at
 the worker itself (such as a Claude permission prompt): `run wait` reports it
 after a three-minute grace, and `node.input_resolved` only clears it. Neither
 carries an answer back.

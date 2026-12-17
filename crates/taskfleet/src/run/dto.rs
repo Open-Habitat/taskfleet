@@ -415,6 +415,8 @@ pub struct RunSummary {
     /// terminal.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub open_ask: Option<crate::run::ask::OpenAskView>,
+    #[serde(flatten, skip_serializing_if = "Option::is_none")]
+    pub(super) controls: Option<super::controls::ControlView>,
     /// How the default node's most recent question ended. Omitted before the
     /// first one closes.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -628,6 +630,7 @@ impl From<&Manifest> for RunSummary {
             turn_error_detail: None,
             awaiting_input_detail: None,
             open_ask: None,
+            controls: None,
             last_ask: None,
             resident: None,
             cancel_reason: m.cancel_reason.clone(),

@@ -62,6 +62,9 @@ fn id_valid(value: &str, prefix: char) -> bool {
 }
 
 pub(crate) fn discover(paths: &RunPaths, manifest: &Manifest, nodes: &[Node]) -> Attachment {
+    if !manifest.transport.is_terminal() {
+        return Attachment::unavailable("structured-transport-no-display");
+    }
     if manifest.node_count != 1 || nodes.len() != 1 {
         return Attachment::unavailable("no-unique-node-display");
     }

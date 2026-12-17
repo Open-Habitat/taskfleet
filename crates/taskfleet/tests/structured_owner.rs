@@ -8,10 +8,12 @@ use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
-use serde_json::Value;
+use serde_json::{json, Value};
 use taskfleet_core::structured::{
-    AttemptChange, AttemptClaim, AttemptEpoch, AttemptTransition, OwnerObservation, ProcessBirth,
-    ATTEMPT_TRANSITION,
+    delivery::{self, Answer, Dialog, Fact as Delivery},
+    AttemptChange, AttemptClaim, AttemptControl, AttemptControlFact, AttemptEpoch, AttemptSession,
+    AttemptTransition, FixtureActivity, OwnerObservation, ProcessBirth, StructuredExit,
+    ATTEMPT_CONTROL, ATTEMPT_TRANSITION,
 };
 use taskfleet_core::{NodeId, RunPaths};
 use uuid::Uuid;
@@ -323,6 +325,534 @@ fn transition(paths: &RunPaths, epoch: &AttemptEpoch, change: AttemptChange) {
         .unwrap(),
     )
     .unwrap();
+}
+
+struct ReadyPi {
+    f: Fixture,
+    id: String,
+    paths: RunPaths,
+    epoch: AttemptEpoch,
+    invocation: Uuid,
+    session: AttemptSession,
+    checkout: String,
+}
+
+impl ReadyPi {
+    fn new() -> Self {
+        let mut f = Fixture::new();
+        f.pi = true;
+        let id = f.publish();
+        let paths = f.paths(&id);
+        let node = f.node(&id);
+        let checkout = node.worktree_path.unwrap();
+        let epoch = node.structured_attempt.unwrap().epoch;
+        let invocation = Uuid::new_v4();
+        let unit = "fixture-control.service".to_owned();
+        let file = paths.root.join("pi-rpc-session.jsonl");
+        let session = AttemptSession {
+            session_id: Uuid::new_v4().to_string(),
+            resume_handle: file.display().to_string(),
+        };
+        let header =
+            json!({"type":"session", "version":3, "id":session.session_id, "cwd":checkout});
+        common::write_private_file(&file, format!("{header}\n").as_bytes());
+        // No real process: exercise control ingestion against an applied journal
+        // prefix. The duplex Pi unit test drives real framing and active steering.
+        common::write_private_file(&paths.supervisor_pid(), b"unreadable synthetic identity\n");
+        let this = Self {
+            f,
+            id,
+            paths,
+            epoch,
+            invocation,
+            session,
+            checkout,
+        };
+        transition(
+            &this.paths,
+            &this.epoch,
+            AttemptChange::LaunchRequested { unit: unit.clone() },
+        );
+        transition(
+            &this.paths,
+            &this.epoch,
+            AttemptChange::Claimed {
+                unit,
+                claim: AttemptClaim {
+                    invocation_id: invocation,
+                    boot_id: Uuid::new_v4(),
+                    uid: unsafe { libc::geteuid() },
+                    owner: birth(std::process::id()),
+                },
+            },
+        );
+        this.control(AttemptControlFact::Scope {
+            cgroup: "/synthetic".into(),
+        });
+        transition(
+            &this.paths,
+            &this.epoch,
+            AttemptChange::ChildRegistered {
+                observation: this.observation(1),
+                child: ProcessBirth {
+                    pid: 1,
+                    start_ticks: 2,
+                },
+            },
+        );
+        transition(
+            &this.paths,
+            &this.epoch,
+            AttemptChange::SessionBound {
+                observation: this.observation(2),
+                session: this.session.clone(),
+            },
+        );
+        this.control(AttemptControlFact::Authorize);
+        let request = taskfleet_core::read_all_events(&this.paths.events())
+            .unwrap()
+            .into_iter()
+            .find(|e| e.kind == delivery::EVENT)
+            .unwrap();
+        let initial = uuid(request.data["fact"]["request"]["id"].clone());
+        let native = Uuid::new_v4();
+        this.delivery(Delivery::Claim {
+            id: initial,
+            native,
+        });
+        this.delivery(Delivery::Ack {
+            id: initial,
+            native,
+            accepted: true,
+        });
+        this
+    }
+
+    fn observation(&self, seq: u64) -> OwnerObservation {
+        OwnerObservation {
+            seq,
+            invocation_id: self.invocation,
+        }
+    }
+
+    fn event(&self, kind: &str, data: Value) {
+        taskfleet_core::append_and_apply_event(
+            &self.paths,
+            kind,
+            Some(&self.epoch.node_id),
+            None,
+            data,
+        )
+        .unwrap();
+    }
+
+    fn delivery(&self, fact: Delivery) {
+        self.event(
+            delivery::EVENT,
+            json!(delivery::Entry {
+                epoch: self.epoch.clone(),
+                invocation_id: Some(self.invocation),
+                fact
+            }),
+        );
+    }
+
+    fn control(&self, fact: AttemptControlFact) {
+        self.event(
+            ATTEMPT_CONTROL,
+            json!(AttemptControl {
+                epoch: self.epoch.clone(),
+                invocation_id: Some(self.invocation),
+                fact
+            }),
+        );
+    }
+
+    fn dialog(&self, answer: Answer, deadline: jiff::Timestamp) -> Uuid {
+        let id = Uuid::new_v4();
+        let native = Uuid::new_v4();
+        common::write_private_file(&self.paths.root.join("structured-bodies").join(format!("d-{id}")),
+            br#"{"title":"dialog-secret-canary","options":["allow","deny"],"id":"native-id-canary"}"#);
+        self.delivery(Delivery::Dialog {
+            dialog: Dialog {
+                id,
+                native,
+                answer,
+                deadline,
+            },
+        });
+        id
+    }
+
+    fn run(&self, verb: &str, args: &[&str]) -> Output {
+        self.f
+            .cmd()
+            .args(["run", verb, &self.id, "--json"])
+            .args(args)
+            .output()
+            .unwrap()
+    }
+
+    fn message(&self, key: &str, bytes: &str, extra: &[&str]) -> Output {
+        self.run(
+            "message",
+            &[&["--idempotency-key", key], extra, &["--", bytes]].concat(),
+        )
+    }
+
+    fn reply(&self, id: Uuid, key: &str, bytes: &[u8]) -> Output {
+        let mut child = self
+            .f
+            .cmd()
+            .args([
+                "run",
+                "reply",
+                &self.id,
+                &id.to_string(),
+                "--idempotency-key",
+                key,
+                "--json",
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child.stdin.take().unwrap().write_all(bytes).unwrap();
+        child.wait_with_output().unwrap()
+    }
+
+    fn wait(&self, terminal: bool, code: i32) -> Value {
+        let mut args = vec!["--fail-on-error", "--timeout", "150ms"];
+        if terminal {
+            args.push("--terminal");
+        }
+        let output = self.run("wait", &args);
+        assert_eq!(
+            output.status.code(),
+            Some(code),
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        serde_json::from_slice::<Value>(&output.stdout).unwrap()["data"]["runs"][0].clone()
+    }
+
+    fn list(&self) -> Value {
+        data(
+            self.f
+                .cmd()
+                .args(["run", "list", "--json"])
+                .output()
+                .unwrap(),
+        )["runs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["run_id"] == self.id)
+            .unwrap()
+            .clone()
+    }
+}
+
+fn uuid(value: Value) -> Uuid {
+    serde_json::from_value(value).unwrap()
+}
+
+fn data(output: Output) -> Value {
+    serde_json::from_slice::<Value>(&checked(output).stdout).unwrap()["data"].clone()
+}
+
+fn reject(output: Output, code: &str) {
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let error = serde_json::from_slice::<Value>(&output.stderr).unwrap();
+    assert_eq!(error["error"]["code"], code, "{error}");
+}
+
+#[test]
+fn parent_controls_keep_request_ids_and_private_typed_answers() {
+    let p = ReadyPi::new();
+    reject(p.run("message", &["hello"]), "delivery_key_required");
+    reject(
+        p.message("too-big", &"x".repeat(32 * 1024 + 1), &[]),
+        "invalid_message",
+    );
+    let steer = data(p.message("steer", &"x".repeat(32 * 1024), &[]));
+    let steer_id = uuid(steer["request_id"].clone());
+    assert_eq!(steer["message_id"], steer["request_id"]);
+    assert_eq!(steer["read_or_acted"], "unconfirmed");
+    assert_eq!(steer["delivery"], "unsent");
+    reject(p.message("steer", "changed", &[]), "delivery_key_conflict");
+    let native = Uuid::new_v4();
+    p.delivery(Delivery::Claim {
+        id: steer_id,
+        native,
+    });
+    p.delivery(Delivery::Ack {
+        id: steer_id,
+        native,
+        accepted: false,
+    });
+    assert_eq!(
+        data(p.message("steer", &"x".repeat(32 * 1024), &[]))["delivery"],
+        "rejected"
+    );
+
+    let dialog = p.dialog(
+        Answer::Confirm,
+        jiff::Timestamp::now()
+            .checked_add(std::time::Duration::from_secs(60))
+            .unwrap(),
+    );
+    let detail = data(p.run("dialog", &[&dialog.to_string()]));
+    assert_eq!(detail["detail"]["title"], "dialog-secret-canary");
+    assert!(detail["detail"].get("id").is_none());
+    let forbidden = p.f.root().join("detail.json");
+    reject(
+        p.f.cmd()
+            .args([
+                "run",
+                "dialog",
+                &p.id,
+                &dialog.to_string(),
+                "--output",
+                forbidden.to_str().unwrap(),
+            ])
+            .output()
+            .unwrap(),
+        "private_dialog_stdout_only",
+    );
+    assert!(!forbidden.exists());
+    reject(
+        p.reply(dialog, "wrong-type", br#""answer-secret-canary""#),
+        "invalid_dialog_answer",
+    );
+    reject(p.reply(Uuid::new_v4(), "foreign", b"true"), "dialog_closed");
+    let answer = p.f.root().join("answer.json");
+    std::fs::write(&answer, b"false").unwrap();
+    std::fs::set_permissions(&answer, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let via_file = || {
+        p.run(
+            "reply",
+            &[
+                &dialog.to_string(),
+                "--idempotency-key",
+                "reply",
+                "--body-file",
+                answer.to_str().unwrap(),
+            ],
+        )
+    };
+    reject(via_file(), "invalid_reply_file");
+    std::fs::set_permissions(&answer, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let reply = data(via_file());
+    reject(p.reply(dialog, "second", b"true"), "dialog_closed");
+    assert_eq!(
+        data(p.reply(dialog, "reply", b"false"))["request_id"],
+        reply["request_id"]
+    );
+    reject(p.run("dialog", &[&dialog.to_string()]), "dialog_closed");
+    let reply_id = uuid(reply["request_id"].clone());
+    p.delivery(Delivery::Claim {
+        id: reply_id,
+        native: Uuid::new_v4(),
+    });
+    p.delivery(Delivery::SentUnconfirmed { id: reply_id });
+    let contested = p.dialog(
+        Answer::Confirm,
+        jiff::Timestamp::now()
+            .checked_add(std::time::Duration::from_secs(60))
+            .unwrap(),
+    );
+    let winner = std::thread::scope(|s| {
+        let first = s.spawn(|| p.reply(contested, "race-a", b"true"));
+        let second = p.reply(contested, "race-b", b"false");
+        let first = first.join().unwrap();
+        let (win, lose) = if first.status.success() {
+            (first, second)
+        } else {
+            (second, first)
+        };
+        reject(lose, "dialog_closed");
+        uuid(data(win)["request_id"].clone())
+    });
+    p.delivery(Delivery::Claim {
+        id: winner,
+        native: Uuid::new_v4(),
+    });
+    p.delivery(Delivery::SentUnconfirmed { id: winner });
+    let ttl = std::time::Duration::from_secs(1);
+    let expired = p.dialog(
+        Answer::Confirm,
+        jiff::Timestamp::now().checked_add(ttl).unwrap(),
+    );
+    std::thread::sleep(ttl);
+    reject(p.reply(expired, "expired", b"true"), "dialog_closed");
+    p.delivery(Delivery::ExpireDialog { id: expired });
+
+    let follow = data(p.message("follow", "message-secret-canary", &["--follow-up"]));
+    assert_eq!(follow["target"]["kind"], "follow_up");
+    let follow_id = uuid(follow["request_id"].clone());
+    p.delivery(Delivery::Claim {
+        id: follow_id,
+        native: Uuid::new_v4(),
+    });
+    p.control(AttemptControlFact::TransportLost);
+    p.delivery(Delivery::Uncertain { id: follow_id });
+    let read = data(p.run("receipt", &[&follow_id.to_string()]));
+    assert_eq!(read["request_id"], follow["request_id"]);
+    assert_eq!(read["delivery"], "uncertain");
+    assert_eq!(
+        data(p.message("follow", "message-secret-canary", &["--follow-up"])),
+        read
+    );
+    reject(p.message("new", "fresh input", &[]), "delivery_unavailable");
+    let events = std::fs::read_to_string(p.paths.events()).unwrap();
+    for private in [
+        "message-secret-canary",
+        "dialog-secret-canary",
+        "native-id-canary",
+        "answer-secret-canary",
+    ] {
+        assert!(!events.contains(private));
+    }
+}
+
+#[test]
+fn structured_wait_contract_preserves_ask_error_and_exit_grading() {
+    let p = ReadyPi::new();
+    let now = jiff::Timestamp::now();
+    let deadline = now.checked_add(std::time::Duration::from_secs(60)).unwrap();
+    let dialog = p.dialog(Answer::Text, deadline);
+    let only_dialog = p.wait(false, 0);
+    assert!(only_dialog.get("asked").is_none());
+    // Worker-origin ask events on the fixture create path are still dormant.
+    // Seed the existing read projection to test consumer coexistence without
+    // bypassing the reducer's production authority gate for the fixture.
+    let mut node = p.f.node(&p.id);
+    node.open_ask = Some(Box::new(taskfleet_core::schema::OpenAsk {
+        ask_id: 50,
+        attempt: 0,
+        question: "Proceed?".into(),
+        options: vec![],
+        default: "No".into(),
+        idempotency_key: "synthetic-ask".into(),
+        asked_at: now,
+        expires_at: deadline,
+        escalated_at: None,
+        escalation_note: None,
+    }));
+    taskfleet_core::write_node(&p.paths, &node).unwrap();
+    let show = data(p.run("show", &[]));
+    let list = p.list();
+    let wait = p.wait(false, 0);
+    let terminal_wait = p.wait(true, 2);
+    assert_eq!(show["attach"]["reason"], "structured-transport-no-display");
+    assert!(show["attach"].get("command").is_none_or(Value::is_null));
+    for scope in [&show, &list, &wait, &terminal_wait] {
+        assert_eq!(scope["pending_dialog"]["id"], dialog.to_string());
+        assert_eq!(scope["open_ask"]["ask_id"], 50);
+        assert_eq!(scope["awaiting_input"], false);
+        assert!(!scope.to_string().contains("dialog-secret-canary"));
+    }
+    let summary = |row: &Value| {
+        json!({
+            "status": row["status"], "transport": row["transport"], "ask_id": row["open_ask"]["ask_id"],
+            "asked": row["asked"], "answer": row["pending_dialog"]["answer"], "landed": row["landed"],
+            "transport_lost": row["transport_lost"], "reconnect_unverified": row["reconnect_unverified"],
+            "attention_required": row["attention_required"], "turn_error": row["turn_error"],
+            "turn_error_kind": row["turn_error_detail"]["kind"], "error": row["error"],
+            "startup_blocked": row["startup_blocked"], "no_progress": row["no_progress"],
+        })
+    };
+    node.open_ask = None;
+    taskfleet_core::write_node(&p.paths, &node).unwrap();
+    let reply = uuid(data(p.reply(dialog, "reply", br#""ok""#))["request_id"].clone());
+    p.delivery(Delivery::Claim {
+        id: reply,
+        native: Uuid::new_v4(),
+    });
+    p.delivery(Delivery::SentUnconfirmed { id: reply });
+    transition(
+        &p.paths,
+        &p.epoch,
+        AttemptChange::Observed {
+            observation: p.observation(3),
+            activity: FixtureActivity::PiRateLimit,
+        },
+    );
+    let errored = p.wait(false, 3);
+    let error_terminal = p.wait(true, 2);
+    assert_eq!(errored["turn_error_detail"]["kind"], "rate_limit");
+    p.control(AttemptControlFact::ReconnectUnverified);
+    assert_eq!(p.wait(false, 3)["reconnect_unverified"], true);
+    p.control(AttemptControlFact::Reconnected);
+    assert_eq!(p.wait(false, 3)["reconnect_unverified"], false);
+    p.control(AttemptControlFact::TransportLost);
+    let transport_loss = p.wait(false, 3);
+    let transport_loss_terminal = p.wait(true, 2);
+    p.event(
+        "worker.exited",
+        json!({"exit_code":0, "attempt":0, "structured_exit": StructuredExit {
+            epoch: p.epoch.clone(), observation: p.observation(4),
+        }}),
+    );
+    let clean = p.wait(false, 3);
+    assert_eq!(clean["attention_required"], true);
+    assert_eq!(clean["merged"], false);
+    insta::assert_json_snapshot!(
+        "structured_control_read_contract",
+        json!({
+            "show": summary(&show), "list": summary(&list), "wait": summary(&wait),
+            "terminal_wait": summary(&terminal_wait), "final_turn_error": summary(&errored),
+            "final_turn_error_terminal": summary(&error_terminal), "transport_lost": summary(&transport_loss),
+            "transport_lost_terminal": summary(&transport_loss_terminal), "clean_unreported_exit": summary(&clean),
+        })
+    );
+}
+
+#[test]
+fn structured_pi_discovery_rechecks_identity_without_a_resume_fallback() {
+    let p = ReadyPi::new();
+    let show = || data(p.run("show", &[]))["node_transcripts"][0].clone();
+    let live = show();
+    assert_eq!(live["session_id"], p.session.session_id);
+    assert_eq!(live["attempt"], 0);
+    assert_eq!(live["live"]["availability"], "available");
+    assert_eq!(p.list()["node_transcripts"][0], live);
+    assert_eq!(show(), live); // reconnect uses the same transcript identity
+    let original_rel = "evidence/pi.original.jsonl";
+    let original = p.paths.root.join(original_rel);
+    common::create_private_dir_all(original.parent().unwrap());
+    std::fs::rename(&p.session.resume_handle, &original).unwrap();
+    let mut node = p.f.node(&p.id);
+    // Archive writer activation is a release-step concern. Use the existing
+    // archive projection to exercise its structured consumer contract here.
+    node.evidence = Some(
+        serde_json::from_value(json!({
+            "attempt":0, "session_id":p.session.session_id,"original_cwd":p.checkout,
+            "live_session_path":live["live"]["path"],"status":"complete",
+            "transcript_path":original_rel,"resume_path":"evidence/rewritten.jsonl"
+        }))
+        .unwrap(),
+    );
+    taskfleet_core::write_node(&p.paths, &node).unwrap();
+    let archive = show();
+    assert_eq!(archive["original"]["availability"], "available");
+    assert_eq!(archive["live"]["availability"], "missing");
+    for key in ["session_id", "attempt", "node_id", "original_cwd"] {
+        assert_eq!(live[key], archive[key]);
+    }
+    let foreign = p.f.root().join("foreign.jsonl");
+    std::fs::rename(&original, &foreign).unwrap();
+    assert_eq!(show()["original"]["availability"], "missing");
+    std::os::unix::fs::symlink(&foreign, &original).unwrap();
+    assert_eq!(show()["original"]["availability"], "unavailable");
+    assert!(show()["original"]["path"].is_null());
+    let evidence = node.evidence.as_mut().unwrap();
+    evidence.transcript_path.clone_from(&evidence.resume_path);
+    taskfleet_core::write_node(&p.paths, &node).unwrap();
+    assert_eq!(show()["original"]["availability"], "not-recorded");
 }
 
 fn birth(pid: u32) -> ProcessBirth {

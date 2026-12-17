@@ -8,8 +8,9 @@ no nodes has `[]`. List retains a run's canonical row and emits an envelope
 warning if its node projections cannot be read; its transcript array is then
 empty, **not proof of no workers**. Show fails on unreadable node projections.
 
-This is an additive read projection of existing node evidence. The older
-single-worker `show` fields (`evidence`, `caller_pi_session`, etc.) are unchanged.
+This is an additive read projection of existing node evidence and structured
+Pi session bindings. The older single-worker `show` fields (`evidence`,
+`caller_pi_session`, etc.) are unchanged.
 There is no new registry, archive, event, or retention policy. See
 [Terminal run history](TERMINAL-RUN-HISTORY.md) for retained reports and the
 boundary between display expiration and durable history.
@@ -19,11 +20,13 @@ boundary between display expiration and durable history.
 Each row has:
 
 - `node_id`: durable node identity within the enclosing full `run_id`.
-- `harness`: `pi` for recorded Pi worker evidence; otherwise the recorded
-  selected harness, falling back to the legacy manifest harness; `null` if
+- `harness`: `pi` for recorded Pi worker evidence or a structured Pi RPC
+  candidate; otherwise the recorded selected harness, falling back to the
+  legacy manifest harness; `null` if
   unknown. No current config or executable discovery is consulted.
-- `attempt`, `session_id`: exact evidence attempt and native session ID, or
-  `null` when not recorded. An attempt can be zero. No ID is guessed from a
+- `attempt`, `session_id`: exact evidence or structured attempt and native
+  session ID, or `null` when not recorded. An attempt can be zero; a structured
+  attempt can be recorded before its session is bound. No ID is guessed from a
   filename, branch, timestamp, caller session, or another node.
 - `original_cwd`: native original header cwd recorded in evidence, or `null`.
   It survives teardown. `worktree_path` is the node's recorded checkout path,
@@ -59,7 +62,12 @@ original: evidence/n-0001/pi-session.original.jsonl
 | `not-recorded` | No path recorded (legacy node, no session yet, or archive not yet committed) | `null` |
 | `unsupported` | No transcript discovery for this known non-Pi harness | `null` |
 
-The original archive is byte-identical to the captured live transcript. This
+For structured Pi the live locator is `runs/<run-id>/pi-rpc-session.jsonl`
+under `state-root`. It appears only once the owner has recorded the native
+session binding and the private file validates against it. The adapter's
+resume handle is not used as a transcript locator. Archive evidence, if
+present, must match the attempt and session. The original archive is
+byte-identical to the captured live transcript. This
 surface **never substitutes the resume copy**, whose header cwd is rewritten.
 The complete state records durable capture, not successful availability now.
 
@@ -82,9 +90,15 @@ Prefer an available original once recorded; on a vanished live read, refresh
 the view and try the original. Never infer run completion from file availability.
 
 These paths grant **no continuation, control, settlement, or writer authority**.
-A read-only consumer must anchor and contain its own open (including symlink
-handling), validate the native session header/type and exact session ID, and
-check the live header cwd against the recorded checkout. For the archive,
+A read-only consumer must check run visibility before each open, anchor and
+contain the open (including symlink handling), validate the native session
+header/type and exact session ID, and check the live header cwd against the
+recorded checkout. Check structured paths for same-user private directories
+and a single-linked 0600 regular file. Across reconnect and live-to-original
+changes, upsert entries by native session ID and native entry ID; do not
+append the archive as a second conversation. A bounded reader must mark
+partial history explicitly rather than claiming the available prefix is
+complete. For the archive,
 validate against `original_cwd`, even if the checkout no longer exists. The
 same-user state and filesystem can be modified externally; an advertised path
 alone is not an authenticated session. No browser/controller operations are

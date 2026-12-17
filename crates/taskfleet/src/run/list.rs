@@ -283,6 +283,16 @@ pub fn run(args: Args<'_>) -> Result<(), CliError> {
                     now,
                 )
             });
+            let controls = match super::controls::view(&paths, &m, diagnostic_node, now) {
+                Ok(view) => view,
+                Err(e) => {
+                    output_warnings.push(format!(
+                        "run {}: structured control evidence unavailable: {e}",
+                        m.run_id
+                    ));
+                    None
+                }
+            };
             Ok(Some((
                 m,
                 supervisor,
@@ -296,6 +306,7 @@ pub fn run(args: Args<'_>) -> Result<(), CliError> {
                 startup_blocked,
                 turn_error,
                 no_progress,
+                controls,
             )))
         })
         .map_err(from_core)?;
@@ -312,6 +323,7 @@ pub fn run(args: Args<'_>) -> Result<(), CliError> {
             startup_blocked,
             turn_error,
             no_progress,
+            controls,
         ) = match scanned {
             Some(v) => v,
             None => continue, // half-initialized run dir; skip silently
@@ -324,7 +336,7 @@ pub fn run(args: Args<'_>) -> Result<(), CliError> {
         // canonical kebab strings it carries — the DTO's `From` renders
         // `kind` / `status` through the `run/mod.rs` helpers rather than
         // round-tripping the enums through `serde_json::to_value`.
-        let summary = RunSummary::from(&m)
+        let mut summary = RunSummary::from(&m)
             .with_node_transcripts(transcripts)
             .with_worktree_path(worktree_path)
             .with_supervisor(supervisor)
@@ -337,6 +349,7 @@ pub fn run(args: Args<'_>) -> Result<(), CliError> {
             .with_turn_error(turn_error)
             .with_no_progress(no_progress)
             .with_resident(resident);
+        summary.controls = controls;
         // Filter the exact DTO values while still avoiding telemetry I/O for
         // excluded rows.
         if args

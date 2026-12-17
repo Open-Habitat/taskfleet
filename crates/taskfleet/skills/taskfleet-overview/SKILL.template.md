@@ -55,6 +55,11 @@ with `taskfleet run answer <run-id> --ask <open_ask.ask_id> --choice <option>`
 same `--choice` command. Start the next wait only after `run answer` has
 returned, not in the same batch of parallel tool calls: a wait started alongside
 it reads the question before the answer lands and returns it again as open.
+On structured transport, `pending_dialog` also wakes a default wait without
+error. Read it privately with `run dialog`, then send its typed JSON reply
+on stdin with `run reply --idempotency-key <stable-key>`. This does not answer
+`open_ask`. Inspect any `unresolved_delivery` IDs with `run receipt`; do not
+resend uncertain input. Structured workers have no terminal attachment.
 `--terminal` waits for the eventual terminal result but answers no decision. Then read `taskfleet run show <run-id> --output json` for the full
 `data.report`, `landed`, `landed_method`, and `preserved_work`. A settled run,
 clean worker exit, visible UI entry, or disappearing window is not merge proof.

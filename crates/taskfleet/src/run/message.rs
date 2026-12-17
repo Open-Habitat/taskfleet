@@ -1,7 +1,6 @@
-//! Acknowledged, metadata-only worker steering. Only the bundled Pi extension
-//! can accept a message; neither a live PID nor tmux send-keys proves receipt.
-//! The audit records intent and outcome, not message text. Acceptance is not a
-//! read receipt: Pi may still stop before presenting the queued steering turn.
+//! Worker steering through the terminal Pi extension or the structured outbox.
+//! Neither a live PID, a pipe write, nor tmux send-keys proves receipt. The
+//! audit records intent and outcome, not text, and acceptance is not a read receipt.
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::net::UnixStream;
@@ -104,15 +103,30 @@ fn io(error: std::io::Error) -> CliError {
     )
 }
 
-pub fn run(
-    run_id: &str,
-    node: &str,
-    text: Option<&str>,
-    body_file: Option<&Path>,
-    wait_exit: Duration,
-    spec: &OutputSpec,
-    warnings: &[String],
-) -> Result<(), CliError> {
+pub(super) struct Args<'a> {
+    pub run_id: &'a str,
+    pub node: &'a str,
+    pub text: Option<&'a str>,
+    pub body_file: Option<&'a Path>,
+    pub wait_exit: Duration,
+    pub idempotency_key: Option<&'a str>,
+    pub follow_up: bool,
+    pub spec: &'a OutputSpec,
+    pub warnings: &'a [String],
+}
+
+pub(super) fn run(args: Args<'_>) -> Result<(), CliError> {
+    let Args {
+        run_id,
+        node,
+        text,
+        body_file,
+        wait_exit,
+        idempotency_key,
+        follow_up,
+        spec,
+        warnings,
+    } = args;
     let text = match (text, body_file) {
         (Some(text), None) => text.to_owned(),
         (None, Some(path)) => {
@@ -155,7 +169,25 @@ pub fn run(
             format!("run {} not found", paths.run_id),
         ));
     };
+    #[cfg(target_os = "linux")]
+    if !manifest.transport.is_terminal() {
+        return super::structured_owner::parent::message(
+            &paths,
+            &node_id,
+            idempotency_key,
+            follow_up,
+            &text,
+            spec,
+            warnings,
+        );
+    }
     crate::run::require_terminal_transport(&manifest)?;
+    if idempotency_key.is_some() || follow_up {
+        return Err(CliError::user(
+            "structured_controls_unsupported",
+            "--idempotency-key and --follow-up require structured transport",
+        ));
+    }
     // A resident between rounds (ADR 0003) is resumed from its native session;
     // a Pi resident mid-round keeps the acknowledged adapter path below.
     if manifest.resident.is_some() {

@@ -239,27 +239,52 @@ pub(super) fn queue(
     bytes: &[u8],
 ) -> Result<Uuid, CliError> {
     let a = state.attempt()?;
+    if key.trim().is_empty() || key.len() > MAX_KEY || key.chars().any(char::is_control) {
+        return Err(CliError::user(
+            "invalid_delivery_key",
+            "key must be nonblank, at most 256 bytes, without control characters",
+        ));
+    }
     let fd = dir(paths, false, false)?;
     let secret = read_key(&fd)?;
     let r = request(&secret, &a.epoch, ("client", key), target, bytes)?;
     // Logical retry lookup precedes routing and the live/expiry gate.
     if let Some(prior) = state.ledger.lookup(&r.key) {
         if prior.digest != r.digest {
-            return Err(error("delivery key already binds different input"));
+            return Err(CliError::user(
+                "delivery_key_conflict",
+                "delivery key already binds different input",
+            ));
         }
         sync_journal(paths)?;
         return Ok(prior.id);
     }
-    if !state.can_deliver()
-        || !state
-            .ledger
-            .can_queue(&a.epoch, target, bytes.len(), Timestamp::now())
+    if !state.can_deliver() {
+        return Err(CliError::user(
+            "delivery_unavailable",
+            "attempt is not ready or delivery is fenced",
+        ));
+    }
+    if !state
+        .ledger
+        .can_queue(&a.epoch, target, bytes.len(), Timestamp::now())
     {
-        return Err(error("delivery is fenced, full, or its dialog is closed"));
+        let reason = if matches!(target, Target::Reply { .. }) {
+            "dialog_closed"
+        } else {
+            "delivery_queue_full"
+        };
+        return Err(CliError::user(
+            reason,
+            "delivery queue is full or the requested dialog is no longer open",
+        ));
     }
     match target {
         Target::FollowUp if a.candidate.adapter_revision != delivery::PI_RPC => {
-            return Err(error("adapter does not support follow-up input"));
+            return Err(CliError::user(
+                "delivery_unsupported",
+                "adapter does not support follow-up input",
+            ));
         }
         Target::Message | Target::FollowUp => {
             std::str::from_utf8(bytes).map_err(|_| error("message must be UTF-8"))?;
@@ -277,15 +302,18 @@ pub(super) fn queue(
 }
 
 fn validate_answer(expected: Answer, bytes: &[u8]) -> Result<(), CliError> {
-    let answer: serde_json::Value =
-        serde_json::from_slice(bytes).map_err(|_| error("invalid typed answer"))?;
+    let answer: serde_json::Value = serde_json::from_slice(bytes)
+        .map_err(|_| CliError::user("invalid_dialog_answer", "answer must be one JSON value"))?;
     let valid = match expected {
         Answer::Confirm => answer.is_boolean(),
         Answer::Text => answer.is_string(),
         Answer::Select { choices } => answer.as_u64().is_some_and(|i| i < u64::from(choices)),
     };
     if !valid {
-        return Err(error("answer does not match the dialog type"));
+        return Err(CliError::user(
+            "invalid_dialog_answer",
+            "answer does not match the dialog type",
+        ));
     }
     Ok(())
 }
@@ -419,8 +447,8 @@ impl State {
     pub(super) fn fenced(&self) -> bool {
         self.cancelled
             || self.lost
-            || self.node.worker_exit.is_some()
             || self.attempt().is_ok_and(|a| a.contained)
+            || crate::run::controls::stopped(self.status, &self.node)
     }
 
     pub(super) fn can_deliver(&self) -> bool {

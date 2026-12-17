@@ -159,7 +159,8 @@ pub fn blocked_since(
     now: Timestamp,
 ) -> Option<Timestamp> {
     let started_at = node.started_at?;
-    let eligible = manifest.lifecycle == Lifecycle::Autonomous
+    let eligible = manifest.transport.is_terminal()
+        && manifest.lifecycle == Lifecycle::Autonomous
         && manifest.agent_owner == AgentOwner::Taskfleet
         && manifest.node_count == 1
         && !manifest.status.is_terminal()

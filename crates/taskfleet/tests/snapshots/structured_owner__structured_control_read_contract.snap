@@ -1,0 +1,159 @@
+---
+source: crates/taskfleet/tests/structured_owner.rs
+assertion_line: 803
+expression: "json!({\n    \"show\": summary(&show), \"list\": summary(&list), \"wait\": summary(&wait),\n    \"terminal_wait\": summary(&terminal_wait), \"final_turn_error\":\n    summary(&errored), \"final_turn_error_terminal\": summary(&error_terminal),\n    \"transport_lost\": summary(&lost), \"transport_lost_terminal\":\n    summary(&lost_terminal), \"clean_unreported_exit\": summary(&clean),\n})"
+---
+{
+  "clean_unreported_exit": {
+    "answer": null,
+    "ask_id": null,
+    "asked": null,
+    "attention_required": true,
+    "error": "worker exited cleanly without running `run merge`",
+    "landed": false,
+    "no_progress": false,
+    "reconnect_unverified": false,
+    "startup_blocked": false,
+    "status": "pending",
+    "transport": "structured",
+    "transport_lost": true,
+    "turn_error": false,
+    "turn_error_kind": null
+  },
+  "final_turn_error": {
+    "answer": null,
+    "ask_id": null,
+    "asked": null,
+    "attention_required": false,
+    "error": "worker's last model turn hit a provider rate limit and no new turn has started; it is waiting for input",
+    "landed": false,
+    "no_progress": false,
+    "reconnect_unverified": false,
+    "startup_blocked": false,
+    "status": "pending",
+    "transport": "structured",
+    "transport_lost": false,
+    "turn_error": true,
+    "turn_error_kind": "rate_limit"
+  },
+  "final_turn_error_terminal": {
+    "answer": null,
+    "ask_id": null,
+    "asked": null,
+    "attention_required": false,
+    "error": null,
+    "landed": false,
+    "no_progress": false,
+    "reconnect_unverified": false,
+    "startup_blocked": false,
+    "status": "pending",
+    "transport": "structured",
+    "transport_lost": false,
+    "turn_error": true,
+    "turn_error_kind": "rate_limit"
+  },
+  "list": {
+    "answer": {
+      "kind": "text"
+    },
+    "ask_id": 50,
+    "asked": null,
+    "attention_required": false,
+    "error": null,
+    "landed": null,
+    "no_progress": false,
+    "reconnect_unverified": false,
+    "startup_blocked": false,
+    "status": "pending",
+    "transport": "structured",
+    "transport_lost": false,
+    "turn_error": false,
+    "turn_error_kind": null
+  },
+  "show": {
+    "answer": {
+      "kind": "text"
+    },
+    "ask_id": 50,
+    "asked": null,
+    "attention_required": false,
+    "error": null,
+    "landed": false,
+    "no_progress": false,
+    "reconnect_unverified": false,
+    "startup_blocked": false,
+    "status": "pending",
+    "transport": "structured",
+    "transport_lost": false,
+    "turn_error": false,
+    "turn_error_kind": null
+  },
+  "terminal_wait": {
+    "answer": {
+      "kind": "text"
+    },
+    "ask_id": 50,
+    "asked": null,
+    "attention_required": false,
+    "error": null,
+    "landed": false,
+    "no_progress": false,
+    "reconnect_unverified": false,
+    "startup_blocked": false,
+    "status": "pending",
+    "transport": "structured",
+    "transport_lost": false,
+    "turn_error": false,
+    "turn_error_kind": null
+  },
+  "transport_lost": {
+    "answer": null,
+    "ask_id": null,
+    "asked": null,
+    "attention_required": false,
+    "error": "transport_lost",
+    "landed": false,
+    "no_progress": false,
+    "reconnect_unverified": false,
+    "startup_blocked": false,
+    "status": "pending",
+    "transport": "structured",
+    "transport_lost": true,
+    "turn_error": false,
+    "turn_error_kind": null
+  },
+  "transport_lost_terminal": {
+    "answer": null,
+    "ask_id": null,
+    "asked": null,
+    "attention_required": false,
+    "error": null,
+    "landed": false,
+    "no_progress": false,
+    "reconnect_unverified": false,
+    "startup_blocked": false,
+    "status": "pending",
+    "transport": "structured",
+    "transport_lost": true,
+    "turn_error": false,
+    "turn_error_kind": null
+  },
+  "wait": {
+    "answer": {
+      "kind": "text"
+    },
+    "ask_id": 50,
+    "asked": true,
+    "attention_required": false,
+    "error": null,
+    "landed": false,
+    "no_progress": false,
+    "reconnect_unverified": false,
+    "startup_blocked": false,
+    "status": "pending",
+    "transport": "structured",
+    "transport_lost": false,
+    "turn_error": false,
+    "turn_error_kind": null
+  }
+}

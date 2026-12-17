@@ -4766,6 +4766,136 @@ expression: value
             "subcommands": []
           },
           {
+            "command": "taskfleet run dialog",
+            "about": "Read private details of an open native dialog; do not log the output",
+            "aliases": [],
+            "hidden": false,
+            "deprecated": false,
+            "flags": [
+              {
+                "name": "help",
+                "long": "help",
+                "short": "h",
+                "long_aliases": [],
+                "short_aliases": [],
+                "help": "Print help",
+                "value_names": [],
+                "takes_value": false,
+                "multiple": false,
+                "required": false,
+                "is_global": false,
+                "hidden": false,
+                "deprecated": false,
+                "defaults": [],
+                "accepted_values": [],
+                "accepts_file_paths": false,
+                "conflicts_with": [],
+                "requires": [],
+                "required_unless_present": [],
+                "arity": {
+                  "min": 0,
+                  "max": 0,
+                  "repeated": false,
+                  "multi_value": false,
+                  "require_equals": false
+                }
+              },
+              {
+                "name": "json",
+                "long": "json",
+                "long_aliases": [],
+                "short_aliases": [],
+                "help": "Emit one pretty JSON document to stdout. Shorthand for `--output json` to stdout",
+                "value_names": [],
+                "takes_value": false,
+                "multiple": false,
+                "required": false,
+                "is_global": true,
+                "hidden": false,
+                "deprecated": false,
+                "defaults": [
+                  "false"
+                ],
+                "accepted_values": [],
+                "accepts_file_paths": false,
+                "conflicts_with": [],
+                "requires": [],
+                "required_unless_present": [],
+                "arity": {
+                  "min": 0,
+                  "max": 0,
+                  "repeated": false,
+                  "multi_value": false,
+                  "require_equals": false
+                }
+              },
+              {
+                "name": "output",
+                "long": "output",
+                "long_aliases": [],
+                "short_aliases": [],
+                "help": "Output format. `jsonl` (default) emits one compact JSON envelope per line on stdout — AI-first. `json` emits a single pretty document. `text` emits a human-readable summary. A path-shaped value (`./out.json`, `./out.jsonl`) routes the machine envelope to that file (the format is inferred from the extension)",
+                "value_names": [
+                  "FMT|PATH"
+                ],
+                "takes_value": true,
+                "multiple": false,
+                "required": false,
+                "is_global": true,
+                "hidden": false,
+                "deprecated": false,
+                "defaults": [
+                  "jsonl"
+                ],
+                "accepted_values": [
+                  "json",
+                  "jsonl",
+                  "text"
+                ],
+                "accepts_file_paths": true,
+                "conflicts_with": [],
+                "requires": [],
+                "required_unless_present": [],
+                "arity": {
+                  "min": 1,
+                  "max": 1,
+                  "repeated": false,
+                  "multi_value": false,
+                  "require_equals": false
+                }
+              }
+            ],
+            "positionals": [
+              {
+                "name": "run",
+                "value_names": [
+                  "RUN"
+                ],
+                "index": 1,
+                "required": true,
+                "multiple": false,
+                "accepted_values": [],
+                "accepts_file_paths": false,
+                "defaults": [],
+                "deprecated": false
+              },
+              {
+                "name": "dialog_id",
+                "value_names": [
+                  "DIALOG_ID"
+                ],
+                "index": 2,
+                "required": true,
+                "multiple": false,
+                "accepted_values": [],
+                "accepts_file_paths": false,
+                "defaults": [],
+                "deprecated": false
+              }
+            ],
+            "subcommands": []
+          },
+          {
             "command": "taskfleet run discard",
             "about": "Remove a failed, cancelled, or done node's retained work after durable authorization. Caller-owned runs must be failed or cancelled and require --force and --settlement-key; never changes status",
             "aliases": [],
@@ -6189,7 +6319,7 @@ expression: value
           },
           {
             "command": "taskfleet run message",
-            "about": "Send a message to a worker. A live Taskfleet-launched Pi worker gets it through its acknowledged extension adapter. A resident worker between rounds (ADR 0003) is resumed: its branch is rebased onto the source tip (conflicts become the round's first task), then its next attempt starts from the same native session (Pi `--session`, Claude `--resume`) in the same worktree with the message as first input, closing the open round. Acceptance does not prove the message was read or acted on",
+            "about": "Send a message to a worker. A live Taskfleet-launched Pi worker gets it through its acknowledged extension adapter. A resident worker between rounds (ADR 0003) is resumed: its branch is rebased onto the source tip (conflicts become the round's first task), then its next attempt starts from the same native session (Pi `--session`, Claude `--resume`) in the same worktree with the message as first input, closing the open round. Acceptance does not prove the message was read or acted on. Structured workers require --idempotency-key and return a durable request ID; use `run receipt` to inspect native delivery",
             "aliases": [],
             "hidden": false,
             "deprecated": false,
@@ -6225,6 +6355,37 @@ expression: value
                 }
               },
               {
+                "name": "follow_up",
+                "long": "follow-up",
+                "long_aliases": [],
+                "short_aliases": [],
+                "help": "Structured only: queue after active work instead of steering it",
+                "value_names": [],
+                "takes_value": false,
+                "multiple": false,
+                "required": false,
+                "is_global": false,
+                "hidden": false,
+                "deprecated": false,
+                "defaults": [
+                  "false"
+                ],
+                "accepted_values": [],
+                "accepts_file_paths": false,
+                "conflicts_with": [],
+                "requires": [
+                  "idempotency_key"
+                ],
+                "required_unless_present": [],
+                "arity": {
+                  "min": 0,
+                  "max": 0,
+                  "repeated": false,
+                  "multi_value": false,
+                  "require_equals": false
+                }
+              },
+              {
                 "name": "help",
                 "long": "help",
                 "short": "h",
@@ -6247,6 +6408,35 @@ expression: value
                 "arity": {
                   "min": 0,
                   "max": 0,
+                  "repeated": false,
+                  "multi_value": false,
+                  "require_equals": false
+                }
+              },
+              {
+                "name": "idempotency_key",
+                "long": "idempotency-key",
+                "long_aliases": [],
+                "short_aliases": [],
+                "help": "Structured only: stable logical request key; reuse only for the same input",
+                "value_names": [
+                  "IDEMPOTENCY_KEY"
+                ],
+                "takes_value": true,
+                "multiple": false,
+                "required": false,
+                "is_global": false,
+                "hidden": false,
+                "deprecated": false,
+                "defaults": [],
+                "accepted_values": [],
+                "accepts_file_paths": false,
+                "conflicts_with": [],
+                "requires": [],
+                "required_unless_present": [],
+                "arity": {
+                  "min": 1,
+                  "max": 1,
                   "repeated": false,
                   "multi_value": false,
                   "require_equals": false
@@ -6574,6 +6764,324 @@ expression: value
                   "RUN_ID"
                 ],
                 "index": 1,
+                "required": true,
+                "multiple": false,
+                "accepted_values": [],
+                "accepts_file_paths": false,
+                "defaults": [],
+                "deprecated": false
+              }
+            ],
+            "subcommands": []
+          },
+          {
+            "command": "taskfleet run receipt",
+            "about": "Inspect a structured request by ID without sending input again",
+            "aliases": [],
+            "hidden": false,
+            "deprecated": false,
+            "flags": [
+              {
+                "name": "help",
+                "long": "help",
+                "short": "h",
+                "long_aliases": [],
+                "short_aliases": [],
+                "help": "Print help",
+                "value_names": [],
+                "takes_value": false,
+                "multiple": false,
+                "required": false,
+                "is_global": false,
+                "hidden": false,
+                "deprecated": false,
+                "defaults": [],
+                "accepted_values": [],
+                "accepts_file_paths": false,
+                "conflicts_with": [],
+                "requires": [],
+                "required_unless_present": [],
+                "arity": {
+                  "min": 0,
+                  "max": 0,
+                  "repeated": false,
+                  "multi_value": false,
+                  "require_equals": false
+                }
+              },
+              {
+                "name": "json",
+                "long": "json",
+                "long_aliases": [],
+                "short_aliases": [],
+                "help": "Emit one pretty JSON document to stdout. Shorthand for `--output json` to stdout",
+                "value_names": [],
+                "takes_value": false,
+                "multiple": false,
+                "required": false,
+                "is_global": true,
+                "hidden": false,
+                "deprecated": false,
+                "defaults": [
+                  "false"
+                ],
+                "accepted_values": [],
+                "accepts_file_paths": false,
+                "conflicts_with": [],
+                "requires": [],
+                "required_unless_present": [],
+                "arity": {
+                  "min": 0,
+                  "max": 0,
+                  "repeated": false,
+                  "multi_value": false,
+                  "require_equals": false
+                }
+              },
+              {
+                "name": "output",
+                "long": "output",
+                "long_aliases": [],
+                "short_aliases": [],
+                "help": "Output format. `jsonl` (default) emits one compact JSON envelope per line on stdout — AI-first. `json` emits a single pretty document. `text` emits a human-readable summary. A path-shaped value (`./out.json`, `./out.jsonl`) routes the machine envelope to that file (the format is inferred from the extension)",
+                "value_names": [
+                  "FMT|PATH"
+                ],
+                "takes_value": true,
+                "multiple": false,
+                "required": false,
+                "is_global": true,
+                "hidden": false,
+                "deprecated": false,
+                "defaults": [
+                  "jsonl"
+                ],
+                "accepted_values": [
+                  "json",
+                  "jsonl",
+                  "text"
+                ],
+                "accepts_file_paths": true,
+                "conflicts_with": [],
+                "requires": [],
+                "required_unless_present": [],
+                "arity": {
+                  "min": 1,
+                  "max": 1,
+                  "repeated": false,
+                  "multi_value": false,
+                  "require_equals": false
+                }
+              }
+            ],
+            "positionals": [
+              {
+                "name": "run",
+                "value_names": [
+                  "RUN"
+                ],
+                "index": 1,
+                "required": true,
+                "multiple": false,
+                "accepted_values": [],
+                "accepts_file_paths": false,
+                "defaults": [],
+                "deprecated": false
+              },
+              {
+                "name": "request_id",
+                "value_names": [
+                  "REQUEST_ID"
+                ],
+                "index": 2,
+                "required": true,
+                "multiple": false,
+                "accepted_values": [],
+                "accepts_file_paths": false,
+                "defaults": [],
+                "deprecated": false
+              }
+            ],
+            "subcommands": []
+          },
+          {
+            "command": "taskfleet run reply",
+            "about": "Reply to one native dialog with a typed JSON value from stdin or a private file",
+            "aliases": [],
+            "hidden": false,
+            "deprecated": false,
+            "flags": [
+              {
+                "name": "body_file",
+                "long": "body-file",
+                "long_aliases": [],
+                "short_aliases": [],
+                "help": "Owner-only JSON file (0600 in a 0700 directory); otherwise read stdin",
+                "value_names": [
+                  "BODY_FILE"
+                ],
+                "takes_value": true,
+                "multiple": false,
+                "required": false,
+                "is_global": false,
+                "hidden": false,
+                "deprecated": false,
+                "defaults": [],
+                "accepted_values": [],
+                "accepts_file_paths": true,
+                "conflicts_with": [],
+                "requires": [],
+                "required_unless_present": [],
+                "arity": {
+                  "min": 1,
+                  "max": 1,
+                  "repeated": false,
+                  "multi_value": false,
+                  "require_equals": false
+                }
+              },
+              {
+                "name": "help",
+                "long": "help",
+                "short": "h",
+                "long_aliases": [],
+                "short_aliases": [],
+                "help": "Print help",
+                "value_names": [],
+                "takes_value": false,
+                "multiple": false,
+                "required": false,
+                "is_global": false,
+                "hidden": false,
+                "deprecated": false,
+                "defaults": [],
+                "accepted_values": [],
+                "accepts_file_paths": false,
+                "conflicts_with": [],
+                "requires": [],
+                "required_unless_present": [],
+                "arity": {
+                  "min": 0,
+                  "max": 0,
+                  "repeated": false,
+                  "multi_value": false,
+                  "require_equals": false
+                }
+              },
+              {
+                "name": "idempotency_key",
+                "long": "idempotency-key",
+                "long_aliases": [],
+                "short_aliases": [],
+                "help": "Stable key for this reply; a different key cannot answer a closed dialog",
+                "value_names": [
+                  "IDEMPOTENCY_KEY"
+                ],
+                "takes_value": true,
+                "multiple": false,
+                "required": true,
+                "is_global": false,
+                "hidden": false,
+                "deprecated": false,
+                "defaults": [],
+                "accepted_values": [],
+                "accepts_file_paths": false,
+                "conflicts_with": [],
+                "requires": [],
+                "required_unless_present": [],
+                "arity": {
+                  "min": 1,
+                  "max": 1,
+                  "repeated": false,
+                  "multi_value": false,
+                  "require_equals": false
+                }
+              },
+              {
+                "name": "json",
+                "long": "json",
+                "long_aliases": [],
+                "short_aliases": [],
+                "help": "Emit one pretty JSON document to stdout. Shorthand for `--output json` to stdout",
+                "value_names": [],
+                "takes_value": false,
+                "multiple": false,
+                "required": false,
+                "is_global": true,
+                "hidden": false,
+                "deprecated": false,
+                "defaults": [
+                  "false"
+                ],
+                "accepted_values": [],
+                "accepts_file_paths": false,
+                "conflicts_with": [],
+                "requires": [],
+                "required_unless_present": [],
+                "arity": {
+                  "min": 0,
+                  "max": 0,
+                  "repeated": false,
+                  "multi_value": false,
+                  "require_equals": false
+                }
+              },
+              {
+                "name": "output",
+                "long": "output",
+                "long_aliases": [],
+                "short_aliases": [],
+                "help": "Output format. `jsonl` (default) emits one compact JSON envelope per line on stdout — AI-first. `json` emits a single pretty document. `text` emits a human-readable summary. A path-shaped value (`./out.json`, `./out.jsonl`) routes the machine envelope to that file (the format is inferred from the extension)",
+                "value_names": [
+                  "FMT|PATH"
+                ],
+                "takes_value": true,
+                "multiple": false,
+                "required": false,
+                "is_global": true,
+                "hidden": false,
+                "deprecated": false,
+                "defaults": [
+                  "jsonl"
+                ],
+                "accepted_values": [
+                  "json",
+                  "jsonl",
+                  "text"
+                ],
+                "accepts_file_paths": true,
+                "conflicts_with": [],
+                "requires": [],
+                "required_unless_present": [],
+                "arity": {
+                  "min": 1,
+                  "max": 1,
+                  "repeated": false,
+                  "multi_value": false,
+                  "require_equals": false
+                }
+              }
+            ],
+            "positionals": [
+              {
+                "name": "run",
+                "value_names": [
+                  "RUN"
+                ],
+                "index": 1,
+                "required": true,
+                "multiple": false,
+                "accepted_values": [],
+                "accepts_file_paths": false,
+                "defaults": [],
+                "deprecated": false
+              },
+              {
+                "name": "dialog_id",
+                "value_names": [
+                  "DIALOG_ID"
+                ],
+                "index": 2,
                 "required": true,
                 "multiple": false,
                 "accepted_values": [],
@@ -8888,7 +9396,7 @@ expression: value
                 "long": "fail-on-error",
                 "long_aliases": [],
                 "short_aliases": [],
-                "help": "Exit `3` if the condition is met but a settled run was `failed`/`cancelled` (default: exit `0` for any terminal state)",
+                "help": "Exit `3` for failure or error attention (including a final turn error or structured transport failure), not for a question or native dialog",
                 "value_names": [],
                 "takes_value": false,
                 "multiple": false,
@@ -9067,7 +9575,7 @@ expression: value
                 "long": "terminal",
                 "long_aliases": [],
                 "short_aliases": [],
-                "help": "Wait only for terminal status, ignoring non-terminal attention signals (including awaiting input, worker questions, a worker blocked before its first turn, `startup_blocked`, a live worker whose last model turn ended in an error or rate limit, `turn_error`, or a live worker with no transcript progress for the interval, `no_progress`). Default wait still wakes for attention, and at once for an open `node ask` question (`asked: true`, `open_ask`): answer it with `run answer`",
+                "help": "Wait only for terminal status, ignoring non-terminal attention signals (including awaiting input, worker questions, a worker blocked before its first turn, `startup_blocked`, a live worker whose last model turn ended in an error or rate limit, `turn_error`, or a live worker with no transcript progress for the interval, `no_progress`). Default wait still wakes for attention, and at once for an open `node ask` question (`asked: true`, `open_ask`): answer it with `run answer`. A structured `pending_dialog` also wakes a default wait; inspect it with `run dialog`",
                 "value_names": [],
                 "takes_value": false,
                 "multiple": false,

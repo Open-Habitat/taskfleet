@@ -1,0 +1,53 @@
+{
+  "fixture_version": 1,
+  "run_id": "01ma2e040braf27b7svwrq1pabc",
+  "decision_wait_row": {
+    "status": "running",
+    "transport": "structured",
+    "asked": true,
+    "open_ask": {"ask_id": 17, "state": "open"},
+    "awaiting_input": false,
+    "pending_dialog": {
+      "id": "f17468a6-4f4f-440a-8bb9-28e19031e191",
+      "node_id": "n-0001",
+      "attempt": 0,
+      "generation": "98b6f74e-01ba-4c79-838a-4428ee299619",
+      "answer": {"kind": "select", "choices": 2},
+      "deadline": "2026-12-17T17:05:00Z"
+    },
+    "transport_lost": false,
+    "reconnect_unverified": false,
+    "landed": false
+  },
+  "private_dialog_detail": {
+    "id": "f17468a6-4f4f-440a-8bb9-28e19031e191",
+    "node_id": "n-0001",
+    "attempt": 0,
+    "generation": "98b6f74e-01ba-4c79-838a-4428ee299619",
+    "answer": {"kind": "select", "choices": 2},
+    "deadline": "2026-12-17T17:05:00Z",
+    "detail": {"title": "Choose scope", "options": ["One file", "All matching files"]}
+  },
+  "loss_wait_row": {
+    "status": "running",
+    "transport": "structured",
+    "transport_lost": true,
+    "reconnect_unverified": false,
+    "error": "transport_lost",
+    "unresolved_delivery": ["6926734e-ea97-49fb-9c52-87f0b0662f39"],
+    "landed": false
+  },
+  "uncertain_receipt": {
+    "run_id": "01ma2e040braf27b7svwrq1pabc",
+    "node": "n-0001",
+    "attempt": 0,
+    "generation": "98b6f74e-01ba-4c79-838a-4428ee299619",
+    "request_id": "6926734e-ea97-49fb-9c52-87f0b0662f39",
+    "message_id": "6926734e-ea97-49fb-9c52-87f0b0662f39",
+    "target": {"kind": "follow_up"},
+    "delivery": "uncertain",
+    "queued_at": "2026-12-17T17:04:00Z",
+    "body_available": true,
+    "read_or_acted": "unconfirmed"
+  }
+}

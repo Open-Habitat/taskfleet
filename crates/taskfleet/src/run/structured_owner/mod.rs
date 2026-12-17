@@ -6,6 +6,7 @@ mod duplex;
 mod manager;
 mod outbox;
 mod owner;
+pub(super) mod parent;
 mod pi;
 
 use std::fs::File;
@@ -420,6 +421,7 @@ struct State {
     cancelled: bool,
     lost: bool,
     reconnect_unverified: bool,
+    status: taskfleet_core::Status,
     ledger: Ledger,
 }
 
@@ -478,70 +480,96 @@ fn locked<T>(
     paths: &RunPaths,
     f: impl FnOnce(&RunPaths, &LockedRun<'_>, State) -> Result<T, CliError>,
 ) -> Result<T, CliError> {
+    locked_inner(paths, false, f)
+}
+
+fn locked_inner<T>(
+    paths: &RunPaths,
+    include_closed: bool,
+    f: impl FnOnce(&RunPaths, &LockedRun<'_>, State) -> Result<T, CliError>,
+) -> Result<T, CliError> {
+    let root = published_root(paths)?;
+    let guard = RunLock::acquire_existing(&paths.lock()).map_err(from_core)?;
+    check_transport(paths)?;
+    taskfleet_core::replay_unapplied_unlocked(&guard.witness(), paths).map_err(from_core)?;
+    let state = read_state(paths, root, include_closed)?;
+    f(paths, &guard.witness(), state)
+}
+
+fn published_root(paths: &RunPaths) -> Result<&Path, CliError> {
     writer_fence::open_directory(&paths.root, 3, false).map_err(error)?;
-    let root = paths
-        .root
-        .parent()
-        .and_then(Path::parent)
-        .ok_or_else(|| error("run has no state root"))?;
+    let root = outbox::root(paths);
     if paths.root != root.join("runs").join(paths.run_id.as_str()) {
         return Err(error(
             "attempt is not in the canonical published state home",
         ));
     }
-    let (guard, state) = {
-        let guard = RunLock::acquire_existing(&paths.lock()).map_err(from_core)?;
-        taskfleet_core::replay_unapplied_unlocked(&guard.witness(), paths).map_err(from_core)?;
-        let manifest = taskfleet_core::read_manifest(paths).map_err(from_core)?;
-        let node = taskfleet_core::read_node(paths, &node_id()).map_err(from_core)?;
-        if manifest.transport != WorkerTransport::Structured || manifest.status.is_terminal() {
-            return Err(error("not a live structured run"));
-        }
-        let mut state = State {
-            node,
-            cgroup: None,
-            dispatch: Dispatch::Held,
-            cancelled: false,
-            lost: false,
-            reconnect_unverified: false,
-            ledger: Ledger::default(),
-        };
-        let a = state.attempt()?;
-        if a.epoch.state_home_digest != home_digest(root) || !is_fixture(a) {
-            return Err(error("no qualified fixture attempt for this state home"));
-        }
-        let epoch = a.epoch.clone();
-        for ev in taskfleet_core::read_all_events(&paths.events()).map_err(from_core)? {
-            if ev.node_id.as_ref() != Some(&epoch.node_id) {
-                continue;
-            }
-            if ev.kind == delivery::EVENT {
-                state
-                    .ledger
-                    .apply(serde_json::from_value(ev.data).map_err(error)?, ev.ts)
-                    .map_err(error)?;
-                continue;
-            }
-            if ev.kind != ATTEMPT_CONTROL {
-                continue;
-            }
-            let control: AttemptControl = serde_json::from_value(ev.data).map_err(error)?;
-            if control.epoch != epoch {
-                continue;
-            }
-            match control.fact {
-                Fact::Scope { cgroup } => state.cgroup = Some(cgroup),
-                Fact::Authorize => state.dispatch = Dispatch::Authorized,
-                Fact::Sending => state.dispatch = Dispatch::Claimed,
-                Fact::Cancelled => state.cancelled = true,
-                Fact::TransportLost => state.lost = true,
-                Fact::ReconnectUnverified => state.reconnect_unverified = true,
-                Fact::Reconnected => state.reconnect_unverified = false,
-            }
-        }
-        (guard, state)
+    Ok(root)
+}
+
+fn check_transport(paths: &RunPaths) -> Result<Manifest, CliError> {
+    let m = taskfleet_core::read_manifest(paths).map_err(from_core)?;
+    if m.transport != WorkerTransport::Structured {
+        return Err(CliError::user(
+            "structured_controls_unsupported",
+            "run does not use structured transport",
+        ));
+    }
+    Ok(m)
+}
+
+// Called under a shared lock for read-only inspection or under the exclusive
+// lock after replay for control commands and owner writes.
+fn read_state(paths: &RunPaths, root: &Path, include_closed: bool) -> Result<State, CliError> {
+    let manifest = check_transport(paths)?;
+    let node = taskfleet_core::read_node(paths, &node_id()).map_err(from_core)?;
+    if !include_closed && manifest.status.is_terminal() {
+        return Err(error("not a live structured run"));
+    }
+    let mut state = State {
+        node,
+        status: manifest.status,
+        cgroup: None,
+        dispatch: Dispatch::Held,
+        cancelled: false,
+        lost: false,
+        reconnect_unverified: false,
+        ledger: Ledger::default(),
     };
-    f(paths, &guard.witness(), state)
+    let a = state.attempt()?;
+    if a.epoch.state_home_digest != home_digest(root) || !is_fixture(a) {
+        return Err(error("no qualified fixture attempt for this state home"));
+    }
+    let epoch = a.epoch.clone();
+    for ev in taskfleet_core::read_all_events(&paths.events()).map_err(from_core)? {
+        if ev.seq > manifest.applied_seq || ev.node_id.as_ref() != Some(&epoch.node_id) {
+            continue;
+        }
+        if ev.kind == delivery::EVENT {
+            state
+                .ledger
+                .apply(serde_json::from_value(ev.data).map_err(error)?, ev.ts)
+                .map_err(error)?;
+            continue;
+        }
+        if ev.kind != ATTEMPT_CONTROL {
+            continue;
+        }
+        let control: AttemptControl = serde_json::from_value(ev.data).map_err(error)?;
+        if control.epoch != epoch {
+            continue;
+        }
+        match control.fact {
+            Fact::Scope { cgroup } => state.cgroup = Some(cgroup),
+            Fact::Authorize => state.dispatch = Dispatch::Authorized,
+            Fact::Sending => state.dispatch = Dispatch::Claimed,
+            Fact::Cancelled => state.cancelled = true,
+            Fact::TransportLost => state.lost = true,
+            Fact::ReconnectUnverified => state.reconnect_unverified = true,
+            Fact::Reconnected => state.reconnect_unverified = false,
+        }
+    }
+    Ok(state)
 }
 
 pub(crate) fn verify_fixture(paths: &RunPaths, manifest: &Manifest) -> Result<(), CliError> {

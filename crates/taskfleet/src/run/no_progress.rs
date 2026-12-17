@@ -147,7 +147,8 @@ pub fn silent_since(
     other_attention: bool,
     now: Timestamp,
 ) -> Option<Timestamp> {
-    let eligible = manifest.lifecycle == Lifecycle::Autonomous
+    let eligible = manifest.transport.is_terminal()
+        && manifest.lifecycle == Lifecycle::Autonomous
         && manifest.agent_owner == AgentOwner::Taskfleet
         && manifest.node_count == 1
         && !manifest.status.is_terminal()

@@ -1,0 +1,43 @@
+{
+  "fixture_version": 1,
+  "run_id": "01ma2e040braf27b7svwrq1pabc",
+  "live_row": {
+    "node_id": "n-0001",
+    "harness": "pi",
+    "attempt": 0,
+    "session_id": "8df42121-a4ce-4b6a-846b-cd826baaf2d9",
+    "original_cwd": "/home/alice/work/example",
+    "worktree_path": "/home/alice/work/example",
+    "support": "supported",
+    "capture_status": null,
+    "live": {"anchor": "state-root", "path": "runs/01ma2e040braf27b7svwrq1pabc/pi-rpc-session.jsonl", "availability": "available"},
+    "original": {"anchor": "run-root", "path": null, "availability": "not-recorded"}
+  },
+  "native_header": {
+    "type": "session", "version": 3, "id": "8df42121-a4ce-4b6a-846b-cd826baaf2d9",
+    "cwd": "/home/alice/work/example", "timestamp": "2026-12-17T17:03:00Z"
+  },
+  "native_entries": [
+    {"type": "message", "id": "b8bdb998", "parentId": null, "timestamp": "2026-12-17T17:03:01Z",
+      "message": {"role": "user", "content": [{"type": "text", "text": "Check the example."}], "timestamp": 1797526981000}},
+    {"type": "message", "id": "f33aa311", "parentId": "b8bdb998", "timestamp": "2026-12-17T17:03:03Z",
+      "message": {"role": "assistant", "content": [{"type": "text", "text": "The example passes."}], "stopReason": "stop", "timestamp": 1797526983000}}
+  ],
+  "scenarios": [
+    {"name": "first-open", "visible": true, "transcript_row_overrides": {}, "native_entry_ids": ["b8bdb998"], "expect_open": "live", "expect_timeline_ids": ["b8bdb998"]},
+    {"name": "reconnect", "visible": true, "transcript_row_overrides": {}, "native_entry_ids": ["b8bdb998", "f33aa311"], "expect_open": "live", "expect_timeline_ids": ["b8bdb998", "f33aa311"]},
+    {"name": "archive", "visible": true, "transcript_row_overrides": {
+      "capture_status": "complete",
+      "live": {"anchor": "state-root", "path": null, "availability": "missing"},
+      "original": {"anchor": "run-root", "path": "evidence/n-0001/pi-session.original.jsonl", "availability": "available"}
+    }, "native_entry_ids": ["b8bdb998", "f33aa311"], "expect_open": "original", "expect_timeline_ids": ["b8bdb998", "f33aa311"]},
+    {"name": "archive-disappeared", "visible": true, "transcript_row_overrides": {
+      "capture_status": "complete",
+      "live": {"anchor": "state-root", "path": null, "availability": "missing"},
+      "original": {"anchor": "run-root", "path": null, "availability": "missing"}
+    }, "expect_open": null, "expect_reader_state": "missing"},
+    {"name": "bounded-reader", "visible": true, "transcript_row_overrides": {}, "native_entry_ids": ["b8bdb998", "f33aa311"],
+      "reader_entry_limit": 1, "expect_open": "live", "expect_reader_state": "truncated", "expect_visible_prefix_ids": ["b8bdb998"]},
+    {"name": "visibility-revoked", "visible": false, "transcript_row_overrides": {}, "expect_open": null, "expect_reader_state": "denied"}
+  ]
+}

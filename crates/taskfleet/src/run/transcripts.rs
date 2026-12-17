@@ -3,10 +3,14 @@
 //! observation: live-source removal follows the durable archive event and is
 //! not locked. Neither a path nor availability grants writer/resume authority.
 
+use std::io::{BufRead, BufReader, Read};
+use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path};
 
 use serde::Serialize;
 use taskfleet_core::{EvidenceStatus, Manifest, Node, RunPaths};
+
+pub(super) const STRUCTURED_PI_FILE: &str = "pi-rpc-session.jsonl";
 
 #[derive(Debug, Serialize)]
 pub struct TranscriptPath {
@@ -61,6 +65,126 @@ fn observe(
     view
 }
 
+// Structured readers must use the recorded binding and an anchored original,
+// never the adapter's opaque resume handle. Validate the opened fd, not a
+// path followed by another open. The consumer must repeat this on its open.
+fn observe_structured(
+    base: &Path,
+    path: Option<&str>,
+    anchor: &'static str,
+    session: &str,
+    cwd: &str,
+) -> TranscriptPath {
+    let mut view = TranscriptPath {
+        anchor,
+        path: None,
+        availability: "not-recorded",
+    };
+    let Some(path) = path else { return view };
+    view.availability = "unavailable";
+    let relative = Path::new(path);
+    if path.is_empty()
+        || relative
+            .components()
+            .any(|c| !matches!(c, Component::Normal(_)))
+    {
+        return view;
+    }
+    let abs = base.join(relative);
+    let Some((parent, name)) = abs
+        .parent()
+        .zip(abs.file_name().and_then(|n| n.to_str()))
+        .filter(|(_, n)| !n.contains('\0'))
+    else {
+        return view;
+    };
+    let private_depth = if anchor == "state-root" { 1 } else { 3 };
+    let Ok(dir) = super::writer_fence::open_directory(
+        parent,
+        private_depth + relative.components().count() - 1,
+        false,
+    ) else {
+        if std::fs::symlink_metadata(&abs).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+        {
+            view.availability = "missing";
+        }
+        return view;
+    };
+    let Ok(file) = super::writer_fence::open_at(&dir, name, libc::O_RDONLY | libc::O_NONBLOCK, 0)
+    else {
+        if std::fs::symlink_metadata(&abs).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+        {
+            view.availability = "missing";
+        }
+        return view;
+    };
+    let valid_file = file.metadata().is_ok_and(|m| {
+        m.is_file()
+            && m.uid() == unsafe { libc::geteuid() }
+            && m.mode() & 0o7777 == 0o600
+            && m.nlink() == 1
+    });
+    let mut line = Vec::new();
+    if valid_file
+        && BufReader::new(file.take(4096))
+            .read_until(b'\n', &mut line)
+            .is_ok()
+        && line.last() == Some(&b'\n')
+        && serde_json::from_slice::<serde_json::Value>(&line).is_ok_and(|h| {
+            h["type"] == "session" && h["version"] == 3 && h["id"] == session && h["cwd"] == cwd
+        })
+    {
+        view.path = Some(path.to_owned());
+        view.availability = "available";
+    }
+    view
+}
+
+fn structured_pi(root: &Path, paths: &RunPaths, node: &Node) -> Option<NodeTranscript> {
+    let a = node.structured_attempt.as_deref()?;
+    if a.candidate.harness != "pi"
+        || a.candidate.adapter_revision != taskfleet_core::structured::delivery::PI_RPC
+    {
+        return None;
+    }
+    let session = a.session.as_ref().map(|s| s.session_id.as_str());
+    let evidence = node
+        .evidence
+        .as_ref()
+        .filter(|e| e.attempt == a.epoch.attempt && session == Some(e.session_id.as_str()));
+    let cwd = evidence
+        .map(|e| e.original_cwd.as_str())
+        .or(node.worktree_path.as_deref());
+    let live_path = format!("runs/{}/{STRUCTURED_PI_FILE}", paths.run_id);
+    let bound = session.zip(cwd);
+    Some(NodeTranscript {
+        node_id: node.node_id.to_string(),
+        harness: Some("pi".into()),
+        attempt: Some(a.epoch.attempt),
+        session_id: session.map(str::to_owned),
+        original_cwd: bound.map(|(_, cwd)| cwd.to_owned()),
+        worktree_path: node.worktree_path.clone(),
+        support: "supported",
+        capture_status: evidence.map(|e| e.status),
+        live: observe_structured(
+            root,
+            bound.map(|_| live_path.as_str()),
+            "state-root",
+            session.unwrap_or_default(),
+            cwd.unwrap_or_default(),
+        ),
+        original: observe_structured(
+            &paths.root,
+            evidence
+                .and_then(|e| e.transcript_path.as_deref())
+                .filter(|p| Some(*p) != evidence.and_then(|e| e.resume_path.as_deref())),
+            "run-root",
+            session.unwrap_or_default(),
+            cwd.unwrap_or_default(),
+        ),
+    })
+}
+
 pub(crate) fn views(
     root: &Path,
     paths: &RunPaths,
@@ -70,6 +194,12 @@ pub(crate) fn views(
     let mut views: Vec<_> = nodes
         .iter()
         .map(|node| {
+            if let Some(view) = (!manifest.transport.is_terminal())
+                .then(|| structured_pi(root, paths, node))
+                .flatten()
+            {
+                return view;
+            }
             let evidence = node.evidence.as_ref();
             // Evidence is an exact per-node Pi binding; never infer a session from
             // filenames, timestamps, the current profile, or caller-owned Pi state.

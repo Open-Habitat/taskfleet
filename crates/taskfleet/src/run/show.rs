@@ -279,6 +279,12 @@ pub fn run(run_id: &str, spec: &OutputSpec, warnings: &[String]) -> Result<(), C
             caller_agent: node.as_ref().and_then(|n| n.caller_pi_lifecycle.clone()),
             evidence: node.and_then(|n| n.evidence),
         };
+        let controls = super::controls::view(
+            &paths,
+            &manifest,
+            nodes.iter().find(|n| n.node_id.as_str() == DEFAULT_NODE_ID),
+            now,
+        )?;
         Ok(Some((
             manifest,
             counts,
@@ -296,6 +302,7 @@ pub fn run(run_id: &str, spec: &OutputSpec, warnings: &[String]) -> Result<(), C
             landing,
             nodes,
             transcripts,
+            controls,
         )))
     })
     .map_err(from_core)?;
@@ -316,6 +323,7 @@ pub fn run(run_id: &str, spec: &OutputSpec, warnings: &[String]) -> Result<(), C
         landing,
         nodes,
         transcripts,
+        controls,
     ) = match scanned {
         Some(v) => v,
         None => {
@@ -378,7 +386,7 @@ pub fn run(run_id: &str, spec: &OutputSpec, warnings: &[String]) -> Result<(), C
     // `data.supervisor` / `data.status` / `data.kind` read identically across
     // both verbs (issue `run-show-json-null-fields`). `manifest` keeps the full
     // nested detail alongside it.
-    let summary = crate::run::dto::RunSummary::from(&manifest)
+    let mut summary = crate::run::dto::RunSummary::from(&manifest)
         .with_node_transcripts(transcripts)
         .with_worktree_path(landing.worktree_path.clone())
         .with_supervisor(supervisor)
@@ -401,6 +409,7 @@ pub fn run(run_id: &str, spec: &OutputSpec, warnings: &[String]) -> Result<(), C
             crate::run::telemetry::counts(&telemetry),
             telemetry_warning.is_none(),
         );
+    summary.controls = controls;
     let attach = super::attach::discover(&paths, &manifest, &nodes);
     let payload = ShowPayload {
         attach,
@@ -519,6 +528,9 @@ pub fn run(run_id: &str, spec: &OutputSpec, warnings: &[String]) -> Result<(), C
                         payload.manifest.run_id
                     ),
                 }
+            }
+            if let Some(controls) = &payload.summary.controls {
+                controls.print(run_id);
             }
             if let Some(ask) = &payload.summary.open_ask {
                 println!(

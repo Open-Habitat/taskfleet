@@ -476,6 +476,7 @@ fn command_writes_state(command: &Command) -> bool {
             | crate::run::RunAction::SettlementIntent { .. }
             | crate::run::RunAction::Cancel { .. }
             | crate::run::RunAction::Message { .. }
+            | crate::run::RunAction::Reply { .. }
             | crate::run::RunAction::Answer { .. }
             | crate::run::RunAction::Escalate { .. }
             | crate::run::RunAction::Reattach { .. }
@@ -486,6 +487,8 @@ fn command_writes_state(command: &Command) -> bool {
             | crate::run::RunAction::List { .. }
             | crate::run::RunAction::Show { .. }
             | crate::run::RunAction::Attach { .. }
+            | crate::run::RunAction::Dialog { .. }
+            | crate::run::RunAction::Receipt { .. }
             | crate::run::RunAction::Wait { .. } => false,
         },
         Command::Event { action } => match action {

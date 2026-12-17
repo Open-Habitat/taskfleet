@@ -467,7 +467,16 @@ impl TurnErrorView {
             idle_secs: now.duration_since(error.last_write).as_secs().max(0),
             grace_secs: error.grace.map_or(0, |grace| grace.as_secs()),
             worker_pid: node.agent_pid,
-            resume_hint: resume_hint(manifest.run_id.as_str(), error.kind),
+            resume_hint: if manifest.transport.is_terminal() {
+                resume_hint(manifest.run_id.as_str(), error.kind)
+            } else {
+                let timing = if error.kind == TurnErrorKind::RateLimit {
+                    "After the limit resets, use"
+                } else {
+                    "Use"
+                };
+                format!("{timing} `taskfleet run message {} --idempotency-key <new-key> --body-file <instruction-file>` and inspect the returned request with `run receipt`", manifest.run_id)
+            },
         }
     }
 }

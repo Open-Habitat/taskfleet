@@ -21,7 +21,7 @@ use crate::error::CliError;
 const VERSION: &str = "1.10.0";
 const POLICY: &str = "fixture-only-no-project-config";
 const MODEL: &str = "fixture/model";
-const SESSION: &str = "pi-rpc-session.jsonl";
+use crate::run::transcripts::STRUCTURED_PI_FILE as SESSION;
 const CONFIG: &str = "pi-rpc-config";
 const CAPS: &[&str] = &["correlated-delivery", "typed-dialog", "worker-v1"];
 

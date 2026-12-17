@@ -52,7 +52,10 @@
 //! `asked: true` and `open_ask` (with a copyable `run answer` hint); it is not
 //! an error and never grades as one. An escalated, answered, timed-out, or
 //! expired question does not return the wait, and `--terminal` ignores
-//! questions as it ignores other attention.
+//! questions as it ignores other attention. A structured native dialog also
+//! wakes a default wait without error, independently of `node ask`. Transport
+//! loss or failed owner reconnect wake with error attention, not a lifecycle
+//! change. Unresolved request IDs remain inspectable after the attempt stops.
 //!
 //! ## Startup-blocked workers
 //!
@@ -344,6 +347,10 @@ struct RunOutcome {
     /// The default node's open question, whether or not it woke the wait.
     #[serde(skip_serializing_if = "Option::is_none")]
     open_ask: Option<crate::run::ask::OpenAskView>,
+    #[serde(flatten, skip_serializing_if = "Option::is_none")]
+    controls: Option<super::controls::ControlView>,
+    #[serde(skip)]
+    settled_control_error: bool,
     /// How the default node's most recent question ended.
     #[serde(skip_serializing_if = "Option::is_none")]
     last_ask: Option<crate::run::ask::LastAskView>,
@@ -542,6 +549,7 @@ pub fn run(args: Args<'_>) -> Result<(), CliError> {
             latched.awaiting_input = None;
             latched.caller = None;
             latched.ask = None;
+            latched.control_error = None;
             latched.startup_woke = false;
             if let Some(hint) = latched.no_progress.as_mut() {
                 hint.woke = false;
@@ -617,6 +625,7 @@ type ProgressKey = (
     bool,
     bool,
     bool,
+    Option<(Option<uuid::Uuid>, bool, bool)>,
 );
 
 fn wait_loop(
@@ -670,6 +679,11 @@ fn wait_loop(
                 startup_woke: settle.startup_woke,
                 no_progress: settle.no_progress.clone(),
                 turn_error: settle.turn_error.clone(),
+                control_error: settle
+                    .controls
+                    .as_ref()
+                    .and_then(super::controls::ControlView::wake_error),
+                controls: settle.controls.clone(),
             };
             // A run is settled when it reaches a terminal status, OR when it is
             // stalled (a supervisor that died — before creating any node, or
@@ -685,6 +699,11 @@ fn wait_loop(
                         || settle.attention
                         || settle.round.is_some()
                         || settle.ask.is_some()
+                        || settle_now[i].control_error.is_some()
+                        || settle
+                            .controls
+                            .as_ref()
+                            .is_some_and(|c| c.pending_dialog.is_some())
                         || settle.startup_woke
                         || settle.no_progress.as_ref().is_some_and(|h| h.woke)
                         || settle.turn_error.as_ref().is_some_and(|h| h.woke)
@@ -710,6 +729,13 @@ fn wait_loop(
                 settle.startup.is_some(),
                 settle.no_progress.is_some(),
                 settle.turn_error.is_some(),
+                settle.controls.as_ref().map(|c| {
+                    (
+                        c.pending_dialog.as_ref().map(|d| d.id),
+                        c.transport_lost,
+                        c.reconnect_unverified,
+                    )
+                }),
             );
             if progress && prev[i] != Some(key) {
                 emit_progress(run_id, &settle);
@@ -820,6 +846,7 @@ struct Settle {
     /// The live worker stopped on an errored model turn (see
     /// [`crate::run::turn_error`]); below startup-blocked.
     turn_error: Option<TurnError>,
+    controls: Option<super::controls::ControlView>,
 }
 
 /// A visible turn-error hint and whether it wakes this wait now
@@ -857,6 +884,8 @@ struct LatchedSettle {
     startup_woke: bool,
     no_progress: Option<NoProgress>,
     turn_error: Option<TurnError>,
+    controls: Option<super::controls::ControlView>,
+    control_error: Option<&'static str>,
 }
 
 /// Read a run's [`Settle`] snapshot under the shared lock. `None` when the run
@@ -997,8 +1026,10 @@ fn current_settle(
                 view: crate::run::no_progress::NoProgressView::build(&m, n, since, now),
                 woke: crate::run::no_progress::wakes_wait(since, wait_started_at, now),
             });
+        let controls = super::controls::view(paths, &m, node.as_ref(), now)?;
         Ok(Some(Settle {
             status: m.status,
+            controls,
             stall,
             attention,
             attention_reason,
@@ -1201,6 +1232,11 @@ fn read_outcome(
     // "supervisor died mid-run" from "worker skipped run merge" without
     // re-deriving it.
     let report_only = status == Status::Done && !merged;
+    let mut controls = latched.controls;
+    if let Some(view) = controls.as_mut().filter(|_| status.is_terminal()) {
+        view.close_dialogs();
+    }
+    let control_error = latched.control_error.filter(|_| !status.is_terminal());
     let error = if report_only && !preserved_work.is_empty() {
         Some(
             "done run still owns worktree or branch; inspect preserved_work in run show/wait, then remove it with run discard"
@@ -1225,6 +1261,8 @@ fn read_outcome(
         Some(detail.reason.to_string())
     } else if settled_no_progress {
         Some(crate::run::no_progress::REASON.to_string())
+    } else if let Some(reason) = control_error {
+        Some(reason.to_string())
     } else if matches!(status, Status::Failed | Status::Cancelled) {
         report
             .as_ref()
@@ -1317,6 +1355,8 @@ fn read_outcome(
             && latched.round.is_some()
             && latched.round_interrupted,
         resident: git_inputs.resident,
+        controls,
+        settled_control_error: control_error.is_some(),
         asked: !status.is_terminal() && latched.ask.is_some(),
         open_ask: if status.is_terminal() {
             None
@@ -1387,6 +1427,7 @@ fn any_settled_error(outcomes: &[RunOutcome], terminal_only: bool) -> bool {
             || o.settled_startup_blocked
             || o.settled_no_progress
             || o.settled_turn_error
+            || o.settled_control_error
             || o.caller_agent.as_ref().is_some_and(|v| v.settled_generation.is_some() && !matches!(o.status, "done" | "failed" | "cancelled"))
             // A confirmed merge may still be in the supervisor's teardown window.
             // A report-only success has no merge authority and must be reviewed.
@@ -1428,6 +1469,12 @@ fn emit_progress(run_id: &str, settle: &Settle) {
     }
     if let Some(ask_id) = ask {
         event["ask_id"] = serde_json::json!(ask_id);
+    }
+    if let Some(controls) = &settle.controls {
+        event["pending_dialog_id"] =
+            serde_json::json!(controls.pending_dialog.as_ref().map(|d| d.id));
+        event["transport_lost"] = serde_json::json!(controls.transport_lost);
+        event["reconnect_unverified"] = serde_json::json!(controls.reconnect_unverified);
     }
     if let Some((generation, needs_attention)) = caller {
         event["caller_agent"] =
@@ -1515,6 +1562,9 @@ fn emit(data: &WaitData, spec: &OutputSpec, warnings: &[String]) -> Result<(), C
                     );
                 } else if r.round_reported {
                     print!("  round_reported=true");
+                }
+                if let Some(controls) = &r.controls {
+                    controls.print(&r.run_id);
                 }
                 if let Some(a) = &r.open_ask {
                     print!(
@@ -1759,6 +1809,8 @@ mod tests {
             resident: None,
             asked: false,
             open_ask: None,
+            controls: None,
+            settled_control_error: false,
             last_ask: None,
         };
         let mk_round = || RunOutcome {
