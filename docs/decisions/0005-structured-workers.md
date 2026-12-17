@@ -5,16 +5,18 @@
 - **Builds on:** ADRs 0001, 0003 and 0004 and `direct-worker-launch`
 - **Issues:** ordered below, starting with `structured-attempt-state`
 
-## Open decisions for the maintainer
+## Maintainer decisions (17.12.2026)
 
-- **After qualification, which Linux profiles, if any, should switch by default?**
-  Keep explicit opt-in until the comparison below. A profile relying on a
-  wrapper, remote execution or isolation that cannot be reproduced must not
-  switch. No default change is needed for the first release.
-- **Only if Claude cannot prove its permission mode before work:** is a
-  separately packaged, pinned Agent SDK helper worth maintaining? Until a
-  replacement passes the same gate, keep that combination unavailable. This
-  does not block implementing or testing the direct adapter.
+- **Default.** No profile switches by default. The structured path is an
+  explicit opt-in that a person turns on for their own workers; in Open
+  Habitat it is an experimental-features switch, and from then on that
+  person's new workers use the structured path. Graduation to a default is a
+  later decision after that use.
+- **Claude.** Follow the approach most comparable products take: drive Claude
+  through a pinned Agent SDK helper whose permission callback decides each
+  tool request, rather than trusting a mode reported after start. Until that
+  helper passes the gate, the Claude combination stays unavailable on the
+  structured path.
 
 ## Context
 
