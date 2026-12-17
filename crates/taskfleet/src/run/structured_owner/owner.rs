@@ -493,7 +493,9 @@ impl Pipes {
                 return Err(error("cancelled"));
             }
             let a = s.attempt()?;
-            listener.answer(a)?;
+            // An exhausted or failing control endpoint cannot revoke a
+            // working byte stream. The supervisor separately grades reconnect.
+            let _ = listener.answer(a);
             if a.session.is_none() && Instant::now() >= startup {
                 return Err(error("fixture did not become ready"));
             }

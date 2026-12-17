@@ -24,6 +24,7 @@ struct Fixture {
     repo: PathBuf,
     executable: PathBuf,
     manager: PathBuf,
+    preflight: PathBuf,
     manager_log: PathBuf,
 }
 
@@ -71,6 +72,10 @@ impl Fixture {
             r"#!/usr/bin/python3
 import json, os, sys
 args = sys.argv[1:]
+if '--version' in args:
+    assert args == ['--user', '--expand-environment=no', '--version']
+    print('systemd ' + os.environ.get('FAKE_SYSTEMD_VERSION', '255'))
+    sys.exit(0)
 assert '--service-type=exec' in args
 assert '--property=KillMode=control-group' in args
 assert '--property=Restart=no' in args
@@ -84,11 +89,17 @@ with open(os.environ['FAKE_MANAGER_LOG'], 'a') as f:
 # Acknowledging StartTransientUnit does not prove a claim or grant retry.
 ",
         );
+        let preflight = root.join("systemctl");
+        exec_file(
+            &preflight,
+            "#!/bin/sh\n[ -z \"$FAKE_NO_MANAGER\" ] || exit 1\nprintf '255.1\\n'\n",
+        );
         let this = Self {
             home,
             repo,
             executable,
             manager,
+            preflight,
             manager_log,
         };
         common::create_private_dir_all(&this.root().join("runtime"));
@@ -102,6 +113,8 @@ with open(os.environ['FAKE_MANAGER_LOG'], 'a') as f:
     fn cmd(&self) -> Command {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_taskfleet"));
         cmd.env("TASKFLEET_HOME", self.root())
+            .env("TASKFLEET_TEST_STRUCTURED_HOME", self.root())
+            .env("TASKFLEET_TEST_SYSTEMCTL_BIN", &self.preflight)
             .env("HOME", self.root())
             .env("XDG_RUNTIME_DIR", self.root().join("runtime"))
             .env("SYSTEMD_RUN_BIN", &self.manager)
@@ -109,6 +122,8 @@ with open(os.environ['FAKE_MANAGER_LOG'], 'a') as f:
             .env("TMUX_BIN", "/nonexistent/tmux")
             .env("WORKMUX_BIN", "/nonexistent/workmux")
             .env_remove("TMUX")
+            .env_remove("FAKE_NO_MANAGER")
+            .env_remove("FAKE_SYSTEMD_VERSION")
             .env_remove("TASKFLEET_TEST_DIRECT_CRASH_AT");
         cmd
     }
@@ -218,6 +233,44 @@ fn creator_death_preserves_one_reservation_and_never_reruns_setup() {
             );
         }
     }
+}
+
+#[test]
+fn fixture_requires_opt_in_and_failed_preflight_leaves_the_start_unspent() {
+    let f = Fixture::new();
+    let refused = f
+        .cmd()
+        .env_remove("TASKFLEET_TEST_STRUCTURED_HOME")
+        .args(["attempt", "create", "--repo"])
+        .arg(&f.repo)
+        .args(["--source", "main", "--fixture"])
+        .arg(&f.executable)
+        .args(["--key", "not-opted-in"])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(!refused.status.success());
+    assert!(!f.root().join(".creating").exists());
+    let id = f.publish();
+    for (flag, value) in [("FAKE_SYSTEMD_VERSION", "253"), ("FAKE_NO_MANAGER", "yes")] {
+        let refused = f
+            .cmd()
+            .env(flag, value)
+            .args(["supervise", &id, "--once"])
+            .output()
+            .unwrap();
+        assert!(!refused.status.success());
+        assert!(f.node(&id).structured_attempt.unwrap().unit.is_none());
+        assert!(!f.manager_log.exists());
+    }
+    checked(f.cmd().args(["supervise", &id, "--once"]).output().unwrap());
+    assert_eq!(
+        std::fs::read_to_string(&f.manager_log)
+            .unwrap()
+            .lines()
+            .count(),
+        1
+    );
 }
 
 #[test]

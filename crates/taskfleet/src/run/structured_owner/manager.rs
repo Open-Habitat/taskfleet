@@ -36,10 +36,51 @@ fn manager_env(cmd: &mut Command) -> Result<(), CliError> {
     Ok(())
 }
 
+fn systemd_run() -> Command {
+    Command::new(std::env::var_os("SYSTEMD_RUN_BIN").unwrap_or_else(|| "systemd-run".into()))
+}
+
+fn query(cmd: Command) -> Result<String, CliError> {
+    match run_with_timeout(cmd, Duration::from_secs(2), 4096) {
+        TimedOutcome::Exited { status, stdout, .. } if status.success() => {
+            String::from_utf8(stdout.bytes).map_err(error)
+        }
+        _ => Err(error("cannot query the Linux user manager or client")),
+    }
+}
+
+pub(super) fn preflight() -> Result<(), CliError> {
+    let mut client = systemd_run();
+    manager_env(&mut client)?;
+    client.args(["--user", "--expand-environment=no", "--version"]);
+    let client = query(client)?;
+    // A fake may exercise this non-authoritative preflight, but claim,
+    // reconciliation and signalling always query the real user manager.
+    let mut server = Command::new(
+        std::env::var_os("TASKFLEET_TEST_SYSTEMCTL_BIN")
+            .unwrap_or_else(|| "/usr/bin/systemctl".into()),
+    );
+    manager_env(&mut server)?;
+    server.args(["--user", "show", "--property=Version", "--value"]);
+    let server = query(server)?;
+    let supported = |version: &str| {
+        version
+            .split(|c: char| !c.is_ascii_digit())
+            .next()
+            .and_then(|major| major.parse::<u32>().ok())
+            .is_some_and(|major| major >= 254)
+    };
+    if !client.strip_prefix("systemd ").is_some_and(supported) || !supported(&server) {
+        return Err(error(
+            "structured fixture ownership requires systemd client and user manager 254 or newer",
+        ));
+    }
+    Ok(())
+}
+
 pub(super) fn start(root: &Path, unit: &str, e: &AttemptEpoch) -> Result<(), CliError> {
     let exe = crate::self_exec::executable().map_err(error)?;
-    let mut cmd =
-        Command::new(std::env::var_os("SYSTEMD_RUN_BIN").unwrap_or_else(|| "systemd-run".into()));
+    let mut cmd = systemd_run();
     manager_env(&mut cmd)?;
     cmd.args([
         "--user",
@@ -131,15 +172,7 @@ fn show(unit: &str) -> Result<Unit, CliError> {
     let mut cmd = Command::new("/usr/bin/systemctl");
     manager_env(&mut cmd)?;
     cmd.args(["--user", "show", "--property=Id,LoadState,ActiveState,MainPID,InvocationID,ControlGroup,KillMode,Delegate,SendSIGKILL,Restart,Type,Transient", "--", unit]);
-    let TimedOutcome::Exited { status, stdout, .. } =
-        run_with_timeout(cmd, Duration::from_secs(2), 4096)
-    else {
-        return Err(error("cannot query exact user unit"));
-    };
-    if !status.success() {
-        return Err(error("cannot query exact user unit"));
-    }
-    parse_show(unit, &stdout.bytes)
+    parse_show(unit, query(cmd)?.as_bytes())
 }
 
 fn parse_show(unit: &str, bytes: &[u8]) -> Result<Unit, CliError> {
@@ -234,7 +267,19 @@ pub(super) fn claim(unit: &str) -> Result<(AttemptClaim, String), CliError> {
     Ok((claim, cgroup))
 }
 
-pub(super) fn contained(unit: &str, claim: &AttemptClaim, cgroup: &str) -> bool {
+fn process_gone(expected: &ProcessBirth) -> bool {
+    match stat_birth(expected.pid) {
+        Ok((zombie, birth)) => zombie || &birth != expected,
+        Err(e) => e.kind() == std::io::ErrorKind::NotFound,
+    }
+}
+
+pub(super) fn contained(
+    unit: &str,
+    claim: &AttemptClaim,
+    child: Option<&ProcessBirth>,
+    cgroup: &str,
+) -> bool {
     if claim.uid != uid() {
         return false;
     }
@@ -247,13 +292,10 @@ pub(super) fn contained(unit: &str, claim: &AttemptClaim, cgroup: &str) -> bool 
     let Ok(boot) = boot_id() else {
         return false;
     };
-    if boot == claim.boot_id {
-        match stat_birth(claim.owner.pid) {
-            Ok((true, _)) => (),
-            Ok((false, birth)) if birth != claim.owner => (),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
-            _ => return false,
-        }
+    if boot == claim.boot_id
+        && (!process_gone(&claim.owner) || child.is_some_and(|birth| !process_gone(birth)))
+    {
+        return false;
     }
     // A unit's inactive state alone is not proof of no descendants.
     match fs::read_to_string(group.join("cgroup.events")) {

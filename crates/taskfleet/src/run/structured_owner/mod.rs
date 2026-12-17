@@ -137,6 +137,13 @@ fn create(
     no_hooks: bool,
 ) -> Result<(), CliError> {
     let root = crate::home::root_dir()?;
+    if std::env::var_os("TASKFLEET_TEST_STRUCTURED_HOME")
+        .as_deref()
+        .map(Path::new)
+        != Some(root.as_path())
+    {
+        return Err(error("structured fixture creation is disabled; explicitly select a disposable TASKFLEET_HOME and set TASKFLEET_TEST_STRUCTURED_HOME to that canonical path"));
+    }
     writer_fence::preflight(&root)?;
     if root.canonicalize().map_err(error)? != root {
         return Err(error("use a canonical state home"));
@@ -411,6 +418,15 @@ pub(crate) fn verify_fixture(paths: &RunPaths) -> Result<(), CliError> {
 fn request_launch(paths: &RunPaths) -> Result<(), CliError> {
     let root = crate::home::root_dir()?;
     let _admission = admission::admit(&root)?;
+    let may_request = locked(paths, |_, _, s| {
+        let a = s.attempt()?;
+        Ok(a.unit.is_none() && !a.contained && !s.cancelled)
+    })?;
+    if may_request {
+        // A missing user bus or unsupported client must not consume the one
+        // start request. After intent is durable, any failed start is ambiguous.
+        manager::preflight()?;
+    }
     let launch = locked(paths, |paths, w, state| {
         let a = state.attempt()?;
         if a.unit.is_some() || a.contained {
@@ -490,10 +506,14 @@ fn tick(paths: &RunPaths, since: &mut Instant) -> Result<bool, CliError> {
     if let Ok(cursor) = owner::reconnect(&a) {
         *since = Instant::now();
         authorize_reconnect(paths, &a, cursor)?;
-    } else if manager::contained(&unit, claim, &cgroup) {
+    } else if manager::contained(&unit, claim, a.child.as_ref(), &cgroup) {
         return locked(paths, |paths, w, s| {
             let current = s.attempt()?;
-            if current.epoch != a.epoch || current.claim != a.claim || current.contained {
+            if current.epoch != a.epoch
+                || current.claim != a.claim
+                || current.child != a.child
+                || current.contained
+            {
                 return Ok(false);
             }
             if current.child.is_some() && s.node.worker_exit.is_none() && !s.lost {

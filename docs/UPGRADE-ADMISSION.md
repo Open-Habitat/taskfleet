@@ -91,12 +91,15 @@ back to the older behaviour for those fields until it settles. A run whose
 supervisor pid record is unreadable cannot be classified and refuses
 `upgrade_state_unverifiable` even with the flag.
 
-State schema 5 reserves a structured transport and durable attempt ownership.
-There is no structured launcher in the state-only implementation. If the gate
-encounters a published structured record, it refuses even with
-`--allow-live-runs`: terminal PIDs or terminal status cannot prove absence of a
-separate manager invocation or unfinished teardown. Existing terminal state
-schemas remain readable; a live schema-4 writer cannot cross into schema 5.
+State schema 5 includes structured attempt ownership. No production profile
+selects it. The internal Linux test fixture requires systemd 254 or later,
+cgroup v2, and an explicit `TASKFLEET_TEST_STRUCTURED_HOME` matching a
+disposable, canonical `TASKFLEET_HOME`; do not create fixtures in an
+installation's state home.
+The gate refuses published structured records even with `--allow-live-runs`:
+terminal PIDs cannot establish containment, and the fixture cannot settle or
+tear down a run. Existing terminal state schemas remain readable; a live
+schema-4 writer cannot cross into schema 5.
 
 Accepted runs keep calling the executable path that created them: their
 worker launchers and Claude hooks embed it, for example a versioned
