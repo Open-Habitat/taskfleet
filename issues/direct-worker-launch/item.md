@@ -47,3 +47,7 @@ Independent Astra/Fable review completed. Corrected the pane absence check; adde
 ### 2026-12-17T11:26:13Z · @taskfleet-worker
 
 The first full release gate caught a real parallel-launch race: both Pi creators tried to create the shared session directory and one received EEXIST. Directory initialization now checks what won the race and still refuses symlinks. The concurrent launch fixture remains part of the gate.
+
+### 2026-12-17T11:32:13Z · @taskfleet-worker
+
+The concurrency matrix also exposed Git’s immediate refusal when a sibling creator holds the repository config lock. The direct path retries only the idempotent comparison-base write for a bounded interval; a focused fixture steals the first config lock and checks the written value.

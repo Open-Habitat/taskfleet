@@ -230,6 +230,20 @@ fn git(cwd: &Path, args: &[&str]) -> Result<String, CliError> {
         .map_err(|e| CliError::system("direct_git_failed", format!("Git output is not UTF-8: {e}")))
 }
 
+fn write_comparison_base(plan: &Plan) -> Result<(), CliError> {
+    let key = format!("branch.{}.workmux-base", plan.branch);
+    let write = || git(&plan.repo, &["config", "--local", &key, &plan.source]).map(drop);
+    // All worktrees share .git/config. Git refuses immediately when another
+    // writer holds its lock; setting this exact value is safe to retry.
+    for delay_ms in [25, 50, 100, 200, 400] {
+        if write().is_ok() {
+            return Ok(());
+        }
+        std::thread::sleep(Duration::from_millis(delay_ms));
+    }
+    write()
+}
+
 fn real_directory(path: &Path) -> Result<(), CliError> {
     match std::fs::create_dir(path) {
         Ok(()) => {}
@@ -466,15 +480,7 @@ fn start(
     )?;
     crash_at("git");
     verify(plan)?;
-    git(
-        &plan.repo,
-        &[
-            "config",
-            "--local",
-            &format!("branch.{}.workmux-base", plan.branch),
-            &plan.source,
-        ],
-    )?;
+    write_comparison_base(plan)?;
     if !req.no_hooks {
         preparation.setup.run(
             plan,

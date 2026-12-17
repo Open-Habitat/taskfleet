@@ -319,6 +319,44 @@ other_key: "ignored"
 }
 
 #[test]
+fn comparison_base_survives_a_busy_git_config() {
+    let f = Fixture::new();
+    let competed = f.root.path().join("competed");
+    let wrapper = f.script(
+        "git-with-busy-config",
+        &format!(
+            r#"#!/bin/sh
+if [ "$1" = config ] && [ "$2" = --local ] && [ ! -e '{marker}' ]; then
+    : > '{marker}'
+    : > .git/config.lock
+    '{git}' "$@"
+    code=$?
+    /bin/rm .git/config.lock
+    exit "$code"
+fi
+exec '{git}' "$@"
+"#,
+            git = f.bin.join("git").display(),
+            marker = competed.display()
+        ),
+    );
+    let mut cmd = f.create("comparison base");
+    let result = success(
+        cmd.env("GIT_BIN", wrapper)
+            .args(["--worker-launch", "direct", "--harness", "claude"])
+            .output()
+            .unwrap(),
+    );
+    assert!(competed.is_file());
+    let value = parse(&result.stdout);
+    let branch = value["data"]["branch"].as_str().unwrap();
+    assert_eq!(
+        f.git(&["config", "--get", &format!("branch.{branch}.workmux-base")]),
+        "main"
+    );
+}
+
+#[test]
 fn setup_failure_retains_work_and_blocks_same_key() {
     let f = Fixture::new();
     std::fs::write(
