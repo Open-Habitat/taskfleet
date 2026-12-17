@@ -157,6 +157,33 @@ fn dialog_before_ack_has_reserved_capacity_and_one_typed_winner() {
 }
 
 #[test]
+fn one_final_maintenance_pass_removes_withdrawn_bodies() {
+    let (_dir, paths, _, _) = fixture(true);
+    let request = locked(&paths, |p, w, s| {
+        let r = s.ledger.receipts.values().next().unwrap();
+        assert!(outbox::payload(p, r).is_ok());
+        s.control(p, w, Fact::Cancelled)?;
+        Ok(r.id)
+    })
+    .unwrap();
+    super::super::maintain_outbox(&paths).unwrap();
+    locked(&paths, |p, _, s| {
+        let r = &s.ledger.receipts[&request];
+        assert_eq!(r.phase, Phase::Withdrawn);
+        assert!(!r.body_available);
+        assert!(outbox::payload(p, r).is_err());
+        assert_eq!(
+            std::fs::read_dir(p.root.join("structured-bodies"))
+                .unwrap()
+                .count(),
+            1
+        );
+        Ok(())
+    })
+    .unwrap();
+}
+
+#[test]
 fn dispatch_refuses_changed_missing_and_unsafe_bodies() {
     let (_dir, paths, _, _) = fixture(true);
     locked(&paths, |paths, _, s| {

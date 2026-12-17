@@ -2,6 +2,7 @@
 //! journal the one-use claim before passing any bytes to the pipe. Recovery
 //! folds metadata only and never hands a Sending/Uncertain body to a writer.
 
+use std::collections::BTreeSet;
 use std::ffi::CString;
 use std::fs::{File, Permissions};
 use std::io::{self, Read, Write};
@@ -320,14 +321,17 @@ pub(super) fn pending_dialog(
 
 /// File removal follows the durable metadata state, never the other way round.
 /// Orphan bodies (including a failed queue transaction) have no authority.
-fn scrub(paths: &RunPaths, s: &State) -> Result<(), CliError> {
+fn scrub(paths: &RunPaths, s: &State, closed_here: &BTreeSet<Uuid>) -> Result<(), CliError> {
     let fd = dir(paths, false, false)?;
     let is_needed = |name: &str| {
         if let Some(id) = name
             .strip_prefix("r-")
             .and_then(|v| Uuid::parse_str(v).ok())
         {
-            return Some(s.ledger.receipts.get(&id).is_some_and(|r| r.body_available));
+            return Some(
+                !closed_here.contains(&id)
+                    && s.ledger.receipts.get(&id).is_some_and(|r| r.body_available),
+            );
         }
         if let Some(id) = name
             .strip_prefix("d-")
@@ -378,24 +382,25 @@ pub(super) fn maintain(paths: &RunPaths, w: &LockedRun<'_>, s: &State) -> Result
     }
     let a = s.attempt()?;
     let now = Timestamp::now();
+    let mut closed_here = BTreeSet::new();
     for r in s.ledger.receipts.values() {
-        if r.epoch == a.epoch && s.fenced() {
-            if r.phase == Phase::Sending {
-                s.delivery(paths, w, Fact::Uncertain { id: r.id })?;
-            }
-            if r.phase == Phase::Unsent {
-                s.delivery(paths, w, Fact::Withdraw { id: r.id })?;
-            }
+        let fenced = r.epoch == a.epoch && s.fenced();
+        if fenced && r.phase == Phase::Unsent {
+            s.delivery(paths, w, Fact::Withdraw { id: r.id })?;
+            closed_here.insert(r.id);
+            continue;
         }
-        if r.body_available
-            && r.expired(now)
-            && r.phase != Phase::Sending
-            && !(r.epoch == a.epoch && s.fenced() && r.phase == Phase::Unsent)
-        {
+        if fenced && r.phase == Phase::Sending {
+            s.delivery(paths, w, Fact::Uncertain { id: r.id })?;
+        }
+        if r.body_available && r.expired(now) && (r.phase != Phase::Sending || fenced) {
             record(paths, w, &r.epoch, None, Fact::ExpireBody { id: r.id })?;
+            closed_here.insert(r.id);
         }
     }
-    scrub(paths, s)
+    // The supervisor may exit immediately after this pass. Scrub erasures
+    // committed here as well as those already visible in the input snapshot.
+    scrub(paths, s, &closed_here)
 }
 
 impl State {
