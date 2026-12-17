@@ -388,7 +388,13 @@ pub(crate) fn run() -> ExitCode {
         target: "taskfleet::cli",
         output_format = ?output.format,
         output_file = ?output.file,
-        command = ?cli.command,
+        // Debug formatting the control arguments would persist inline message
+        // text and raw idempotency keys alongside the otherwise redacted journal.
+        command = %match &cli.command {
+            Command::Run { action: crate::run::RunAction::Message { .. } } => std::borrow::Cow::Borrowed("run message"),
+            Command::Run { action: crate::run::RunAction::Reply { .. } } => std::borrow::Cow::Borrowed("run reply"),
+            _ => std::borrow::Cow::Owned(format!("{:?}", cli.command)),
+        },
         "command dispatched"
     );
 

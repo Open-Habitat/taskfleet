@@ -117,6 +117,7 @@ with open(os.environ['FAKE_MANAGER_LOG'], 'a') as f:
     fn cmd(&self) -> Command {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_taskfleet"));
         cmd.env("TASKFLEET_HOME", self.root())
+            .env("TASKFLEET_LOG", "info")
             .env("TASKFLEET_TEST_STRUCTURED_HOME", self.root())
             .env("TASKFLEET_TEST_SYSTEMCTL_BIN", &self.preflight)
             .env("HOME", self.root())
@@ -637,7 +638,7 @@ fn parent_controls_keep_request_ids_and_private_typed_answers() {
             &[
                 &dialog.to_string(),
                 "--idempotency-key",
-                "reply",
+                "reply-key-canary",
                 "--body-file",
                 answer.to_str().unwrap(),
             ],
@@ -648,8 +649,12 @@ fn parent_controls_keep_request_ids_and_private_typed_answers() {
     let reply = data(via_file());
     reject(p.reply(dialog, "second", b"true"), "dialog_closed");
     assert_eq!(
-        data(p.reply(dialog, "reply", b"false"))["request_id"],
+        data(p.reply(dialog, "reply-key-canary", b"false"))["request_id"],
         reply["request_id"]
+    );
+    reject(
+        p.reply(dialog, "reply-key-canary", b"false "),
+        "delivery_key_conflict",
     );
     reject(p.run("dialog", &[&dialog.to_string()]), "dialog_closed");
     let reply_id = uuid(reply["request_id"].clone());
@@ -708,14 +713,27 @@ fn parent_controls_keep_request_ids_and_private_typed_answers() {
     );
     reject(p.message("new", "fresh input", &[]), "delivery_unavailable");
     let events = std::fs::read_to_string(p.paths.events()).unwrap();
+    let log = std::fs::read_to_string(p.f.root().join("logs/taskfleet.log.jsonl")).unwrap();
+    assert!(log.contains("run message") && log.contains("run reply"));
     for private in [
         "message-secret-canary",
         "dialog-secret-canary",
         "native-id-canary",
         "answer-secret-canary",
+        "reply-key-canary",
     ] {
         assert!(!events.contains(private));
+        assert!(!log.contains(private));
     }
+    let reply_sizes: Vec<_> = events
+        .lines()
+        .filter_map(|line| {
+            let event: Value = serde_json::from_str(line).unwrap();
+            let request = &event["data"]["fact"]["request"];
+            (request["target"]["kind"] == "reply").then(|| request["bytes"].as_u64().unwrap())
+        })
+        .collect();
+    assert_eq!(reply_sizes, [32768, 32768]);
 }
 
 #[test]

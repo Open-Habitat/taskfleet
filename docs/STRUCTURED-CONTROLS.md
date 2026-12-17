@@ -50,7 +50,9 @@ printf '%s\n' 1 | taskfleet run reply "$run" "$dialog_id" --idempotency-key "$ke
 `--output`. Do not copy `detail` into event logs or share it with users who
 cannot see the run. `run reply` accepts one JSON
 value (boolean for `confirm`, string for `text`, zero-based in-range integer
-for `select`) from stdin or a 0600 file in a 0700 directory via `--body-file`.
+for `select`) of up to 32752 bytes from stdin or a 0600 file in a 0700
+directory via `--body-file`. The private body is padded before queueing so a
+journaled length cannot reveal a short answer.
 Never pass the answer on argv. A reply is scoped to the opaque dialog ID and
 current attempt; expiry, a different generation, or another valid reply
 closes it. Replaying a winning key is receipt lookup, not a new approval.

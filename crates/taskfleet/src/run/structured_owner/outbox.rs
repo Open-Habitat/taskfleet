@@ -27,6 +27,8 @@ use crate::error::CliError;
 const KEY: &str = "delivery.key";
 const BODIES: &str = "structured-bodies";
 const MAX_KEY: usize = 256;
+const REPLY_LENGTH_BITS: usize = u16::BITS as usize;
+pub(super) const MAX_REPLY: usize = delivery::MAX_BODY - REPLY_LENGTH_BITS;
 
 fn unlink(dir: &File, name: &str) -> Result<(), CliError> {
     let name = CString::new(name).map_err(error)?;
@@ -247,10 +249,17 @@ pub(super) fn queue(
     }
     let fd = dir(paths, false, false)?;
     let secret = read_key(&fd)?;
-    let r = request(&secret, &a.epoch, ("client", key), target, bytes)?;
-    // Logical retry lookup precedes routing and the live/expiry gate.
+    let padded = matches!(target, Target::Reply { .. })
+        .then(|| pad_reply(bytes))
+        .transpose()?;
+    let stored = padded.as_deref().unwrap_or(bytes);
+    let r = request(&secret, &a.epoch, ("client", key), target, stored)?;
+    // Logical retry lookup precedes routing and the live/expiry gate. Old
+    // unpadded replies still match exactly; neither representation can resend.
     if let Some(prior) = state.ledger.lookup(&r.key) {
-        if prior.digest != r.digest {
+        if prior.digest != r.digest
+            && !(padded.is_some() && prior.digest == body_digest(&secret, target, bytes)?)
+        {
             return Err(CliError::user(
                 "delivery_key_conflict",
                 "delivery key already binds different input",
@@ -295,10 +304,34 @@ pub(super) fn queue(
         Target::Initial => return Err(error("initial input requires private staging")),
     }
     let id = r.id;
-    write_private(&fd, &body_name(id), bytes, true)?;
+    write_private(&fd, &body_name(id), stored, true)?;
     state.delivery(paths, w, Fact::Queue { request: r })?;
     direct::crash_at("delivery-intent");
     Ok(id)
+}
+
+// Even a raw length would disclose a boolean or constrain a selection index.
+// Keep the signed, stored bytes valid JSON for existing owners. Preserve exact
+// input identity (including trailing whitespace) by encoding the original
+// length in the last 16 whitespace bytes, inside the private body only.
+fn pad_reply(bytes: &[u8]) -> Result<Vec<u8>, CliError> {
+    if bytes.is_empty() || bytes.len() > MAX_REPLY {
+        return Err(CliError::user(
+            "invalid_dialog_answer",
+            format!("reply must contain one JSON value, at most {MAX_REPLY} bytes"),
+        ));
+    }
+    let mut padded = Vec::with_capacity(delivery::MAX_BODY);
+    padded.extend_from_slice(bytes);
+    padded.resize(MAX_REPLY, b' ');
+    for i in 0..REPLY_LENGTH_BITS {
+        padded.push(if bytes.len() & (1 << i) == 0 {
+            b' '
+        } else {
+            b'\t'
+        });
+    }
+    Ok(padded)
 }
 
 fn validate_answer(expected: Answer, bytes: &[u8]) -> Result<(), CliError> {

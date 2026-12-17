@@ -251,13 +251,16 @@ fn private_input(file: Option<&Path>) -> Result<Vec<u8>, CliError> {
     let mut bytes = vec![];
     input
         .by_ref()
-        .take((delivery::MAX_BODY + 1) as u64)
+        .take((outbox::MAX_REPLY + 1) as u64)
         .read_to_end(&mut bytes)
         .map_err(|_| CliError::system("reply_read_failed", "could not read private reply input"))?;
-    if bytes.is_empty() || bytes.len() > delivery::MAX_BODY {
+    if bytes.is_empty() || bytes.len() > outbox::MAX_REPLY {
         return Err(CliError::user(
             "invalid_dialog_answer",
-            "reply must contain one JSON value, at most 32768 bytes",
+            format!(
+                "reply must contain one JSON value, at most {} bytes",
+                outbox::MAX_REPLY
+            ),
         ));
     }
     Ok(bytes)
