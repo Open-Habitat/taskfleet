@@ -1213,7 +1213,7 @@ fn materialize(
     // Workmux is the sole owner of display naming, including its layered
     // `window_prefix` configuration. Record what it actually created; the
     // stable ids below, not a Taskfleet-generated name, own later operations.
-    let window = query_tmux_window(&pane, &session, cwd)?;
+    let window = query_tmux_window(&pane, &session, cwd, false)?;
     if req.require_server_identity
         && (window.identity.socket.as_deref().is_none_or(str::is_empty)
             || window.server_pid.is_none()
@@ -1281,6 +1281,7 @@ pub struct ResumeRequest<'a> {
     pub cwd: &'a Path,
     pub agent_startup_timeout: u32,
     pub require_server_identity: bool,
+    pub direct_launch: bool,
 }
 
 /// Start the next attempt of a resident worker in its existing worktree.
@@ -1459,8 +1460,8 @@ fn resume_after_launch(
         &handshake.start_identity,
     )?;
     let pane = handshake.tmux_pane_id.clone();
-    let window = query_tmux_window(&pane, session, req.cwd)?;
-    if req.require_server_identity
+    let window = query_tmux_window(&pane, session, req.cwd, req.direct_launch)?;
+    if (req.require_server_identity || req.direct_launch)
         && (window.identity.socket.as_deref().is_none_or(str::is_empty)
             || window.server_pid.is_none()
             || window.server_pid_start_secs.is_none()
@@ -1728,6 +1729,7 @@ fn query_tmux_window(
     pane: &str,
     expected_session: &str,
     cwd: &Path,
+    direct_launch: bool,
 ) -> Result<TmuxWindow, CliError> {
     let out = command_output(
         "tmux",
@@ -1756,8 +1758,11 @@ fn query_tmux_window(
         ));
     }
     let server_pid_start_secs = server_pid.and_then(crate::supervise::watchdog::pid_start_time);
-    let server_pid_start_identity =
-        server_pid.and_then(crate::supervise::watchdog::pid_start_identity);
+    let server_pid_start_identity = server_pid.and_then(if direct_launch {
+        crate::supervise::watchdog::direct_tmux_start_identity
+    } else {
+        crate::supervise::watchdog::pid_start_identity
+    });
     Ok(TmuxWindow {
         identity: TmuxIdentity {
             socket: (!socket.is_empty()).then(|| socket.into()),

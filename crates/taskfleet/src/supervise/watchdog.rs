@@ -96,6 +96,20 @@ pub fn pid_start_identity(pid: u32) -> Option<String> {
     pid_start_time(pid).map(|v| format!("seconds:{v}"))
 }
 
+/// Direct pane ownership can outlast the host boot. Linux start ticks alone
+/// repeat across boots, so qualify the tmux server identity with the boot ID.
+pub(crate) fn direct_tmux_start_identity(pid: u32) -> Option<String> {
+    let start = pid_start_identity(pid)?;
+    #[cfg(target_os = "linux")]
+    {
+        let boot = std::fs::read_to_string("/proc/sys/kernel/random/boot_id").ok()?;
+        let boot = uuid::Uuid::parse_str(boot.trim()).ok()?;
+        Some(format!("linux-boot:{boot}:{start}"))
+    }
+    #[cfg(not(target_os = "linux"))]
+    Some(start)
+}
+
 /// Parse `starttime` (field 22) out of a `/proc/<pid>/stat` line. The command
 /// name (field 2) may contain spaces and parentheses, so fields are counted
 /// from the last `") "`.
@@ -157,7 +171,12 @@ impl RecordedStart {
     /// It does not check liveness itself.
     pub fn matches(&self, pid: u32) -> Option<bool> {
         if let Some(recorded) = self.identity.as_deref() {
-            return pid_start_identity(pid).map(|actual| actual == recorded);
+            let actual = if recorded.starts_with("linux-boot:") {
+                direct_tmux_start_identity(pid)
+            } else {
+                pid_start_identity(pid)
+            };
+            return actual.map(|actual| actual == recorded);
         }
         let recorded = self.secs?;
         // Legacy seconds-only record: the old 1 s tolerance. This record kind
@@ -627,6 +646,25 @@ pub fn check_liveness_for_lifecycle(
 
 #[cfg(test)]
 mod tests {
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn direct_tmux_identity_distinguishes_the_same_pid_and_ticks_on_another_boot() {
+        let pid = std::process::id();
+        let real = super::direct_tmux_start_identity(pid).unwrap();
+        let other_boot = format!(
+            "linux-boot:{}:{}",
+            uuid::Uuid::nil(),
+            super::pid_start_identity(pid).unwrap()
+        );
+        assert_eq!(
+            super::RecordedStart::new(None, Some(&real)).matches(pid),
+            Some(true)
+        );
+        assert_eq!(
+            super::RecordedStart::new(None, Some(&other_boot)).matches(pid),
+            Some(false)
+        );
+    }
     use super::*;
 
     /// Empty snapshot for the PID-only tests (no tmux probe is consulted when

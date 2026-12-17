@@ -633,7 +633,7 @@ fn new_pane(
     let server_pid_start_secs =
         crate::supervise::watchdog::pid_start_time(pid).ok_or_else(invalid)?;
     let server_pid_start_identity =
-        crate::supervise::watchdog::pid_start_identity(pid).ok_or_else(invalid)?;
+        crate::supervise::watchdog::direct_tmux_start_identity(pid).ok_or_else(invalid)?;
     Ok(TmuxIdentity {
         socket: Some((*socket).into()),
         session: session.into(),

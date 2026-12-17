@@ -484,6 +484,7 @@ pub(crate) fn resume(
         cwd: &repo,
         agent_startup_timeout: 90,
         require_server_identity: manifest.tmux_retention.is_some(),
+        direct_launch: manifest.direct_launch.is_some(),
     });
     let outcome = match outcome {
         Ok(outcome) => outcome,
