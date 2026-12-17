@@ -837,6 +837,13 @@ pub fn materialize_native(
         Option<super::model_resolver::RouteEnvironment>,
     ) -> Result<AgentLauncher, CliError>,
 ) -> Result<(SpawnOutcome, AgentLauncher, Option<String>), LaunchFailure> {
+    // Reject a reused branch before writing attempt-bound launch files. A
+    // supervisor retry of the same attempt must not replace a retained
+    // checkout's handshake or Pi control files. Legacy unit fixtures stub the
+    // whole materializer, including its Git preflight.
+    if !cfg!(test) || resolver.is_some() || std::env::var_os("TASKFLEET_CREATE_SH").is_none() {
+        validate_request(req)?;
+    }
     let mut launch = None;
     let mut model = None;
     let result = if let Some(resolver) = resolver {
@@ -1043,7 +1050,6 @@ fn materialize(
     agent: &str,
     launcher_for: impl FnOnce(&Path) -> Result<AgentLauncher, LaunchFailure>,
 ) -> Result<SpawnOutcome, LaunchFailure> {
-    validate_request(req)?;
     let cwd = req.cwd.unwrap_or_else(|| Path::new("."));
     let parent_session = req.parent_session;
     let session = ensure_session(parent_session, cwd)?;
@@ -1438,11 +1444,24 @@ fn validate_request(req: &SpawnRequest<'_>) -> Result<(), CliError> {
         cwd,
         "git_preflight_failed",
     )?;
-    if exists.status.success() {
-        return Err(CliError::user(
-            "branch_exists",
-            format!("branch already exists: {}", req.branch),
-        ));
+    match exists.status.code() {
+        Some(0) => {
+            return Err(CliError::user(
+                "branch_exists",
+                format!("branch already exists: {}", req.branch),
+            ))
+        }
+        Some(1) => {} // Git positively checked the exact ref and did not find it.
+        _ => {
+            return Err(CliError::system(
+                "git_preflight_failed",
+                format!(
+                    "could not verify whether branch {} exists: {}",
+                    req.branch,
+                    String::from_utf8_lossy(&exists.stderr).trim()
+                ),
+            ))
+        }
     }
     if let Some(base) = req.source_branch {
         command_ok(
@@ -2074,6 +2093,66 @@ pub(crate) mod tests {
             pi_session_path: None,
             pi_session_cwd: None,
         }
+    }
+
+    #[test]
+    fn retained_branch_is_rejected_before_rebuilding_a_launcher() {
+        let _lock = ENV_LOCK.lock().unwrap();
+        let tmp = tempfile::TempDir::new().unwrap();
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir(&repo).unwrap();
+        let git = |args: &[&str]| {
+            let out = Command::new("git")
+                .args(args)
+                .current_dir(&repo)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        let branch = "wt/retry-r1";
+        git(&["init", "-qb", "main"]);
+        git(&[
+            "-c",
+            "user.name=Fixture",
+            "-c",
+            "user.email=fixture@example.invalid",
+            "commit",
+            "--allow-empty",
+            "-qm",
+            "base",
+        ]);
+        git(&["worktree", "add", "-qb", branch, "../retained"]);
+        let kept = tmp.path().join("retained/hook-output");
+        std::fs::write(&kept, "recover me").unwrap();
+        let prompt = tmp.path().join("prompt.md");
+        std::fs::write(&prompt, "fixture").unwrap();
+        let req = SpawnRequest {
+            kind: "spinoff",
+            branch,
+            prompt_file: &prompt,
+            layout: None,
+            no_hooks: false,
+            keep_tmux_on_error: false,
+            parent_session: Some("fixture"),
+            agent_startup_timeout: 1,
+            source_branch: None,
+            cwd: Some(&repo),
+            require_server_identity: false,
+        };
+        let mut selection = builtin_agent_selection("pi", true);
+        let error = materialize_native(&req, tmp.path(), None, &mut selection, |_, _| {
+            Err(CliError::system(
+                "test_launcher_rebuilt",
+                "must not rebuild",
+            ))
+        })
+        .unwrap_err();
+        assert!(matches!(error, LaunchFailure::Launch(e) if e.code == "branch_exists"));
+        assert_eq!(std::fs::read_to_string(kept).unwrap(), "recover me");
     }
 
     #[test]
