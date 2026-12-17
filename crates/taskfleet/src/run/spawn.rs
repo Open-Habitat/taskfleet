@@ -87,7 +87,7 @@ impl AgentLauncher {
     }
 
     fn entry_receipt(&self) -> PathBuf {
-        self.path.with_extension("entered")
+        entry_receipt_path(&self.path, &self.token)
     }
 
     /// The Claude session id this launcher starts (`--session-id`) or resumes
@@ -549,17 +549,15 @@ pub fn write_agent_launcher_with(
     // Workmux can report success before the pane's login shell consumes the
     // launch line. Record entry independently of the pre-exec PID handshake
     // so a timeout can distinguish lost dispatch from a failure inside it.
-    let receipt = absolute_path(&outer.with_extension("entered"))
+    let receipt = absolute_path(&entry_receipt_path(&outer, &token))
         .map_err(|e| io_error("resolve launcher receipt", &outer, e))?;
-    if let Err(e) = std::fs::remove_file(&receipt) {
-        if e.kind() != std::io::ErrorKind::NotFound {
-            return Err(io_error("remove stale launcher receipt", &receipt, e));
-        }
-    }
-    let mut body = b"#!/bin/sh\nset -eu\n: > ".to_vec();
+    // The launcher and a timed-out creator both claim this file exclusively.
+    // If the creator wins, even a launch line still queued in the pane cannot
+    // start a candidate after rollback has checked for a live worker.
+    let mut body = b"#!/bin/sh\nset -euC\n: > ".to_vec();
     body.extend_from_slice(&shell_literal_path(&receipt));
     body.extend_from_slice(
-        b"\nunset TASKFLEET_RUN_ID TASKFLEET_NODE_ID TASKFLEET_ATTEMPT TASKFLEET_CREATOR_SESSION\n",
+        b"\nset +C\nunset TASKFLEET_RUN_ID TASKFLEET_NODE_ID TASKFLEET_ATTEMPT TASKFLEET_CREATOR_SESSION\n",
     );
     if let Some(resolver) = &options.model_resolver {
         writeln!(
@@ -742,6 +740,32 @@ fn write_executable(path: &Path, body: &[u8]) -> Result<(), CliError> {
     result
 }
 
+fn entry_receipt_path(launcher: &Path, token: &str) -> PathBuf {
+    // Regenerating a launcher for an attempt must not reopen an old fence.
+    launcher.with_extension(format!("{token}.entered"))
+}
+
+fn decode_handshake(launcher: &AgentLauncher, bytes: &[u8]) -> Result<WorkerHandshake, CliError> {
+    let h: WorkerHandshake = serde_json::from_slice(bytes).map_err(|e| {
+        CliError::system(
+            "worker_handshake_invalid",
+            format!("parse {}: {e}", launcher.handshake_path.display()),
+        )
+    })?;
+    if h.schema_version != 1
+        || h.run_id != launcher.run_id
+        || h.node_id != launcher.node_id
+        || h.attempt != launcher.attempt
+        || h.token != launcher.token
+    {
+        return Err(CliError::system(
+            "worker_handshake_binding_mismatch",
+            "worker handshake did not match this run/node/attempt/token",
+        ));
+    }
+    Ok(h)
+}
+
 fn await_handshake(
     launcher: &AgentLauncher,
     timeout: Duration,
@@ -750,23 +774,7 @@ fn await_handshake(
     loop {
         match std::fs::read(&launcher.handshake_path) {
             Ok(bytes) => {
-                let h: WorkerHandshake = serde_json::from_slice(&bytes).map_err(|e| {
-                    CliError::system(
-                        "worker_handshake_invalid",
-                        format!("parse {}: {e}", launcher.handshake_path.display()),
-                    )
-                })?;
-                if h.schema_version != 1
-                    || h.run_id != launcher.run_id
-                    || h.node_id != launcher.node_id
-                    || h.attempt != launcher.attempt
-                    || h.token != launcher.token
-                {
-                    return Err(CliError::system(
-                        "worker_handshake_binding_mismatch",
-                        "worker handshake did not match this run/node/attempt/token",
-                    ));
-                }
+                let h = decode_handshake(launcher, &bytes)?;
                 verify_identity(h.pid, h.start_time, &h.start_identity)?;
                 return Ok(h);
             }
@@ -894,7 +902,8 @@ fn describe_private_timeout_cleanup(launcher: AgentLauncher, error: &mut CliErro
         .unwrap_or_else(|| Box::new(serde_json::json!({})));
     // A worker that gained a handshake late might have written a transcript.
     // Do not discard it without proof the candidate never started.
-    if details["workmux_close_accepted"] == true
+    if details["launcher_fenced"] == true
+        && details["workmux_close_accepted"] == true
         && details["checkout_panes"] == "absent"
         && details["late_handshake"] == "absent"
     {
@@ -1717,10 +1726,11 @@ impl Rollback {
         worktree: &str,
     ) -> CliError {
         self.commit(); // Do not fall back to the blind Drop rollback on this path.
-        let (phase, diagnosis) = match path_presence(&launcher.entry_receipt()) {
-            Some(false) => ("launcher_entry_unobserved", "No launcher entry was recorded by the deadline; inspect Workmux and the pane shell's startup for queued terminal input being discarded."),
-            Some(true) => ("launcher_entered", "The pane entered the launcher but the pre-exec handshake did not finish; inspect the launcher environment and state-directory access."),
-            None => ("unverified", "Could not verify whether the pane entered the launcher."),
+        let launch_fence = claim_launcher_entry(launcher);
+        let (phase, diagnosis) = match launch_fence {
+            Some(true) => ("launcher_entry_unobserved", "No launcher entry was recorded before rollback fenced it; inspect Workmux and the pane shell's startup for queued terminal input being discarded."),
+            Some(false) => ("launcher_entered", "The pane entered the launcher but the pre-exec handshake did not finish in time; inspect the launcher environment and state-directory access."),
+            None => ("unverified", "Could not verify or fence launcher entry."),
         };
         let checkout = Path::new(worktree);
         let physical = checkout.canonicalize().ok();
@@ -1745,11 +1755,22 @@ impl Rollback {
         });
         let git = crate::git::repo::Git::with_bin(crate::supervise::cleanup::git_bin());
         let repo = self.cwd.to_str();
-        // Workmux can acknowledge a scheduled close before tmux performs it.
-        // Preserve the checkout if the pane is still there, the observation
-        // failed, or a late handshake means the candidate may have run.
-        let late_handshake = path_presence(&launcher.handshake_path);
-        if closed && panes == Some(false) && late_handshake == Some(false) {
+        // Pane disappearance alone cannot fence a shim that entered before
+        // teardown and hasn't forked its candidate yet. Preserve on any such
+        // uncertainty; only the exclusive entry claim rules out late startup.
+        let handshake_read = std::fs::read(&launcher.handshake_path);
+        let late_handshake = match &handshake_read {
+            Ok(_) => Some(true),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(false),
+            Err(_) => None,
+        };
+        let handshake_evidence = handshake_read.ok().and_then(|bytes| decode_handshake(launcher, &bytes).ok())
+            .map(|h| serde_json::json!({"pid": h.pid, "start_identity": h.start_identity, "pane_id": h.tmux_pane_id}));
+        if launch_fence == Some(true)
+            && closed
+            && panes == Some(false)
+            && late_handshake == Some(false)
+        {
             if let Some((repo, physical)) = repo.zip(physical.as_deref().and_then(Path::to_str)) {
                 let owns_checkout = git.worktree_registrations(repo).is_some_and(|rows| {
                     rows.iter().any(|row| {
@@ -1782,12 +1803,29 @@ impl Rollback {
         error.message = format!("{}. {diagnosis}", error.message);
         error.with_details(serde_json::json!({
             "launch_phase": phase,
+            "launcher_fenced": launch_fence == Some(true),
             "workmux_close_accepted": closed,
             "checkout_panes": presence_label(panes),
             "late_handshake": presence_label(late_handshake),
+            "observed_worker": handshake_evidence,
             "worktree": {"state": presence_label(worktree_state), "path": worktree},
             "branch": {"state": presence_label(branch_state), "name": self.branch},
         }))
+    }
+}
+
+/// `Some(true)` fences entry from now on; `Some(false)` means the launcher
+/// already claimed entry. An I/O error grants neither a diagnosis nor cleanup.
+fn claim_launcher_entry(launcher: &AgentLauncher) -> Option<bool> {
+    match std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(launcher.entry_receipt())
+    {
+        Ok(_) => Some(true),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Some(false),
+        Err(_) => None,
     }
 }
 
@@ -2129,6 +2167,15 @@ pub(crate) mod tests {
             "same id binds helper and Pi path"
         );
         assert!(launcher.path().is_absolute());
+        // If timeout claimed the entry receipt first, a launch line still
+        // queued in Workmux must not reach even the fake self executable.
+        assert_eq!(claim_launcher_entry(&launcher), Some(true));
+        assert!(!Command::new(launcher.path())
+            .output()
+            .unwrap()
+            .status
+            .success());
+        assert_eq!(claim_launcher_entry(&launcher), Some(false));
     }
 
     #[test]

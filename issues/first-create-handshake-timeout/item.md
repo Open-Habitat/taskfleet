@@ -35,7 +35,7 @@ Reproduced with installed Taskfleet 0.28.0, Workmux 0.1.288 and tmux 3.4 in a di
 
 Workmux signals its own readiness before `exec <shell> -l`, then sends the pane command as keystrokes. A shell startup that flushes pending input can consume the whole launch request. The Taskfleet handshake runs before the harness binary, and the Linux tmux server readiness check runs before Workmux add; neither is the delayed stage in this reproduction.
 
-Taskfleet now records launcher entry separately from the handshake. Timeout rollback leaves work intact if pane closure cannot be verified, a handshake arrived late, or non-forced Git removal would refuse. The error retains `worker_handshake_timeout` and adds observed state and `retry_safe` in `error.details`. A verified clean timeout can be retried with the same idempotency key. A remaining checkout or branch can be recovered with Git; no public run was created. No automatic reopen or raw retry in the pane: Taskfleet does not own the Workmux readiness gate or the final shell command (including its configured layout, prompt injection, and sandbox wrapper). On affected installations, use a pane login startup that does not flush pending terminal input until Workmux fixes dispatch.
+Taskfleet now records launcher entry separately from the handshake. A clean rollback must win an exclusive claim before the queued launcher can enter, so a delayed pane command cannot start after cleanup. If the launcher already entered, pane closure is unverified, or non-forced Git removal refuses, Taskfleet preserves the work and reports what remains. If a valid late handshake was observed, the error also preserves the observed worker PID, start identity and pane ID. The error retains `worker_handshake_timeout` and adds observed state and `retry_safe` in `error.details`. A verified clean timeout can be retried with the same idempotency key. A remaining checkout or branch can be recovered with Git; no public run was created. No automatic reopen or raw retry in the pane: Taskfleet does not own the Workmux readiness gate or the final shell command (including its configured layout, prompt injection, and sandbox wrapper). On affected installations, use a pane login startup that does not flush pending terminal input until Workmux fixes dispatch.
 
 ### Ready-to-post upstream reproduction for raine/workmux #155
 
@@ -47,7 +47,7 @@ The race is between `TmuxHandshake` unlocking the channel and `setup_panes` call
 
 #!/usr/bin/env bash
 set -euo pipefail
-root=$(mktemp -d -p /var/tmp/agent-scratch)
+root=$(mktemp -d "${TMPDIR:-/var/tmp}/wm-repro.XXXXXX")
 export FIXTURE="$root"
 export HOME="$root/home" XDG_CONFIG_HOME="$root/home/.config"
 mkdir -p "$HOME" "$root/repo"
@@ -88,5 +88,5 @@ grep -E 'received$' "$root/marker-ran"
 
 - Real Workmux/tmux: the theme-free `tcflush` fixture loses the first launch command, then runs the second.
 - Real Workmux/tmux with packaged Taskfleet 0.28.0 and the patched binary (a disposable user-manager stub for the successful launch): the packaged binary emits a bare timeout; the patched binary verifies cleanup and publishes the same-key retry.
-- Added a failing-before regression for the missing timeout details. Release-mode focus suites `spawn_all_kinds`, `model_resolver` and `e2e_spinoff` passed (32 tests), including dirty hook output and a pane still present after close acknowledgement.
+- Added a failing-before regression for the missing timeout details. Release-mode focus suites `spawn_all_kinds`, `model_resolver` and `e2e_spinoff` passed (32 tests), including dirty hook output and a pane still present after close acknowledgement. A generated-launcher test checks that a fenced entry cannot execute the queued launcher, and the started-launcher regression covers checkout and Pi state preservation even with no visible pane.
 - Exact-commit release gate outcome is recorded in the worker report.

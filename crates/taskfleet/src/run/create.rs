@@ -1482,6 +1482,7 @@ fn describe_create_timeout(
     let safe = staging == "absent"
         && worktree == "absent"
         && branch == "absent"
+        && details["launcher_fenced"] == true
         && details["workmux_close_accepted"] == true
         && details["checkout_panes"] == "absent"
         && details["late_handshake"] == "absent"
@@ -1490,9 +1491,9 @@ fn describe_create_timeout(
             .is_some_and(Vec::is_empty)
         && key_state != "unverified";
     let next = if safe {
-        "No run was published; safe to retry the same create (including the same idempotency key)."
+        "No run was published or Taskfleet launch left behind; safe to retry the same create (including the same idempotency key)."
     } else {
-        "No run was published; inspect the exact staging path, worktree, branch and pane state in the error details before retrying. Recover retained work using Git."
+        "No run was published; inspect the retained or unverified resources in the error details before retrying. Recover any retained checkout or branch using Git."
     };
     error.message = format!(
         "{} Staging: {staging}; worktree: {worktree}; branch: {branch}. {next}",

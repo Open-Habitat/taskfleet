@@ -128,6 +128,7 @@ fn missed_dispatch_reports_verified_rollback_and_same_key_retry_succeeds() {
     assert_eq!(error["error"]["code"], "worker_handshake_timeout");
     let details = &error["error"]["details"];
     assert_eq!(details["launch_phase"], "launcher_entry_unobserved");
+    assert_eq!(details["launcher_fenced"], true);
     assert_eq!(details["staging"]["state"], "absent");
     assert_eq!(details["worktree"]["state"], "absent");
     assert_eq!(details["branch"]["state"], "absent");
@@ -147,32 +148,37 @@ fn missed_dispatch_reports_verified_rollback_and_same_key_retry_succeeds() {
 }
 
 #[test]
-fn started_launcher_and_unconfirmed_window_close_preserve_the_checkout() {
-    let home = TestHome::new();
-    let scratch = TempDir::new().unwrap();
-    let tools = NativeSpawnTools::new();
-    profile(&home, &scratch);
-    let worktree = tools.worktree("worktree");
-    let output = command(&home, &tools, &worktree, "headless")
-        .args(TIMEOUT_CREATE)
-        .env("NATIVE_TEST_LAUNCH_PANE", "invalid")
-        .env("NATIVE_TEST_CLOSE_LEAVES_PANE", "1")
-        .output()
-        .unwrap();
-    assert_eq!(output.status.code(), Some(2));
-    let error = serde_json::from_slice::<Value>(&output.stderr).unwrap();
-    assert_eq!(error["error"]["code"], "worker_handshake_timeout");
-    let details = &error["error"]["details"];
-    assert_eq!(details["launch_phase"], "launcher_entered");
-    assert_eq!(details["staging"]["state"], "absent");
-    assert_eq!(details["worktree"]["state"], "present");
-    assert_eq!(
-        details["worktree"]["path"],
-        worktree.canonicalize().unwrap().to_str().unwrap()
-    );
-    assert_eq!(details["branch"]["state"], "present");
-    assert_eq!(details["checkout_panes"], "present");
-    assert_eq!(details["retry_safe"], false);
+fn started_launcher_preserves_checkout_even_when_the_pane_is_gone() {
+    for (close_leaves_pane, pane_state) in [("0", "absent"), ("1", "present")] {
+        let home = TestHome::new();
+        let scratch = TempDir::new().unwrap();
+        let tools = NativeSpawnTools::new();
+        profile(&home, &scratch);
+        let worktree = tools.worktree("worktree");
+        let output = command(&home, &tools, &worktree, "headless")
+            .args(TIMEOUT_CREATE)
+            .env("NATIVE_TEST_LAUNCH_PANE", "invalid")
+            .env("NATIVE_TEST_CLOSE_LEAVES_PANE", close_leaves_pane)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(2));
+        let error = serde_json::from_slice::<Value>(&output.stderr).unwrap();
+        assert_eq!(error["error"]["code"], "worker_handshake_timeout");
+        let details = &error["error"]["details"];
+        assert_eq!(details["launch_phase"], "launcher_entered");
+        assert_eq!(details["launcher_fenced"], false);
+        assert_eq!(details["late_handshake"], "absent");
+        assert_eq!(details["staging"]["state"], "absent");
+        assert_eq!(details["worktree"]["state"], "present");
+        assert_eq!(
+            details["worktree"]["path"],
+            worktree.canonicalize().unwrap().to_str().unwrap()
+        );
+        assert_eq!(details["branch"]["state"], "present");
+        assert_eq!(details["checkout_panes"], pane_state);
+        assert_eq!(details["retry_safe"], false);
+        assert!(details["private_launcher_remaining"][0]["path"].is_string());
+    }
 }
 
 #[test]
