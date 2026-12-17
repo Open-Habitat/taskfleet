@@ -43,3 +43,7 @@ Opt in with `run create --worker-launch direct` or `[tmux] worker_launch = "dire
 Tests: reproduced the one-time PTY input flush with Taskfleet 0.28.0, Workmux 0.1.288 and tmux 3.4; the direct launch succeeded against the same shell without invoking it. Separately attached to, merged, cancelled, and cleaned actual 0.28.0 Workmux runs using the new binary. Release-mode tests exercised Pi/Claude launcher fixtures in interactive and autonomous modes on real Git and tmux without Workmux on PATH, named placement, concurrent same-key replay, Claude resident continuation, config and hook handling, startup timeout after a session rename, stale pane IDs after a tmux restart, dirty worktree preservation, and creator SIGKILL around Git, pane ownership, release, handshake and publication. The harness binaries are deterministic fixtures; no model service was called by the launch tests. No macOS runtime claim.
 
 Independent Astra/Fable review completed. Corrected the pane absence check; added identity-checked worker shutdown on failed publication, non-retryable attempt diagnostics, and recovery coordinates for model refusal. The exact-commit release gate result is in the worker's closing report.
+
+### 2026-12-17T11:26:13Z · @taskfleet-worker
+
+The first full release gate caught a real parallel-launch race: both Pi creators tried to create the shared session directory and one received EEXIST. Directory initialization now checks what won the race and still refuses symlinks. The concurrent launch fixture remains part of the gate.

@@ -706,27 +706,28 @@ fn write_route_handoff(
 }
 
 fn ensure_private_directory(path: &Path) -> Result<(), CliError> {
-    match std::fs::symlink_metadata(path) {
-        Ok(metadata) => {
-            if !metadata.is_dir() || metadata.file_type().is_symlink() {
-                return Err(CliError::system(
-                    "private_session_path_invalid",
-                    format!("{} is not a real directory", path.display()),
-                ));
-            }
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            let mut builder = std::fs::DirBuilder::new();
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::DirBuilderExt as _;
-                builder.mode(0o700);
-            }
-            builder
-                .create(path)
-                .map_err(|e| io_error("mkdir", path, e))?;
-        }
-        Err(error) => return Err(io_error("stat", path, error)),
+    let mut builder = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt as _;
+        builder.mode(0o700);
+    }
+    match builder.create(path) {
+        Ok(()) => {}
+        // Several creators may initialize the common Pi session directory.
+        // EEXIST is success only after checking what actually won the race.
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(error) => return Err(io_error("mkdir", path, error)),
+    }
+    if !path
+        .symlink_metadata()
+        .map_err(|e| io_error("stat", path, e))?
+        .is_dir()
+    {
+        return Err(CliError::system(
+            "private_session_path_invalid",
+            format!("{} is not a real directory", path.display()),
+        ));
     }
     Ok(())
 }
@@ -2171,6 +2172,20 @@ pub(crate) mod tests {
             pi_session_path: None,
             pi_session_cwd: None,
         }
+    }
+
+    #[test]
+    fn private_launcher_directory_accepts_existing_directory_not_a_symlink() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let target = tmp.path().join("pi-sessions");
+        ensure_private_directory(&target).unwrap();
+        ensure_private_directory(&target).unwrap();
+        let link = tmp.path().join("link");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        assert_eq!(
+            ensure_private_directory(&link).unwrap_err().code,
+            "private_session_path_invalid"
+        );
     }
 
     #[test]
