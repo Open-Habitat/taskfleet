@@ -34,6 +34,8 @@ run_missing() {
 
 run_missing 'local release validation prerequisite missing: cargo-deny'
 ln -s "$(command -v cargo-deny)" "$tmp/bin/cargo-deny"
+run_missing 'local release validation prerequisite missing: tmux'
+ln -s "$(command -v tmux)" "$tmp/bin/tmux"
 run_missing 'local release validation prerequisite missing: cargo-dist 0.34.0'
 
 grep -F 'rustup run stable cargo --version' "$repo_root/scripts/validate-local-release.sh" >/dev/null

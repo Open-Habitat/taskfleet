@@ -1,5 +1,6 @@
 ---
 source: crates/taskfleet/tests/envelope_snapshots.rs
+assertion_line: 243
 expression: value
 ---
 {
@@ -90,7 +91,8 @@ expression: value
       "state": [
         1,
         2,
-        3
+        3,
+        4
       ],
       "config": [
         2
@@ -102,11 +104,12 @@ expression: value
         1
       ]
     },
-    "state_schema_version": 3,
+    "state_schema_version": 4,
     "supported_state_schemas": [
       1,
       2,
-      3
+      3,
+      4
     ]
   },
   "warnings": []

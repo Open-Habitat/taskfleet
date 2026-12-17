@@ -132,12 +132,16 @@ fn config_show_json_pins_payload_and_default_layers() {
             "harness.research",
             "harness.technical-decision",
             "harness.fan-out",
+            "tmux.worker_launch",
             "tmux.default_session",
             "tmux.persistent",
             "tmux.completed_window_ttl",
             "tmux.completed_window_max",
         ]
     );
+    let launch = key(&data, "tmux.worker_launch");
+    assert_eq!(launch["effective_value"], "workmux");
+    assert_eq!(launch["effective_source"], "default");
 
     for row in data["keys"]
         .as_array()

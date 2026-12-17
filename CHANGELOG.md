@@ -11,6 +11,8 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- Run state schema 4 records when a run owns only its direct-launch pane, not a Workmux window. Older run state remains readable; quiesce live runs before crossing the schema boundary with the upgrade gate.
+
 ### Fixed
 <!-- oss-changelog:unreleased-end -->
 

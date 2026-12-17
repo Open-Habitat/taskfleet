@@ -411,7 +411,8 @@ on the target before presenting it as delivered. Retained work is not disposable
 
 `run create` fails with the same envelope and codes as `worktree-spinoff`
 (`invalid_arguments`, `no_tmux_session`, `base_ref_not_found`,
-`workmux_add_failed`, `unknown_profile`, `supervisor_spawn_failed`, and the
+`workmux_add_failed`, `direct_setup_failed`, `direct_creation_retained`,
+`unknown_profile`, `supervisor_spawn_failed`, and the
 rest); branch on `error.code`, the message is prose. Nothing in the create path
 is analysis-specific. A missing `issues/<slug>/item.md` is your error to report
 before `run create`, not one of its codes.

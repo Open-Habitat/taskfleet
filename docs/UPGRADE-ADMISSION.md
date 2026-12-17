@@ -121,8 +121,11 @@ if the materializer got that far, are left untouched. A worker launcher that
 handshake fails closed once the staging path is gone, and the gate re-probes
 the moved tree right after the rename, so a handshake that landed in between
 is caught: the tree is renamed back and the gate refuses
-`upgrade_creation_live` with admission still inhibited. An unrecognized
-`.creating` entry is never treated as a creation and still refuses.
+`upgrade_creation_live` with admission still inhibited. Direct launch also
+retains its Git intent, pane and release records when moved aside. A keyed
+retry checks both locations; abandonment does not authorize dispatching a
+replacement worker. An unrecognized `.creating` entry is never treated as a
+creation and still refuses.
 
 A control file whose run is published (`runs/<id>` exists) belongs to that
 run and is never a creation: a live run refuses on its own, and a terminal

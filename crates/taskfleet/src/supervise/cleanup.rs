@@ -604,10 +604,16 @@ fn cleanup_managed_session_with(paths: &RunPaths, tmux: &str) {
 }
 
 fn cleanup_managed_session_with_mux(paths: &RunPaths, mux: &Tmux) {
-    if read_manifest_opt(paths)
-        .ok()
-        .flatten()
-        .and_then(|manifest| manifest.tmux_retention)
+    let Ok(Some(manifest)) = read_manifest_opt(paths) else {
+        return;
+    };
+    if manifest.direct_launch.is_some() {
+        // A named direct session can be shared. A shell-like window name
+        // cannot prove that the window (or the session) is ours to remove.
+        return;
+    }
+    if manifest
+        .tmux_retention
         .is_some_and(|policy| policy.persistent)
     {
         // The user explicitly owns this persistent session. Never apply the
@@ -773,18 +779,28 @@ pub(crate) fn cleanup_superseded_node(paths: &RunPaths, n: &Node, tmux: &str, gi
 }
 
 fn cleanup_node_after_evidence(paths: &RunPaths, n: &Node, tmux: &str, git: &str) {
-    let persistent = read_manifest_opt(paths)
-        .ok()
-        .flatten()
-        .and_then(|manifest| manifest.tmux_retention)
+    let Ok(Some(manifest)) = read_manifest_opt(paths) else {
+        return;
+    };
+    let direct = manifest.direct_launch.is_some();
+    let persistent = manifest
+        .tmux_retention
         .is_some_and(|policy| policy.persistent);
     if persistent {
         match crate::session::retain_completed_display(paths, n, tmux) {
             crate::session::Retention::Retained | crate::session::Retention::Unavailable => {
-                crate::session::close_original_workmux_window(paths, n, tmux);
+                if direct {
+                    close_direct_pane(paths, n, tmux);
+                } else {
+                    crate::session::close_original_workmux_window(paths, n, tmux);
+                }
             }
             crate::session::Retention::NotApplicable => {
-                crate::session::close_persistent_non_pi(paths, n, tmux);
+                if direct {
+                    close_direct_pane(paths, n, tmux);
+                } else {
+                    crate::session::close_persistent_non_pi(paths, n, tmux);
+                }
             }
             crate::session::Retention::Retry => return,
         }
@@ -1019,7 +1035,9 @@ fn cleanup_node_after_evidence(paths: &RunPaths, n: &Node, tmux: &str, git: &str
     }
     // The checkout is gone: drop workmux's own `workmux.worktree.<handle>`
     // section with it, which otherwise leaks one section per landed run.
-    let _ = Git::with_bin(git).workmux_meta_remove(repo, worktree_path);
+    if !direct {
+        let _ = Git::with_bin(git).workmux_meta_remove(repo, worktree_path);
+    }
     if let Some(branch) = n.branch.as_deref() {
         let _ = delete_branch(paths, n, repo, branch, git, merged);
     }
@@ -1087,7 +1105,9 @@ pub(crate) fn remove_landed_resident_worktree(
             git,
         )
     {
-        let _ = Git::with_bin(git).workmux_meta_remove(repo, worktree_path);
+        if read_manifest_opt(paths).is_ok_and(|m| m.is_some_and(|m| m.direct_launch.is_none())) {
+            let _ = Git::with_bin(git).workmux_meta_remove(repo, worktree_path);
+        }
         Ok(())
     } else {
         Err("worktree not cleanly removable (dirty/locked)")
@@ -1726,6 +1746,14 @@ fn manifest_source_branch(paths: &RunPaths) -> Option<String> {
 /// If even that fails we record a non-fatal `cleanup.window_missing` audit event
 /// so the orphan is visible instead of silent — cleanup never fails the run.
 fn close_tmux_window(paths: &RunPaths, n: &Node, tmux: &str) {
+    match read_manifest_opt(paths) {
+        Ok(Some(manifest)) if manifest.direct_launch.is_some() => {
+            close_direct_pane(paths, n, tmux);
+            return;
+        }
+        Err(_) => return, // unreadable ownership never grants name-based teardown
+        _ => {}
+    }
     let socket = n
         .tmux_identity
         .as_ref()
@@ -1785,6 +1813,14 @@ fn close_tmux_window(paths: &RunPaths, n: &Node, tmux: &str) {
     // already gone (a benign race with merge.sh's own cleanup) or genuinely
     // orphaned. Record it, non-fatally, so a recurrence is auditable.
     record_window_missing(paths, n, &target);
+}
+
+fn close_direct_pane(paths: &RunPaths, n: &Node, tmux: &str) {
+    if let Some(id) = &n.tmux_identity {
+        if !crate::session::close_exact_pane(tmux, id) {
+            record_window_missing(paths, n, &id.window_id);
+        }
+    }
 }
 
 /// Append a non-fatal `cleanup.window_missing` audit event when a node's tmux

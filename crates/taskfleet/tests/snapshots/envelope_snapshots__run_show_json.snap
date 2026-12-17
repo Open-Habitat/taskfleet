@@ -1,6 +1,6 @@
 ---
 source: crates/taskfleet/tests/envelope_snapshots.rs
-assertion_line: 241
+assertion_line: 243
 expression: value
 ---
 {
@@ -63,7 +63,7 @@ expression: value
     "no_progress": false,
     "turn_error": false,
     "manifest": {
-      "schema_version": 3,
+      "schema_version": 4,
       "run_id": "[RUN_ID]",
       "kind": "spinoff",
       "lifecycle": "autonomous",

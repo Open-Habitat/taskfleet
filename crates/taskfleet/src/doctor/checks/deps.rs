@@ -29,7 +29,10 @@ const DEPS: &[(&str, &str)] = &[
 ];
 
 pub fn check(_ctx: &Ctx) -> Vec<CheckResult> {
+    let direct = crate::config::Config::load()
+        .is_ok_and(|config| config.tmux.worker_launch == crate::config::WorkerLaunch::Direct);
     DEPS.iter()
+        .filter(|(bin, _)| !direct || *bin != "workmux")
         .map(|(bin, hint)| {
             let id = format!("dep.{bin}");
             match find_on_path(bin) {

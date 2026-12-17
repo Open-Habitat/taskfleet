@@ -254,7 +254,7 @@ project-view checks, cargo-deny, the shell release fixtures, package
 archives, the Shipshape contract, and cargo-dist plan topology. There is no
 pull-request CI workflow; this script is where every check runs. It pins every
 Rust subprocess to rustup's current `stable` channel and fails closed when a
-prerequisite is missing (`cargo-nextest`, `cargo-deny`, `gh`, `jq`, `python3`, `shipshape`, or
+prerequisite is missing (`cargo-nextest`, `cargo-deny`, `gh`, `jq`, `python3`, `shipshape`, `tmux`, or
 cargo-dist 0.34.0 via `DIST_BIN`). Copy that exact command into worker briefs.
 A debug-mode `cargo test` passes in a worktree and turns `main` red. An
 orchestrator may install the test runner once with

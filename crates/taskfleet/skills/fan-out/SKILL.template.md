@@ -465,7 +465,7 @@ landing.
 
 `run create --kind fan-out` returns the usual envelope: `data.run_id`,
 `data.branch` (the integration branch), `data.tmux_window`
-(`<workmux-reported-window-name>`), `data.worktree_path`, and
+(`<recorded-window-name>`), `data.worktree_path`, and
 `data.supervisor` (a pid; a string there outside `--dry-run` and an
 idempotent replay means nothing is driving the batch and the user needs to
 know). Tell the caller the full run id, source branch, and deliverable path or scope.
@@ -519,6 +519,10 @@ spinoff codes in `worktree-spinoff`, a fan-out is likely to meet:
 - `parent_not_found` — the driver run id on a child create names no run.
 - `dry_run_unsupported` — `--dry-run` on a child create.
 - `base_ref_not_found` — the `--source-branch` does not resolve locally.
+- `direct_creation_retained` / `direct_setup_failed` — preserve the exact
+  attempt named in the error. A child may have a checkout or live worker even
+  without a published child edge. Never switch modes or use a new key to
+  repeat an uncertain delivery.
 - `workmux_add_failed` — workmux refused the worktree: uncommitted changes on
   the source branch, a path collision, or macOS PTY exhaustion mid-batch
   (headless placement avoids the last). The driver records the unit as a

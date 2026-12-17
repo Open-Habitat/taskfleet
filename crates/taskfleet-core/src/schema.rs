@@ -5,12 +5,20 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 /// The current state-on-disk schema version this crate writes.
-/// Schema 2 readers reject unknown fields inside `ModelRefusal`; they cannot
-/// share a run with writers recording structured refusal evidence.
-pub const STATE_SCHEMA_VERSION: u32 = 3;
+/// Schema 3 writers would drop `direct_launch` and mistake a direct pane for
+/// a Workmux window, granting teardown authority over unrelated panes.
+pub const STATE_SCHEMA_VERSION: u32 = 4;
 
 /// All state-schema versions this crate can read.
-pub const SUPPORTED_STATE_SCHEMAS: &[u32] = &[1, 2, 3];
+pub const SUPPORTED_STATE_SCHEMAS: &[u32] = &[1, 2, 3, 4];
+
+/// Direct materialization is pinned to the run, including fresh retries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DirectLaunch {
+    /// Suppress repository post-create setup on this run and its retries.
+    pub no_hooks: bool,
+}
 
 /// One-time Pi trust choice, stored as a default or reported as an appended flag.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -814,6 +822,9 @@ pub struct Manifest {
     /// Absent on historic projections, which always launched Taskfleet workers.
     #[serde(default, skip_serializing_if = "AgentOwner::is_taskfleet")]
     pub agent_owner: AgentOwner,
+    /// Direct launch owns only the qualified pane, not a Workmux window.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub direct_launch: Option<DirectLaunch>,
     /// Caller settlement admission fence; absent for historic/ordinary runs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub caller_settlement_intent: Option<CallerSettlementIntent>,

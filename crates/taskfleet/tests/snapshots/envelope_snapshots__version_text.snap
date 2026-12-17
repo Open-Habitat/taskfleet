@@ -1,5 +1,6 @@
 ---
 source: crates/taskfleet/tests/envelope_snapshots.rs
+assertion_line: 243
 expression: value
 ---
 taskfleet 0.28.1
@@ -9,5 +10,5 @@ supported envelopes:     1
 config schemas:          2
 help schemas:            3
 skill schemas:           1
-state schema version:    3
-supported state schemas: 1, 2, 3
+state schema version:    4
+supported state schemas: 1, 2, 3, 4

@@ -333,6 +333,7 @@ mod tests {
             lifecycle: Lifecycle::Autonomous,
             caller_settlement_intent: None,
             agent_owner: AgentOwner::Taskfleet,
+            direct_launch: None,
             title: "t".into(),
             status: Status::Pending,
             created_at: ts("2026-11-01T11:59:00Z"),

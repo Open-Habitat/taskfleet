@@ -393,7 +393,7 @@ pid. A string there instead (`not-spawned-dry-run`, `recorded-on-prior-run`, or
 explains why none was spawned; anything else non-numeric means nothing is
 driving the worker, which the user needs to hear. `data.branch`,
 `data.worktree_path`, and `data.tmux_window` (the actual
-`<workmux-reported-window-name>`) name what was created.
+`<recorded-window-name>`) name what was created.
 
 Tell the caller the full run id, source branch, and deliverable path or scope.
 The worker merges and reports itself; follow the Parent wait and delivery
@@ -422,7 +422,8 @@ A freeform decision has no issue trailer and touches no issue.
 
 `run create` fails with the same envelope and codes as `worktree-spinoff`
 (`invalid_arguments`, `no_tmux_session`, `base_ref_not_found`,
-`workmux_add_failed`, `unknown_profile`, `supervisor_spawn_failed`, and the
+`workmux_add_failed`, `direct_setup_failed`, `direct_creation_retained`,
+`unknown_profile`, `supervisor_spawn_failed`, and the
 rest); branch on `error.code`, the message is prose. Nothing in the create path
 is decision-specific.
 

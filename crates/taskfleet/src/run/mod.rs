@@ -14,6 +14,7 @@ pub(crate) mod caller_discard;
 pub mod cancel;
 pub(crate) mod control_files;
 pub mod create;
+mod direct;
 pub mod discard;
 pub mod dto;
 pub mod false_failed;
@@ -144,12 +145,15 @@ pub enum RunAction {
         /// Workmux layout name; forwarded to native materializer as `-l <name>`.
         #[arg(long)]
         layout: Option<String>,
+        /// Override `tmux.worker_launch`: workmux (default) or direct (local argv launch without Workmux).
+        #[arg(long, value_enum)]
+        worker_launch: Option<crate::config::WorkerLaunch>,
         /// Agent runtime to launch the worker under: `pi` (built-in default) |
         /// `claude` (non-default opt-in). Overrides `TASKFLEET_HARNESS`,
         /// the `config.toml` `[harness]` default, and the built-in default (in
         /// that precedence order). Without an executable profile, Taskfleet
         /// records and launches the corresponding `pi` or `claude` executable
-        /// from PATH through its private generated workmux launcher. Recorded
+        /// from PATH through its private generated launcher. Recorded
         /// on the run and shown by `run show` / `run list --json`.
         #[arg(long)]
         harness: Option<String>,
@@ -179,7 +183,7 @@ pub enum RunAction {
         /// orthogonal to `--kind`, so any topology can be interactive.
         #[arg(long)]
         interactive: bool,
-        /// Skip workmux post-create hooks; forwarded to native materializer.
+        /// Skip post-create setup hooks.
         #[arg(long)]
         no_hooks: bool,
         /// Spawn the worker's tmux window in a detached "headless"
@@ -775,6 +779,7 @@ pub fn dispatch(action: RunAction, spec: &OutputSpec, warnings: &[String]) -> Re
             task,
             prompt_file,
             layout,
+            worker_launch,
             harness,
             profile,
             model_fallback,
@@ -805,6 +810,7 @@ pub fn dispatch(action: RunAction, spec: &OutputSpec, warnings: &[String]) -> Re
             task,
             prompt_file,
             layout,
+            worker_launch,
             harness,
             profile,
             model_fallback,

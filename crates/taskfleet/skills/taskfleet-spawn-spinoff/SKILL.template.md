@@ -439,6 +439,16 @@ current source tip, so it survives a rebase on your side that a
 late `run show` still answers. `taskfleet-run-overview` covers the rest of
 the read surface and what each stuck shape calls for.
 
+## Launch mode
+
+Use the configured default. When the operator opts in for a trusted local
+repository, `--worker-launch direct` starts a single worker pane without
+Workmux; `[tmux] worker_launch = "direct"` in user `config.toml` makes that
+the default. `--worker-launch workmux` overrides it. Direct launch supports
+only `window_prefix` and root `post_create` from `.workmux.yaml`, and does not
+apply Workmux sandboxing, layouts, or global hooks. Do not silently switch
+modes to bypass a launch failure.
+
 ## Errors
 
 Failures print `{"schema_version": 1, "error": {"code": "<code>", "message":
@@ -456,6 +466,11 @@ prose. Codes you are likely to meet from `run create`:
   correct the name; do not create it.
 - `workmux_add_failed` — the materializer refused: a conflicting worktree
   path, or macOS PTY exhaustion mid-batch. Materialization is rolled back.
+- `direct_setup_failed` or `direct_creation_retained` — inspect the retained
+  attempt identified by `error.details.intent`. Direct launch also reports
+  whether a handshake timeout may have delivered the prompt. When
+  `retry_safe` is false, preserve the checkout and verify that the original
+  worker is gone before asking for a replacement.
 - `unknown_profile` / `profile_required` — see the `--dry-run` preflight
   above.
 - `supervisor_spawn_failed` — inspect `<dir>/supervisor.stderr.log` and

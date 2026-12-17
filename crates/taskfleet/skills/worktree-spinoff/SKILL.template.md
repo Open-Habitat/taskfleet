@@ -267,9 +267,9 @@ to attach. Missing native runtime prerequisites are setup failures to report,
 not permission to start unrelated services or implement another supervisor.
 
 Drivers (`/stint-start`, `/fan-out`, `/worktree-bug-analysis`) may prefix the
-request with `--headless`, `--tmux-session <name>`, or `--profile <name>`. Strip
-them from the task text, forward placement flags verbatim, and treat the profile
-as the caller's explicit selection. A leading `--review` token is not a
+request with `--headless`, `--tmux-session <name>`, `--worker-launch direct|workmux`,
+or `--profile <name>`. Strip them from the task text and forward the explicit
+placement, launch mode and profile selections to `run create`. A leading `--review` token is not a
 `run create` flag (it would be rejected); it expresses the quality bar, so fold it
 into the brief.
 
@@ -542,6 +542,7 @@ taskfleet run create \
   [--profile <resolved-profile>] \
   [--source-branch <branch>] \
   [--headless | --tmux-session <name>] \
+  [--worker-launch direct|workmux] \
   [--notify <cmd>] \
   [--parent-run-id <id> --parent-node-id <id>] \
   [--idempotency-key <key>] \
@@ -581,7 +582,7 @@ What the flags do that `--help` does not tell you:
     "kind": "spinoff",
     "lifecycle": "autonomous",
     "node_id": "n-0001",
-    "tmux_window": "<workmux-reported-window-name>",
+    "tmux_window": "<recorded-window-name>",
     "worktree_path": "$HOME/repos/<repo>/worktrees/<title>",
     "branch": "wt/<id>-<title>"
   }
@@ -693,6 +694,11 @@ Branch on `error.code`; the message is prose. Codes you are likely to meet:
 - `no_tmux_session` — not inside tmux and no `--headless` / `--tmux-session`.
 - `base_ref_not_found` — `--source-branch` does not resolve locally. Fetch or
   correct the name; do not create it.
+- `direct_setup_failed` / `direct_creation_retained` — inspect the exact
+  staging intent and checkout from `error.details`; never retry uncertain
+  delivery by changing the key. `run create --worker-launch direct` is an
+  explicit opt-in (or the operator's `[tmux] worker_launch` setting), not an
+  automatic fallback for Workmux failures.
 - `workmux_add_failed` — workmux refused (uncommitted changes on the source
   branch, a conflicting worktree path, or macOS PTY exhaustion mid-batch, which
   headless placement avoids). Materialization is rolled back.

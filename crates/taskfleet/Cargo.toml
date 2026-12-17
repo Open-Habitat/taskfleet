@@ -24,6 +24,7 @@ taskfleet-core = { path = "../taskfleet-core", version = "=0.28.1" }
 clap = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true, features = ["raw_value"] }
+serde_norway = { workspace = true }
 jiff = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
@@ -48,4 +49,3 @@ assert_cmd = { workspace = true }
 predicates = { workspace = true }
 regex = { workspace = true }
 serial_test = { workspace = true }
-serde_norway = { workspace = true }

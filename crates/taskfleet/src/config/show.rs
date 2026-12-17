@@ -322,6 +322,25 @@ fn append_tmux_keys(raw: Option<&toml::Value>, keys: &mut Vec<ConfigKey>) {
                 .map(|error| error.message)
                 .or_else(|| policy_error.clone());
             let source = if raw.is_some() { "file" } else { "default" };
+            let mut launch = ConfigKey::raw(
+                "tmux.worker_launch",
+                match config.worker_launch {
+                    crate::config::WorkerLaunch::Direct => "direct",
+                    crate::config::WorkerLaunch::Workmux => "workmux",
+                }
+                .into(),
+                if raw.and_then(|table| table.get("worker_launch")).is_some() {
+                    "file"
+                } else {
+                    "default"
+                },
+                true,
+                None,
+            );
+            if launch.effective_source == "file" {
+                launch.layers[0].origin_key = Some("tmux.worker_launch".into());
+            }
+            keys.push(launch);
             keys.push(ConfigKey::raw(
                 "tmux.default_session",
                 config.default_session.unwrap_or_else(|| "<unset>".into()),
@@ -358,6 +377,7 @@ fn append_tmux_keys(raw: Option<&toml::Value>, keys: &mut Vec<ConfigKey>) {
         Err(error) => {
             let detail = format!("invalid [tmux] section: {error}");
             for key in [
+                "worker_launch",
                 "default_session",
                 "persistent",
                 "completed_window_ttl",

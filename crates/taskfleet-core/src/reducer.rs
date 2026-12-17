@@ -547,6 +547,15 @@ fn reduce_run_created(paths: &RunPaths, ev: &Event) -> Result<Vec<ProjectionOp>>
                 reason: format!("run.created invalid agent_owner: {e}"),
             })?
             .unwrap_or_default(),
+        direct_launch: d
+            .get("direct_launch")
+            .cloned()
+            .map(serde_json::from_value)
+            .transpose()
+            .map_err(|e| Error::CorruptEventLog {
+                path: events_path.clone(),
+                reason: format!("run.created invalid direct_launch: {e}"),
+            })?,
         title,
         status: Status::Pending,
         created_at: ev.ts,

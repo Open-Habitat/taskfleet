@@ -30,16 +30,14 @@ OID-recorded recoverable transaction and is the only success truth. The
 supervisor is the canonical worktree/tmux teardown actor and preserves all work
 outside an explicit merge.
 
-Worker creation is native Taskfleet code in `run/spawn.rs`: it validates git
-inputs, invokes `workmux add` with typed argv, obtains the exact tmux
-socket/session/window/pane identity, copies the prompt, and owns rollback of all
-partial side effects. Every worker runs through generated private launchers. An
-inner launcher durably publishes a nonce-bound run/node/attempt PID and process
-start identity immediately before `exec` of the recorded candidate; creation
-validates that handshake and liveness before `node.created` and atomic run
-publication. No Homebase script or executable-name/process-tree inference is a
-production dependency. `git`, `tmux`, and `workmux` remain explicit external CLI
-dependencies.
+`run/spawn.rs` owns worker launch. By default it calls `workmux add`. The
+opt-in `run/direct.rs` materializer records an attempt before Git changes,
+then starts a single tmux pane with direct argv and records its ownership
+before releasing the launcher. It keeps incomplete attempts for recovery
+rather than inferring that a worker did not start. Both paths use the same
+private launcher and attempt-bound PID handshake immediately before `exec`;
+creation validates it before `node.created` and atomic publication. No
+Homebase script or process-tree inference is a production dependency.
 
 On Linux the user manager owns supervisor services and a state-home-specific,
 foreground tmux server service. Workers belong to that server's cgroup, not the

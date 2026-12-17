@@ -524,20 +524,29 @@ pub(crate) fn retain_completed_display(paths: &RunPaths, node: &Node, tmux: &str
     let marker = ownership_marker(paths, node);
     // Bind the Workmux-created companion while the worker still proves the
     // original window's ownership. The marker survives removal/crash retries.
-    mark_original_shell(
-        tmux,
-        identity,
-        pane_id,
-        node.worktree_path.as_deref(),
-        &marker,
-    );
+    if manifest.direct_launch.is_none() {
+        mark_original_shell(
+            tmux,
+            identity,
+            pane_id,
+            node.worktree_path.as_deref(),
+            &marker,
+        );
+    }
+    let dispose = || {
+        if manifest.direct_launch.is_some() {
+            close_exact_pane(tmux, identity)
+        } else {
+            dispose_original_pane(tmux, identity, pane_id)
+        }
+    };
     let retained_at = node.updated_at;
     let Some(expires_at) = expiry_at(retained_at, policy.completed_window_ttl_secs) else {
         return Retention::Retry;
     };
     if let Some(mut existing) = find_owned_display(tmux, identity, &marker, retained_at) {
         existing.expires_at = expires_at;
-        if !dispose_original_pane(tmux, identity, pane_id) {
+        if !dispose() {
             return Retention::Retry;
         }
         return if record_retained(paths, node, existing) {
@@ -554,7 +563,7 @@ pub(crate) fn retain_completed_display(paths: &RunPaths, node: &Node, tmux: &str
                 return Retention::Retry;
             };
             existing.expires_at = expires_at;
-            if !dispose_original_pane(tmux, identity, pane_id) {
+            if !dispose() {
                 return Retention::Retry;
             }
             return if record_retained(paths, node, existing) {
@@ -643,7 +652,7 @@ pub(crate) fn retain_completed_display(paths: &RunPaths, node: &Node, tmux: &str
         return Retention::Retry;
     }
     display.expires_at = expires_at;
-    if !dispose_original_pane(tmux, identity, pane_id) {
+    if !dispose() {
         return Retention::Retry;
     }
     if record_retained(paths, node, display) {
@@ -975,6 +984,133 @@ fn dispose_original_pane(
             &["kill-pane", "-t", pane_id],
         ),
         OriginalPane::Drift | OriginalPane::Unsafe => false,
+    }
+}
+
+/// Direct launch owns a pane, never all panes sharing its window. A server
+/// can restart between the probe and the action, so compare the numeric IDs
+/// inside the tmux command queue too. IDs do not repeat within one server.
+fn change_exact_pane(tmux: &str, identity: &taskfleet_core::TmuxIdentity, action: &str) -> bool {
+    let (Some(pane), Some(pid)) = (identity.pane_id.as_deref(), identity.server_pid) else {
+        return false;
+    };
+    let window = &identity.window_id;
+    let numeric_id = |s: &str, prefix| {
+        s.strip_prefix(prefix)
+            .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+    };
+    if !numeric_id(pane, '%') || !numeric_id(window, '@') {
+        return false;
+    }
+    let guard = format!("#{{&&:#{{==:#{{pid}},{pid}}},#{{&&:#{{==:#{{window_id}},{window}}},#{{==:#{{pane_id}},{pane}}}}}}}");
+    let action = action.replace("{pane}", pane);
+    tmux_ok_bin(
+        tmux,
+        identity.socket.as_deref(),
+        &[
+            "if-shell",
+            "-F",
+            "-t",
+            pane,
+            &guard,
+            &action,
+            "display-message -p -t %invalid",
+        ],
+    )
+}
+
+pub(crate) fn keep_exact_pane(
+    tmux: &str,
+    identity: &taskfleet_core::TmuxIdentity,
+) -> Result<(), CliError> {
+    if matches!(inspect_direct_pane(tmux, identity), OriginalPane::Exact)
+        && change_exact_pane(tmux, identity, "set-option -p -t {pane} remain-on-exit on")
+    {
+        Ok(())
+    } else {
+        Err(CliError::system(
+            "tmux_setup_failed",
+            "direct worker pane identity changed or remain-on-exit could not be set",
+        ))
+    }
+}
+
+pub(crate) fn close_exact_pane(tmux: &str, identity: &taskfleet_core::TmuxIdentity) -> bool {
+    match inspect_direct_pane(tmux, identity) {
+        OriginalPane::Gone => true,
+        OriginalPane::Exact => {
+            change_exact_pane(tmux, identity, "kill-pane -t {pane}")
+                && matches!(inspect_direct_pane(tmux, identity), OriginalPane::Gone)
+        }
+        OriginalPane::Drift | OriginalPane::Unsafe => false,
+    }
+}
+
+fn inspect_direct_pane(tmux: &str, identity: &taskfleet_core::TmuxIdentity) -> OriginalPane {
+    let (Some(socket), Some(pane), Some(pid), Some(_)) = (
+        identity.socket.as_deref(),
+        identity.pane_id.as_deref(),
+        identity.server_pid,
+        identity.server_pid_start_identity.as_deref(),
+    ) else {
+        return OriginalPane::Unsafe;
+    };
+    if !pane
+        .strip_prefix('%')
+        .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return OriginalPane::Unsafe;
+    }
+    let start = recorded_server_start(identity);
+    let check_generation = || match server_generation(pid, &start) {
+        Some(IdentityCheck::Gone) => Some(OriginalPane::Gone),
+        Some(IdentityCheck::Unsafe(_)) => Some(OriginalPane::Unsafe),
+        _ => None,
+    };
+    if let Some(result) = check_generation() {
+        return result;
+    }
+    // Session and window names are not ownership. In particular a moved
+    // window or renamed session is not evidence that the worker is absent.
+    let filter = format!("#{{==:#{{pane_id}},{pane}}}");
+    let reply = tmux_exec(
+        tmux,
+        Some(socket),
+        &[
+            "display-message",
+            "-p",
+            "#{socket_path}\t#{pid}\t#{HOMEBASE_TMUX_OWNER}",
+            ";",
+            "list-panes",
+            "-a",
+            "-f",
+            &filter,
+            "-F",
+            "#{window_id}\t#{pane_id}",
+        ],
+    );
+    if let Some(result) = check_generation() {
+        return result;
+    }
+    let TmuxExec::Success(text) = reply else {
+        return OriginalPane::Unsafe;
+    };
+    let mut lines = text.lines();
+    let server = format!(
+        "{socket}\t{pid}\t{}",
+        identity.server_marker.as_deref().unwrap_or("")
+    );
+    if lines.next() != Some(server.as_str()) {
+        return OriginalPane::Unsafe;
+    }
+    let expected = format!("{}\t{pane}", identity.window_id);
+    let Some(first) = lines.next() else {
+        return OriginalPane::Gone;
+    };
+    if first == expected && lines.all(|line| line == expected) {
+        OriginalPane::Exact
+    } else {
+        OriginalPane::Drift
     }
 }
 

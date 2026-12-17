@@ -37,12 +37,45 @@ pub struct SpawnOutcome {
     pub pi_session_path: Option<String>,
     pub pi_session_cwd: Option<String>,
     rollback: Option<Rollback>,
+    pub(crate) direct: Option<super::direct::DirectOutcome>,
 }
 
 impl SpawnOutcome {
+    pub(super) fn from_direct(
+        name: String,
+        handshake: WorkerHandshake,
+        direct: super::direct::DirectOutcome,
+        identity: TmuxIdentity,
+    ) -> Self {
+        Self {
+            branch: direct.plan.branch.clone(),
+            worktree_path: direct.plan.checkout.clone(),
+            tmux_window: name,
+            agent_pid_hint: i64::from(handshake.pid),
+            agent_start_time: handshake.start_time,
+            agent_start_identity: handshake.start_identity,
+            tmux_socket: identity.socket,
+            tmux_session: Some(identity.session),
+            tmux_window_id: Some(identity.window_id),
+            tmux_pane_id: identity.pane_id,
+            tmux_server_pid: identity.server_pid,
+            tmux_server_pid_start_secs: identity.server_pid_start_secs,
+            tmux_server_pid_start_identity: identity.server_pid_start_identity,
+            tmux_server_marker: identity.server_marker,
+            pi_session_id: handshake.pi_session_id,
+            pi_session_path: handshake.pi_session_path,
+            pi_session_cwd: handshake.pi_session_cwd,
+            rollback: None,
+            direct: Some(direct),
+        }
+    }
+
     pub fn commit(&mut self) {
         if let Some(mut rollback) = self.rollback.take() {
             rollback.commit();
+        }
+        if let Some(direct) = self.direct.as_mut() {
+            direct.commit();
         }
     }
 }
@@ -63,6 +96,7 @@ pub struct SpawnRequest<'a> {
     pub cwd: Option<&'a Path>,
     /// Persistent retention requires a reboot-safe tmux server identity.
     pub require_server_identity: bool,
+    pub direct_attempt: Option<u32>,
 }
 
 #[derive(Debug, Clone)]
@@ -129,7 +163,14 @@ impl AgentLauncher {
 pub fn write_prompt_file(run_dir: &Path, task: &str) -> Result<PathBuf, CliError> {
     let path = run_dir.join("prompt.md");
     std::fs::create_dir_all(run_dir).map_err(|e| io_error("mkdir", run_dir, e))?;
-    std::fs::write(&path, task).map_err(|e| io_error("write", &path, e))?;
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    options.mode(0o600);
+    options
+        .open(&path)
+        .and_then(|mut file| file.write_all(task.as_bytes()))
+        .map_err(|e| io_error("write", &path, e))?;
     Ok(path)
 }
 
@@ -766,7 +807,7 @@ fn decode_handshake(launcher: &AgentLauncher, bytes: &[u8]) -> Result<WorkerHand
     Ok(h)
 }
 
-fn await_handshake(
+pub(super) fn await_handshake(
     launcher: &AgentLauncher,
     timeout: Duration,
 ) -> Result<WorkerHandshake, CliError> {
@@ -837,6 +878,22 @@ pub fn materialize_native(
         Option<super::model_resolver::RouteEnvironment>,
     ) -> Result<AgentLauncher, CliError>,
 ) -> Result<(SpawnOutcome, AgentLauncher, Option<String>), LaunchFailure> {
+    if let Some(attempt) = req.direct_attempt {
+        let intent = super::direct::intent(run_dir, attempt);
+        if path_presence(&intent) != Some(false) {
+            return Err(CliError::user(
+                "direct_creation_retained",
+                format!(
+                    "direct attempt is retained at {}; inspect it before retrying",
+                    intent.display()
+                ),
+            )
+            .with_details(serde_json::json!({"intent": intent, "retry_safe": false}))
+            .into());
+        }
+        validate_request(req)?;
+        return super::direct::materialize(req, run_dir, attempt, resolver, selection, build);
+    }
     // Reject a reused branch before writing attempt-bound launch files. A
     // supervisor retry of the same attempt must not replace a retained
     // checkout's handshake or Pi control files. Legacy unit fixtures stub the
@@ -928,14 +985,14 @@ fn describe_private_timeout_cleanup(launcher: AgentLauncher, error: &mut CliErro
 /// Workmux owns checkout creation and starts the pane as part of `add`. Keep
 /// that pane parked until `workmux path` identifies the actual checkout and the
 /// resolver succeeds there. No handshake or harness runs while it is parked.
-struct LaunchGate {
+pub(super) struct LaunchGate {
     _dir: tempfile::TempDir,
-    waiting: PathBuf,
+    pub(super) waiting: PathBuf,
     ready: PathBuf,
 }
 
 impl LaunchGate {
-    fn new(parent: &Path) -> Result<Self, CliError> {
+    pub(super) fn new(parent: &Path) -> Result<Self, CliError> {
         let dir = tempfile::Builder::new()
             .prefix("launch-")
             .tempdir_in(parent)
@@ -957,10 +1014,28 @@ impl LaunchGate {
     }
 
     fn open(&self, cwd: &Path, launcher: &AgentLauncher) -> Result<(), CliError> {
+        self.release(cwd, launcher, None)
+    }
+
+    pub(super) fn release(
+        &self,
+        cwd: &Path,
+        launcher: &AgentLauncher,
+        direct_input: Option<(&Path, &str)>,
+    ) -> Result<(), CliError> {
         let cwd = shell_literal(&os_string(cwd)?);
         let launcher = shell_literal(&os_string(launcher.path())?);
-        let script =
-            format!("#!/bin/sh\nset -eu\n[ . -ef {cwd} ] || exit 1\nexec {launcher} \"$@\"\n");
+        let input = match direct_input {
+            // The sentinel preserves trailing newlines through command substitution.
+            Some((path, pane)) => format!(
+                "[ \"${{TMUX_PANE:-}}\" = {} ] || exit 1\nprompt=$(/bin/cat -- {} && printf .)\nset -- -- \"${{prompt%.}}\"\n",
+                shell_literal(pane), shell_literal(&os_string(path)?)
+            ),
+            None => String::new(),
+        };
+        let script = format!(
+            "#!/bin/sh\nset -eu\n[ . -ef {cwd} ] || exit 1\n{input}exec {launcher} \"$@\"\n"
+        );
         write_executable(&self.ready, script.as_bytes())
     }
 }
@@ -1040,6 +1115,7 @@ fn test_script_materialize(
                 pi_session_path: None,
                 pi_session_cwd: None,
                 rollback: None,
+                direct: None,
             })
             .map_err(|e| CliError::system("create_sh_unparseable_stdout", e.to_string())),
     )
@@ -1180,6 +1256,7 @@ fn materialize(
         pi_session_path: handshake.pi_session_path,
         pi_session_cwd: handshake.pi_session_cwd,
         rollback: Some(rollback),
+        direct: None,
     })
 }
 
@@ -1412,6 +1489,7 @@ fn resume_after_launch(
         pi_session_path: handshake.pi_session_path,
         pi_session_cwd: handshake.pi_session_cwd,
         rollback: None,
+        direct: None,
     })
 }
 
@@ -1502,7 +1580,7 @@ pub(crate) fn current_tmux_session_name() -> Result<String, CliError> {
     Ok(name)
 }
 
-fn ensure_session(parent: Option<&str>, cwd: &Path) -> Result<String, CliError> {
+pub(super) fn ensure_session(parent: Option<&str>, cwd: &Path) -> Result<String, CliError> {
     #[cfg(target_os = "linux")]
     {
         let _server_lock = crate::linux_lifetime::tmux_lock()?;
@@ -1927,7 +2005,7 @@ impl Drop for Rollback {
     }
 }
 
-fn command_output(
+pub(super) fn command_output(
     bin: &str,
     args: &[String],
     cwd: &Path,
@@ -2142,6 +2220,7 @@ pub(crate) mod tests {
             source_branch: None,
             cwd: Some(&repo),
             require_server_identity: false,
+            direct_attempt: None,
         };
         let mut selection = builtin_agent_selection("pi", true);
         let error = materialize_native(&req, tmp.path(), None, &mut selection, |_, _| {

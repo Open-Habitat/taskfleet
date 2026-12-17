@@ -24,6 +24,11 @@ mitigation plan within 30 days for high-severity issues. Once a fix
 ships, the security advisory is published under the GitHub Security
 tab and credited to the reporter unless anonymity was requested.
 
+Direct worker launch is a local execution mode, not a sandbox. Opting in
+allows the source checkout's root `.workmux.yaml` `post_create` commands to
+run as your user unless `--no-hooks` is supplied. Workmux sandbox settings
+are not applied in direct mode.
+
 ## Out of scope
 
 - Vulnerabilities in third-party tools `taskfleet` shells out to

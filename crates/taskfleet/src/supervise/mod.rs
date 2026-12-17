@@ -2505,11 +2505,16 @@ fn reconcile_agent_retries(
                 let failures = retry_states
                     .get(&node_id)
                     .map_or(1, |p| p.spawn_failures + 1);
-                if failures >= agent_respawn_max_failures() {
+                let retained = e
+                    .details
+                    .as_deref()
+                    .is_some_and(|details| details["retry_safe"] == false)
+                    && manifest.direct_launch.is_some();
+                if retained || failures >= agent_respawn_max_failures() {
                     warn!(
                         target: "taskfleet::supervise",
                         node = %node_id, error = %e.message, failures,
-                        "re-spawn failed repeatedly; terminalizing run failed"
+                        "re-spawn cannot be safely retried or exhausted its failure budget; terminalizing run failed"
                     );
                     // Remove the park ONLY once the terminal report is durably
                     // recorded; otherwise keep it so a transient lock/append failure
@@ -2536,7 +2541,14 @@ fn reconcile_agent_retries(
         // agent. Any abort here must tear down the fresh worker (kill + worktree +
         // branch + window) — an unrewired spawn is an orphan that also poisons the
         // `-rN` branch name for the next attempt.
-        let base_sha = crate::run::create::capture_base_sha(&spawn.worktree_path);
+        let base_sha = spawn
+            .materialization
+            .as_ref()
+            .and_then(|o| o.direct.as_ref())
+            .map_or_else(
+                || crate::run::create::capture_base_sha(&spawn.worktree_path),
+                |d| Some(d.provenance().1.to_owned()),
+            );
         let guard = match RunLock::acquire(&paths.lock()) {
             Ok(g) => g,
             Err(e) => {
@@ -2594,6 +2606,7 @@ fn reconcile_agent_retries(
             "tmux_pane_id": spawn.tmux_pane_id,
             "tmux_server_pid": spawn.tmux_server_pid,
             "tmux_server_pid_start_secs": spawn.tmux_server_pid_start_secs,
+            "tmux_server_pid_start_identity": spawn.materialization.as_ref().and_then(|o| o.tmux_server_pid_start_identity.as_deref()),
             "tmux_server_marker": spawn.tmux_server_marker,
             "pi_session_id": spawn.pi_session_id,
             "pi_session_path": spawn.pi_session_path,
@@ -2656,6 +2669,15 @@ fn teardown_respawn_outcome(
     git: &str,
 ) {
     use std::process::{Command, Stdio};
+    // The direct transaction's destructor closes only its proved pane; keep
+    // Git and transcript evidence for an uncommitted attempt.
+    if spawn
+        .materialization
+        .as_ref()
+        .is_some_and(|o| o.direct.is_some())
+    {
+        return;
+    }
     // Kill and reap the agent before unlinking the transcript: otherwise a Pi
     // writer can keep appending to an unlinked inode during rollback.
     if spawn.agent_pid > 0 {
@@ -2822,15 +2844,16 @@ fn respawn_agent(
         branch: &branch,
         prompt_file: &prompt_path,
         layout: None,
-        no_hooks: false,
+        no_hooks: manifest.direct_launch.is_some_and(|mode| mode.no_hooks),
         keep_tmux_on_error: false,
         parent_session: manifest.managed_tmux_session.as_deref(),
         agent_startup_timeout: AGENT_RESPAWN_STARTUP_TIMEOUT,
         source_branch,
         cwd: source_repo,
         require_server_identity: manifest.tmux_retention.is_some(),
+        direct_attempt: manifest.direct_launch.map(|_| attempt),
     };
-    let (outcome, agent_launcher, resolved_model) = spawn::materialize_native(
+    let (mut outcome, agent_launcher, resolved_model) = spawn::materialize_native(
         &req,
         &paths.root,
         resolver.as_deref(),
@@ -2845,6 +2868,9 @@ fn respawn_agent(
         outcome.agent_start_time,
         &outcome.agent_start_identity,
     ) {
+        if let Some(direct) = outcome.direct.as_mut() {
+            return Err(direct.failure(error).into());
+        }
         drop(outcome);
         agent_launcher.cleanup_private_session();
         return Err(error.into());

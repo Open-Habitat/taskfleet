@@ -94,6 +94,7 @@ pub struct Args<'a> {
     pub task: Option<String>,
     pub prompt_file: Option<String>,
     pub layout: Option<String>,
+    pub worker_launch: Option<crate::config::WorkerLaunch>,
     pub no_hooks: bool,
     /// Place the worker's tmux window in a detached "headless" session.
     pub headless: bool,
@@ -394,6 +395,17 @@ pub fn run(mut args: Args<'_>) -> Result<(), CliError> {
     // opt-in user config. Explicit interactive runs keep their current tmux
     // session unless the caller names one; compatibility defaults are unchanged.
     let tmux_config = crate::config::Config::load()?.tmux;
+    let direct = args.worker_launch.unwrap_or(tmux_config.worker_launch)
+        == crate::config::WorkerLaunch::Direct;
+    let direct_launch = direct.then_some(taskfleet_core::schema::DirectLaunch {
+        no_hooks: args.no_hooks,
+    });
+    if direct && args.layout.is_some() {
+        return Err(CliError::user(
+            "invalid_arguments",
+            "--layout requires --worker-launch workmux",
+        ));
+    }
     let parent_session = resolve_parent_session(
         args.headless,
         args.tmux_session.as_deref(),
@@ -438,6 +450,17 @@ pub fn run(mut args: Args<'_>) -> Result<(), CliError> {
             args.prompt_file.as_deref(),
         )?)
     };
+
+    if direct
+        && prompt_source
+            .as_deref()
+            .is_some_and(|prompt| prompt.contains('\0'))
+    {
+        return Err(CliError::user(
+            "invalid_value",
+            "direct launch prompt cannot contain NUL",
+        ));
+    }
 
     // Linux foreground placement creates a session on our private server,
     // not in the caller's server. Record it as managed so both cleanup and
@@ -656,6 +679,24 @@ pub fn run(mut args: Args<'_>) -> Result<(), CliError> {
                         .with_invalid_value(existing.run_id));
                 }
                 ExistingReservation::CreatorDead => {
+                    // A direct launcher can outlive its creator. Never replace a
+                    // keyed attempt that reached the durable intent, even if an
+                    // upgrade has already moved the staging directory aside.
+                    for id in std::iter::once(&existing.run_id).chain(&existing.stale_run_ids) {
+                        let id = parse_run_id(id)?;
+                        let staged = taskfleet_core::run_dir(&root.join(".creating"), &id);
+                        let abandoned = root
+                            .join(super::upgrade_survey::ABANDONED_DIR)
+                            .join(id.as_str())
+                            .join("run");
+                        for dir in [staged, abandoned] {
+                            let intent = super::direct::intent(&dir, 0);
+                            if spawn::path_presence(&intent) != Some(false) {
+                                return Err(CliError::user("direct_creation_retained", format!("run {id}: unresolved direct launch at {}; inspect the recorded checkout and pane before retrying", intent.display()))
+                                    .with_details(json!({"run_id":id,"intent":intent,"retry_safe":false})));
+                            }
+                        }
+                    }
                     let mut replacement = proposed.clone();
                     replacement
                         .stale_run_ids
@@ -838,7 +879,7 @@ pub fn run(mut args: Args<'_>) -> Result<(), CliError> {
         Value::String(lifecycle_kebab(lifecycle).into()),
     );
     data.insert("title".into(), Value::String(title.clone()));
-    let materialization_repo = args.source_repo.clone().or_else(|| {
+    let mut materialization_repo = args.source_repo.clone().or_else(|| {
         (!skip_materialize)
             .then(std::env::current_dir)
             .transpose()
@@ -847,6 +888,17 @@ pub fn run(mut args: Args<'_>) -> Result<(), CliError> {
             .and_then(|path| path.canonicalize().ok().or(Some(path)))
             .and_then(|path| path.to_str().map(str::to_owned))
     });
+    if let Some(mode) = direct_launch {
+        if let Some(repo) = materialization_repo.as_mut() {
+            let canonical = Path::new(&repo).canonicalize().map_err(|e| {
+                CliError::user("invalid_source_repo", format!("resolve {repo}: {e}"))
+            })?;
+            *repo = canonical.into_os_string().into_string().map_err(|_| {
+                CliError::user("invalid_source_repo", "source repository path is not UTF-8")
+            })?;
+        }
+        data.insert("direct_launch".into(), json!(mode));
+    }
     if let Some(v) = materialization_repo.as_deref() {
         data.insert("source_repo".into(), Value::String(v.into()));
     }
@@ -1063,6 +1115,7 @@ pub fn run(mut args: Args<'_>) -> Result<(), CliError> {
         // reconciliation and retries act on the same checkout.
         cwd: materialization_repo.as_deref().map(Path::new),
         require_server_identity: tmux_retention.is_some(),
+        direct_attempt: direct.then_some(0),
     };
     // On any spawn failure for a child, drop the orphan run dir before
     // returning the error. Best-effort: a leftover dir is far less harmful
@@ -1074,7 +1127,13 @@ pub fn run(mut args: Args<'_>) -> Result<(), CliError> {
         &mut recorded_selection,
         build_launcher,
     );
-    let cleanup_staging = || {
+    let cleanup_staging = |reservation: Option<&mut ReservationGuard>| {
+        if direct && spawn::path_presence(&super::direct::intent(&staging_dir, 0)) != Some(false) {
+            if let Some(guard) = reservation {
+                guard.preserve_cleanup_obligation = true;
+            }
+            return;
+        }
         let _ = std::fs::remove_dir_all(&staging_dir);
         // The reservation remains armed until publication, so an ordinary spawn
         // failure releases it on unwind and a keyed retry starts cleanly. A hard
@@ -1105,20 +1164,30 @@ pub fn run(mut args: Args<'_>) -> Result<(), CliError> {
             }
             // No child edge: no worker started. The failed attempt stays
             // readable by id; only an explicit refusal is bound to the key.
-            return Err(rejected.into_error(&run_id));
+            let mut error = rejected.into_error(&run_id);
+            if direct {
+                error = error.with_details(json!({"run_id": run_id, "intent": super::direct::intent(&child_dir, 0), "delivery": "unsent"}));
+            }
+            return Err(error);
         }
         Err(spawn::LaunchFailure::Launch(error)) => {
-            cleanup_staging();
-            return Err(if error.code == "worker_handshake_timeout" {
+            cleanup_staging(reservation.as_mut());
+            return Err(if !direct && error.code == "worker_handshake_timeout" {
                 describe_create_timeout(error, &run_id, &staging_dir, reservation.as_mut())
             } else {
                 error
             });
         }
     };
-    let cleanup_orphan_child = || {
+    let abort_unpublished = |mut outcome: spawn::SpawnOutcome, error, reservation| {
+        if let Some(direct) = outcome.direct.as_mut() {
+            cleanup_staging(reservation);
+            return direct.failure(error);
+        }
+        drop(outcome);
         agent_launcher.cleanup_private_session();
-        cleanup_staging();
+        cleanup_staging(reservation);
+        error
     };
     // Capture the branch's fork point — the tip the worktree was just created
     // from — as an immutable reference for the supervisor's later merge
@@ -1128,13 +1197,21 @@ pub fn run(mut args: Args<'_>) -> Result<(), CliError> {
     // (issues `false-failed-after-merge` /
     // `supervisor-stuck-pending-after-self-merge`). Best-effort: a git failure
     // leaves `base_sha` null and the reconcile fallback simply does not fire.
-    let base_sha = capture_base_sha(&outcome.worktree_path);
+    let provenance = outcome
+        .direct
+        .as_ref()
+        .map(super::direct::DirectOutcome::provenance);
+    let base_sha = if let Some((_, base)) = provenance {
+        Some(base.to_owned())
+    } else {
+        capture_base_sha(&outcome.worktree_path)
+    };
     // An explicit source is authoritative. Otherwise read the branch-creation
     // provenance from the materialized worker branch itself. Unlike ambient
     // cwd, that reflog is anchored to the repo and base workmux actually used.
-    let materialized_source_branch = args
-        .source_branch
-        .clone()
+    let materialized_source_branch = provenance
+        .map(|(source, _)| source.to_owned())
+        .or_else(|| args.source_branch.clone())
         .or_else(|| capture_materialized_source_branch(&outcome.worktree_path, &outcome.branch));
 
     // Re-verify the exact handshaken identity at the last boundary before the
@@ -1145,9 +1222,7 @@ pub fn run(mut args: Args<'_>) -> Result<(), CliError> {
         outcome.agent_start_time,
         &outcome.agent_start_identity,
     ) {
-        drop(outcome);
-        cleanup_orphan_child();
-        return Err(e);
+        return Err(abort_unpublished(outcome, e, reservation.as_mut()));
     }
 
     // Emit node.created with the discovered metadata. The reducer creates
@@ -1201,20 +1276,26 @@ pub fn run(mut args: Args<'_>) -> Result<(), CliError> {
         None,
         node_data,
     ) {
-        drop(outcome);
-        cleanup_orphan_child();
-        return Err(from_core(error));
+        return Err(abort_unpublished(
+            outcome,
+            from_core(error),
+            reservation.as_mut(),
+        ));
     }
 
     // `node.created` is now durable in the staging directory. Publish it as a
     // single rename before telling a parent about it or launching a supervisor:
     // every successful `run create` therefore names an already-existing node.
+    if direct {
+        super::direct::crash_at("node-recorded");
+    }
     if let Err(error) = publish_staging_run(&staging_dir, &child_dir) {
-        drop(outcome);
-        cleanup_orphan_child();
-        return Err(error);
+        return Err(abort_unpublished(outcome, error, reservation.as_mut()));
     }
     outcome.commit();
+    if direct {
+        super::direct::crash_at("published");
+    }
     // Publication is the idempotency commit point. It precedes every fallible
     // operation: otherwise an error after the rename could release the key and
     // let a retry create a duplicate public child.
@@ -1427,6 +1508,9 @@ fn rollback_reclaimed_materialization(stale_dir: &Path, stale_id: &RunId) {
     let Some(manifest) = taskfleet_core::read_manifest_opt(&paths).ok().flatten() else {
         return;
     };
+    if manifest.direct_launch.is_some() {
+        return; // A direct creation without an intent has no external effects.
+    }
     let Some(repo) = manifest.source_repo.as_deref() else {
         return;
     };

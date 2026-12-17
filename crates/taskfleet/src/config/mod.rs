@@ -128,11 +128,23 @@ pub struct Config {
     pub tmux: TmuxConfig,
 }
 
-/// User-owned autonomous-worker session policy. All fields are opt-in; an
+/// How Taskfleet starts a worker's first attempt in tmux.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, clap::ValueEnum)]
+#[serde(rename_all = "kebab-case")]
+pub enum WorkerLaunch {
+    #[default]
+    Workmux,
+    Direct,
+}
+
+/// User-owned worker launch, placement and retention policy. All fields are opt-in; an
 /// absent section preserves foreground placement and immediate cleanup.
 #[derive(Debug, Clone, Default, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct TmuxConfig {
+    /// Select direct argv launch instead of Workmux.
+    #[serde(default)]
+    pub worker_launch: WorkerLaunch,
     /// Default named session for autonomous workers when neither
     /// `--tmux-session` nor `--headless` is supplied.
     #[serde(default)]

@@ -177,7 +177,13 @@ a telemetry profile means selecting another one and letting existing runs
 finish; nothing edits run projections or telemetry samples, and taskfleet
 never installs or edits global pi extensions.
 
-Launch is native code in `src/run/spawn.rs`. The generated launcher publishes
+Launch is native code in `src/run/spawn.rs`. The opt-in `src/run/direct.rs`
+path must record the Git intent before checkout creation and the exact pane
+before releasing the launcher. An unpublished direct attempt with a durable
+intent blocks same-key replacement. Keep its Git and launcher evidence; a
+failure or a missing handshake is not evidence that the worker never started.
+Direct teardown can remove the recorded pane, never infer that a same-named
+window or a companion shell belongs to it. The generated launcher publishes
 its own PID through the hidden `worker-handshake` command immediately before
 it `exec`s the recorded candidate, so the recorded PID is the agent's without
 any process-name or process-tree inference, and autonomous candidates are

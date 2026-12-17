@@ -7,10 +7,8 @@ It spawns one or many coding agents into isolated git worktrees, supervises
 them through a file-based event log, and merges their work back, all behind
 one canonical command surface.
 
-Worker creation requires `git`, `tmux`, and `workmux` on `PATH`. Taskfleet owns
-the worktree/tmux/launcher transaction itself; it does not depend on Homebase or
-`~/.claude/skills/worktree/scripts/create.sh`. Bundled issue workflows also use
-`issuectl`.
+Worker creation requires `git` and `tmux`. The default launch path also needs
+`workmux`; the opt-in direct path does not. Bundled issue workflows use `issuectl`.
 
 ## What you get
 
@@ -108,6 +106,43 @@ skill assumes:
 ```bash
 taskfleet skill print taskfleet-overview
 ```
+
+## Direct worker launch (opt-in)
+
+Pass `--worker-launch direct` to `run create`, or set this in your user
+`$TASKFLEET_HOME/config.toml` (default: `~/.taskfleet/config.toml`):
+
+```toml
+[tmux]
+worker_launch = "direct"
+```
+
+The flag overrides the file, including `--worker-launch workmux`. With the
+config set to direct, `taskfleet doctor` does not require Workmux. Existing
+Workmux runs do not change launch mode.
+
+Direct launch creates the worktree at the usual `<repo>__worktrees/wt-…`
+location and starts one worker pane without typing into a login shell. It
+recognizes only `window_prefix` (including `{project}`) and `post_create`
+(a list of shell commands) from the source checkout's root `.workmux.yaml`.
+Commands run with `bash -c` in the new worktree and receive `WM_HANDLE`,
+`WM_WORKTREE_PATH`, `WM_PROJECT_ROOT`, and `WM_CONFIG_DIR`. `--no-hooks`
+skips them. The `<global>` placeholder is skipped; global and nested config,
+file operations, layouts, and Workmux sandboxing are not used. Only opt in
+for trusted repositories; stay on Workmux if you rely on its isolation or
+other setup. `--layout` requires Workmux. A detached source checkout needs
+`--source-branch <local-branch>`.
+
+On setup failure or uncertain delivery, Taskfleet preserves the worktree
+and a private attempt record under `.creating/runs/<run-id>/` in its state
+home. Inspect `direct-launch-0.json` for the checkout and exact Git base,
+`direct-pane-0.json` if the pane was recorded, and `direct-launch-0.setup.log`
+if setup ran. A `direct-release-0.json` means the worker **may** have been
+released; the separate handshake records a worker PID. Recover the work and
+verify the worker is stopped before starting a replacement. Replaying a
+retained idempotency key cannot start a second worker. Direct cleanup closes
+only the recorded worker pane; it leaves the named session and its other
+panes alone.
 
 ## How it works
 

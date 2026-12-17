@@ -148,6 +148,7 @@ pub(super) fn run(args: &Args<'_>) -> Result<(), CliError> {
         || args.parent_run_id.is_some()
         || args.parent_node_id.is_some()
         || args.interactive
+        || args.worker_launch.is_some()
         || args.dry_run
         || args.skip_materialize
         || args.notify.is_some()
