@@ -438,6 +438,13 @@ fn nonblock<T: AsRawFd>(fd: &T) -> Result<(), CliError> {
     Ok(())
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Drain {
+    Progress,
+    Idle,
+    Eof,
+}
+
 struct Pipes {
     input: ChildStdin,
     output: ChildStdout,
@@ -478,7 +485,8 @@ impl Pipes {
         }
         self.input.write_all(&[EXEC]).map_err(error)?;
         let startup = Instant::now() + Duration::from_secs(8);
-        let mut drain_until = None;
+        let mut closing_since = None;
+        let mut last_progress = Instant::now();
         loop {
             let s = snapshot()?;
             if s.cancelled {
@@ -513,7 +521,7 @@ impl Pipes {
                     self.input.write_all(&bytes).map_err(error)?;
                 }
             }
-            let eof = self.drain_frames(|bytes| {
+            let drain = self.drain_frames(|bytes| {
                 locked(paths, |paths, w, s| {
                     current(&s, epoch, claim)?;
                     if s.cancelled {
@@ -556,23 +564,31 @@ impl Pipes {
                 }
             }
             let exit = child.try_wait().map_err(error)?;
-            if let Some(status) = exit.filter(|_| eof) {
+            if let Some(status) = exit.filter(|_| drain == Drain::Eof) {
                 if !self.frame.is_empty() {
                     return Err(error("fixture exited mid-frame"));
                 }
                 return Ok(status);
             }
-            // waitpid and EOF are independently observable (and output may
-            // still be buffered). Give them a short bounded drain, not a
-            // guess that new request delivery or a report happened.
-            if (eof || exit.is_some())
-                && Instant::now()
-                    >= *drain_until
-                        .get_or_insert_with(|| Instant::now() + Duration::from_millis(300))
-            {
-                return Err(error("fixture exit and pipe close disagree"));
+            // Waitpid and EOF are independently observable. Do not spend the
+            // idle grace sleeping with a pipe full of complete observations.
+            // An overall bound still fences a descendant that keeps writing
+            // on an inherited pipe after our direct child exits.
+            let now = Instant::now();
+            if drain == Drain::Progress {
+                last_progress = now;
             }
-            std::thread::sleep(TICK);
+            if drain == Drain::Eof || exit.is_some() {
+                let since = *closing_since.get_or_insert(now);
+                if now.duration_since(last_progress.max(since)) >= Duration::from_millis(300)
+                    || now.duration_since(since) >= Duration::from_secs(5)
+                {
+                    return Err(error("fixture exit and pipe close disagree"));
+                }
+            }
+            if drain != Drain::Progress {
+                std::thread::sleep(TICK);
+            }
         }
     }
 
@@ -605,10 +621,10 @@ impl Pipes {
     fn drain_frames(
         &mut self,
         mut observe: impl FnMut(&[u8]) -> Result<(), CliError>,
-    ) -> Result<bool, CliError> {
-        let mut buf = [0; 128];
+    ) -> Result<Drain, CliError> {
+        let mut buf = [0; 1024];
         match self.output.read(&mut buf) {
-            Ok(0) => Ok(true),
+            Ok(0) => Ok(Drain::Eof),
             Ok(n) => {
                 for &byte in &buf[..n] {
                     if byte == b'\n' {
@@ -620,9 +636,9 @@ impl Pipes {
                         return Err(error("fixture frame exceeds its bound"));
                     }
                 }
-                Ok(false)
+                Ok(Drain::Progress)
             }
-            Err(e) if e.kind() == io::ErrorKind::WouldBlock => Ok(false),
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => Ok(Drain::Idle),
             Err(e) => Err(error(e)),
         }
     }

@@ -136,7 +136,9 @@ while not os.path.exists('finish'):
     if time.monotonic() >= until: raise SystemExit(5)
     if select.select([0],[],[],0.02)[0]: raise SystemExit(6)
 if select.select([0],[],[],0)[0]: raise SystemExit(7)
-os.write(1, b'TOOL_FINISHED\n')";
+# A final burst of complete observations fits in an atomic pipe write.
+# Once the child exits, buffered frames are still durable facts to drain.
+os.write(1, b'TOOL_FINISHED\n' + b'TOOL_STARTED\nTOOL_FINISHED\n' * 120)";
     let mut child = HeldChild(
         Command::new("/usr/bin/python3")
             .args(["-c", script])
@@ -200,7 +202,7 @@ os.write(1, b'TOOL_FINISHED\n')";
         std::fs::write(root.join("finish"), []).unwrap();
         assert!(owner.join().unwrap().unwrap().success());
     });
-    assert_eq!(await_seq(4).owner_seq, 4);
+    assert_eq!(await_seq(244).owner_seq, 244);
     let log = std::fs::read_to_string(paths.events()).unwrap();
     assert_eq!(log.matches("\"sending\"").count(), 1);
     assert!(!log.contains("private fixture payload"));
