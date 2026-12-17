@@ -51,6 +51,8 @@ use jiff::Timestamp;
 use serde_json::Value;
 
 mod ask;
+mod structured;
+use crate::structured::{WorkerTransport, ATTEMPT_TRANSITION};
 use ask::cancel_open_ask;
 pub use ask::{
     valid_ask_key, valid_ask_option, valid_ask_text, MAX_ASK_ANSWER_BYTES, MAX_ASK_DEFAULT_BYTES,
@@ -63,10 +65,10 @@ use crate::paths::RunPaths;
 use crate::projections::{read_manifest_opt, read_node_opt, write_manifest, write_node};
 use crate::report::ReportOrigin;
 use crate::schema::{
-    CallerPiLifecycle, CallerPiSession, CallerPiState, CallerSettlementIntent, ChildRef, Event,
-    EvidenceStatus, IdValidationError, Kind, Lifecycle, Manifest, MergeTxn, ModelRefusal,
-    ModelRefusalLaunch, Node, NodeId, ResidentPolicy, RoundLanding, RoundReport, RunId, Status,
-    TmuxIdentity, WorkerEvidence, WorkerExit, STATE_SCHEMA_VERSION,
+    AgentOwner, CallerPiLifecycle, CallerPiSession, CallerPiState, CallerSettlementIntent,
+    ChildRef, Event, EvidenceStatus, IdValidationError, Kind, Lifecycle, Manifest, MergeTxn,
+    ModelRefusal, ModelRefusalLaunch, Node, NodeId, ResidentPolicy, RoundLanding, RoundReport,
+    RunId, Status, TmuxIdentity, WorkerEvidence, WorkerExit, STATE_SCHEMA_VERSION,
 };
 
 /// Map an id-validation failure on an event-sourced id to a [`CorruptEventLog`]
@@ -300,6 +302,7 @@ pub(crate) fn reduce_event_to_ops(paths: &RunPaths, ev: &Event) -> Result<Vec<Pr
             ),
         });
     }
+    structured::guard_transport(paths, ev)?;
     // Each event kind is listed explicitly as documentation of the known set;
     // `supervisor.exited` and the `_` fallthrough share a body intentionally.
     #[allow(clippy::match_same_arms)]
@@ -316,6 +319,7 @@ pub(crate) fn reduce_event_to_ops(paths: &RunPaths, ev: &Event) -> Result<Vec<Pr
         "caller.pi.lifecycle" => reduce_caller_pi_lifecycle(paths, ev),
         "caller.settlement_intent" => reduce_caller_settlement_intent(paths, ev),
         "worker.exited" => reduce_worker_exited(paths, ev),
+        ATTEMPT_TRANSITION => structured::reduce_transition(paths, ev),
         "worker.evidence.archived" => reduce_worker_evidence_archived(paths, ev),
         "worker.evidence.failed" => reduce_worker_evidence_failed(paths, ev),
         "worker.display.retained" => reduce_worker_display_retained(paths, ev),
@@ -480,6 +484,20 @@ fn require_envelope_node_id(events_path: &Path, ev: &Event) -> Result<NodeId> {
 }
 
 fn reduce_run_created(paths: &RunPaths, ev: &Event) -> Result<Vec<ProjectionOp>> {
+    let transport: WorkerTransport = ev
+        .data
+        .get("transport")
+        .cloned()
+        .map(serde_json::from_value)
+        .transpose()
+        .map_err(|error| {
+            corrupt(
+                &paths.events(),
+                ev,
+                &format!("invalid worker transport: {error}"),
+            )
+        })?
+        .unwrap_or_default();
     // Idempotent: a replayed `run.created` against an existing manifest is a
     // no-op (but validates that `run_id` matches; otherwise the event log
     // is being applied to the wrong run).
@@ -492,6 +510,13 @@ fn reduce_run_created(paths: &RunPaths, ev: &Event) -> Result<Vec<ProjectionOp>>
                     ev.run_id, existing.run_id
                 ),
             });
+        }
+        if existing.transport != transport {
+            return Err(corrupt(
+                &paths.events(),
+                ev,
+                "run.created cannot change worker transport",
+            ));
         }
         return Ok(vec![]);
     }
@@ -537,6 +562,7 @@ fn reduce_run_created(paths: &RunPaths, ev: &Event) -> Result<Vec<ProjectionOp>>
         kind,
         lifecycle,
         caller_settlement_intent: None,
+        transport,
         agent_owner: d
             .get("agent_owner")
             .cloned()
@@ -604,6 +630,16 @@ fn reduce_run_created(paths: &RunPaths, ev: &Event) -> Result<Vec<ProjectionOp>>
         no_parent: d.get("no_parent").and_then(Value::as_bool).unwrap_or(false),
         cancel_reason: None,
     };
+    if transport == WorkerTransport::Structured
+        && (!kind.is_autonomous_single_node_worker()
+            || lifecycle != Lifecycle::Autonomous
+            || m.agent_owner != AgentOwner::Taskfleet
+            || m.direct_launch.is_some()
+            || m.managed_tmux_session.is_some()
+            || m.tmux_retention.is_some())
+    {
+        return Err(corrupt(&events_path, ev, "structured transport requires a Taskfleet-owned autonomous worker without terminal placement"));
+    }
     Ok(vec![ProjectionOp::Manifest(m)])
 }
 
@@ -1048,6 +1084,7 @@ fn reduce_node_created(paths: &RunPaths, ev: &Event) -> Result<Vec<ProjectionOp>
         last_report: None,
         last_processed_report_seq_by_child: serde_json::Map::default(),
         retry_attempts: 0,
+        structured_attempt: None,
         worker_exit: None,
         pending_merge: None,
         first_death_at: None,
@@ -1058,8 +1095,32 @@ fn reduce_node_created(paths: &RunPaths, ev: &Event) -> Result<Vec<ProjectionOp>
         pi_trust: optional_value(&events_path, ev, d, "pi_trust")?,
         resident: None,
     };
+    let manifest = read_manifest_opt(paths)?;
+    if let Some(m) = manifest
+        .as_ref()
+        .filter(|m| m.transport == WorkerTransport::Structured)
+    {
+        if !is_default_node
+            || n.kind != m.kind
+            || n.parent_node_id.is_some()
+            || n.task.is_some()
+            || n.agent_pid.is_some()
+            || n.agent_pid_start_time.is_some()
+            || n.agent_pid_start_identity.is_some()
+            || n.tmux_window.is_some()
+            || n.tmux_identity.is_some()
+            || n.evidence.is_some()
+            || n.claude_session_id.is_some()
+        {
+            return Err(corrupt(
+                &events_path,
+                ev,
+                "structured node cannot carry terminal launch or task data",
+            ));
+        }
+    }
     let mut ops = vec![ProjectionOp::Node(n)];
-    if let Some(mut m) = read_manifest_opt(paths)? {
+    if let Some(mut m) = manifest {
         fold_resolved_model(paths, ev, &mut m)?;
         // Materialization is the point at which an implicit source branch is
         // known. Preserve an explicit run.created value; otherwise fold the
@@ -1077,9 +1138,12 @@ fn reduce_node_created(paths: &RunPaths, ev: &Event) -> Result<Vec<ProjectionOp>
         // and issue `manifest-counter-desync`. This op also refreshes the run's
         // last-activity timestamp.
         m.updated_at = ev.ts;
-        if d.get("resolved_model").is_some_and(|v| !v.is_null()) {
-            // Replay skips an already projected node. Persist the checked
-            // selection first so the node's existence implies it is durable.
+        if m.transport == WorkerTransport::Structured
+            || d.get("resolved_model").is_some_and(|v| !v.is_null())
+        {
+            // Replay skips an already projected node. Write the manifest first
+            // when the checked selection or structured preparation must survive
+            // a crash byte-for-byte, even if the watermark hasn't advanced.
             ops.insert(0, ProjectionOp::Manifest(m));
         } else {
             ops.push(ProjectionOp::Manifest(m));
@@ -1560,16 +1624,18 @@ fn reduce_worker_exited(paths: &RunPaths, ev: &Event) -> Result<Vec<ProjectionOp
             });
         }
     }
-    let mut n = match read_node_opt(paths, &node_id)? {
-        Some(n) => n,
-        // No projection to decorate. A `worker.exited` for a node that does not
-        // exist folds to nothing — consistent with the other node reducers
-        // (`node.report` / `node.status`). In practice the shim validates the node
-        // exists before it can record an exit, and normal append ordering always
-        // places `node.created` first, so this is only hit for a genuinely orphan
-        // event.
-        None => return Ok(vec![]),
+    let Some(mut n) = read_node_opt(paths, &node_id)? else {
+        if ev.data.get("structured_exit").is_some()
+            || read_manifest_opt(paths)?.is_some_and(|m| !m.transport.is_terminal())
+        {
+            return Err(corrupt(&events_path, ev, "structured exit has no node"));
+        }
+        // Historic orphan exit events had no projection to decorate.
+        return Ok(vec![]);
     };
+    if !structured::apply_exit_epoch(paths, ev, &mut n, attempt)? {
+        return Ok(vec![]);
+    }
     // First-write-wins: the shim fires exactly once per worker, so an existing
     // record is a replay/duplicate. Leaving it untouched keeps the fold a pure
     // function of the first exit event and never churns `updated_at`.

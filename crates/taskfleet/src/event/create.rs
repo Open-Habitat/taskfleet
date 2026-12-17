@@ -277,6 +277,13 @@ pub fn run(args: Args<'_>) -> Result<(), CliError> {
         Some(k) => Some(require_nonempty(k, "idempotency-key")?),
         None => None,
     };
+    if kind == taskfleet_core::structured::ATTEMPT_TRANSITION {
+        return Err(CliError::user(
+            "kind_not_routable",
+            "attempt transitions are internal and are not accepted via `event create`",
+        )
+        .with_invalid_value(kind));
+    }
     if FORBIDDEN_KINDS_FOR_EVENT_CREATE.contains(&kind) {
         return Err(CliError::user(
             "kind_not_routable",
@@ -390,7 +397,12 @@ pub fn run(args: Args<'_>) -> Result<(), CliError> {
     // typed envelope id the reducer plan and the append APIs both take.
     let envelope_node = node_id.as_deref().map(parse_node_id).transpose()?;
 
+    let guard = RunLock::acquire_shared(&paths.lock()).map_err(from_core)?;
+    if let Some(manifest) = taskfleet_core::read_manifest_opt(&paths).map_err(from_core)? {
+        crate::run::require_terminal_transport(&manifest)?;
+    }
     let projections = projected_paths(&paths, kind, envelope_node.as_ref(), &data)?;
+    drop(guard);
 
     if args.dry_run {
         let payload = CreatedPayload {

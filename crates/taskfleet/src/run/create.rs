@@ -690,6 +690,7 @@ pub fn run(mut args: Args<'_>) -> Result<(), CliError> {
                             .join(id.as_str())
                             .join("run");
                         for dir in [staged, abandoned] {
+                            require_terminal_reclaim(&dir, &id)?;
                             let intent = super::direct::intent(&dir, 0);
                             if spawn::path_presence(&intent) != Some(false) {
                                 return Err(CliError::user("direct_creation_retained", format!("run {id}: unresolved direct launch at {}; inspect the recorded checkout and pane before retrying", intent.display()))
@@ -1497,6 +1498,26 @@ fn append_child_spawned_if_missing(
     .map_err(from_core)
 }
 
+/// Terminal same-key reclaim cannot take over a structured staging record, even
+/// if the creator died after logging `run.created` but before folding it.
+fn require_terminal_reclaim(dir: &Path, id: &RunId) -> Result<(), CliError> {
+    let paths = taskfleet_core::RunPaths::from_validated(dir, id.clone()).map_err(from_core)?;
+    let non_terminal_transport = taskfleet_core::RunLock::with_shared_lock(&paths.lock(), || {
+        if let Some(manifest) = taskfleet_core::read_manifest_opt(&paths)? {
+            return Ok(!manifest.transport.is_terminal());
+        }
+        super::upgrade_survey::has_nonterminal_bootstrap(&paths)
+    })
+    .map_err(from_core)?;
+    if non_terminal_transport {
+        return Err(CliError::user(
+            "staging_state_unverifiable",
+            format!("run {id} does not use terminal transport; staging preserved"),
+        ));
+    }
+    Ok(())
+}
+
 /// Reconcile external resources left by a creator that was hard-killed after
 /// `workmux add`. The inherited reservation lease prevents this from running
 /// until the materializer subprocess has exited; the stale manifest supplies
@@ -1508,8 +1529,8 @@ fn rollback_reclaimed_materialization(stale_dir: &Path, stale_id: &RunId) {
     let Some(manifest) = taskfleet_core::read_manifest_opt(&paths).ok().flatten() else {
         return;
     };
-    if manifest.direct_launch.is_some() {
-        return; // A direct creation without an intent has no external effects.
+    if !manifest.transport.is_terminal() || manifest.direct_launch.is_some() {
+        return; // Neither path delegates reclamation to Workmux.
     }
     let Some(repo) = manifest.source_repo.as_deref() else {
         return;

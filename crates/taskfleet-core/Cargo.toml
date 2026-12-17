@@ -20,6 +20,7 @@ tracing = { workspace = true }
 ulid = { workspace = true }
 fs4 = { workspace = true }
 jiff = { workspace = true }
+uuid = { workspace = true, features = ["serde"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = { workspace = true }

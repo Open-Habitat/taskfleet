@@ -5,12 +5,12 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 /// The current state-on-disk schema version this crate writes.
-/// Schema 3 writers would drop `direct_launch` and mistake a direct pane for
-/// a Workmux window, granting teardown authority over unrelated panes.
-pub const STATE_SCHEMA_VERSION: u32 = 4;
+/// Schema 4 writers would drop the transport and attempt epoch and could
+/// claim launch, merge or teardown authority using terminal rules.
+pub const STATE_SCHEMA_VERSION: u32 = 5;
 
 /// All state-schema versions this crate can read.
-pub const SUPPORTED_STATE_SCHEMAS: &[u32] = &[1, 2, 3, 4];
+pub const SUPPORTED_STATE_SCHEMAS: &[u32] = &[1, 2, 3, 4, 5];
 
 /// Direct materialization is pinned to the run, including fresh retries.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -822,6 +822,12 @@ pub struct Manifest {
     /// Absent on historic projections, which always launched Taskfleet workers.
     #[serde(default, skip_serializing_if = "AgentOwner::is_taskfleet")]
     pub agent_owner: AgentOwner,
+    /// Immutable worker transport. Historic runs without it are terminal runs.
+    #[serde(
+        default,
+        skip_serializing_if = "crate::structured::WorkerTransport::is_terminal"
+    )]
+    pub transport: crate::structured::WorkerTransport,
     /// Direct launch owns only the qualified pane, not a Workmux window.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub direct_launch: Option<DirectLaunch>,
@@ -1416,6 +1422,9 @@ pub struct Node {
     /// before this field existed readable (`0` — never retried).
     #[serde(default)]
     pub retry_attempts: u32,
+    /// Current structured writer epoch and launch evidence. Never terminal evidence.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub structured_attempt: Option<Box<crate::structured::StructuredAttempt>>,
     /// The **told** exit status of the node's worker process, recorded durably by
     /// the `run-worker` launcher shim (`crates/taskfleet/src/run_worker.rs`) when
     /// it `wait()`s on the agent it wrapped. This is a *fact*, not an inference:

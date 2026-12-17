@@ -29,6 +29,7 @@ pub mod projections;
 pub mod reducer;
 pub mod report;
 pub mod schema;
+pub mod structured;
 pub mod telemetry;
 
 #[cfg(test)]

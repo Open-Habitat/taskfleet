@@ -444,7 +444,10 @@ fn append_and_apply_reporting(
     replay_unapplied_unlocked(witness, paths)?;
     let events_path = paths.checked_events()?;
     let last = recover_last_seq(&events_path)?;
-    let seq = last + 1;
+    let seq = last.checked_add(1).ok_or_else(|| Error::CorruptEventLog {
+        path: events_path.clone(),
+        reason: "event sequence exhausted".into(),
+    })?;
     let ev = Event {
         ts: Timestamp::now(),
         seq,
@@ -692,10 +695,12 @@ where
 /// Caller must hold the run's [`RunLock`] and must have already truncated any
 /// torn tail, so the final line is either complete or absent.
 fn replay_unapplied(paths: &RunPaths, events_path: &Path) -> Result<()> {
-    let applied = match read_manifest_opt(paths)? {
-        Some(m) => m.applied_seq,
-        None => return Ok(()),
-    };
+    let manifest = read_manifest_opt(paths)?;
+    let applied = manifest.as_ref().map_or(0, |m| m.applied_seq);
+    let mut structured = manifest
+        .as_ref()
+        .is_some_and(|m| !m.transport.is_terminal());
+    let mut bootstrap_needed = manifest.is_none();
     // Cheap fast path for the overwhelmingly common clean case: the watermark
     // already covers the log, so there is nothing to replay and no full scan.
     if applied >= recover_last_seq(events_path)? {
@@ -720,10 +725,21 @@ fn replay_unapplied(paths: &RunPaths, events_path: &Path) -> Result<()> {
         // definition); apply every event past the watermark in order.
         let ev: Event = match serde_json::from_slice(line.content) {
             Ok(ev) => ev,
+            Err(e) if structured => return Err(Error::json(events_path, e)),
             Err(_) => continue,
         };
         if ev.seq <= applied {
             continue;
+        }
+        if bootstrap_needed {
+            // Legacy orphan logs keep their old semantics. Structured staging
+            // can recover the authoritative transport even when the creator
+            // died after the event fsync but before the first Manifest write.
+            if ev.kind != "run.created" || ev.data["transport"] != "structured" {
+                continue;
+            }
+            structured = true;
+            bootstrap_needed = false;
         }
         // Plan the projection writes. A parse-valid but domain-corrupt event —
         // most dangerously one whose embedded id fails its strict `parse_str`
@@ -735,7 +751,7 @@ fn replay_unapplied(paths: &RunPaths, events_path: &Path) -> Result<()> {
         // commit/watermark write below still propagate.
         let ops = match reduce_event_to_ops(paths, &ev) {
             Ok(ops) => ops,
-            Err(Error::CorruptEventLog { reason, .. }) => {
+            Err(Error::CorruptEventLog { reason, .. }) if !structured => {
                 tracing::warn!(
                     target: "taskfleet_core::events",
                     path = %events_path.display(),

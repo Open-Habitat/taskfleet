@@ -223,6 +223,7 @@ mod tests {
             last_report: None,
             last_processed_report_seq_by_child: serde_json::Map::new(),
             retry_attempts: 0,
+            structured_attempt: None,
             worker_exit: exit.then(|| taskfleet_core::WorkerExit {
                 code: Some(0),
                 signal: None,

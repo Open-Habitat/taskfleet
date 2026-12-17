@@ -519,6 +519,7 @@ pub(crate) fn await_worker_exit(
         let manifest = manifest.ok_or_else(|| {
             CliError::user("run_not_found", format!("run {} not found", paths.run_id))
         })?;
+        super::require_terminal_transport(&manifest)?;
         let node = node.ok_or_else(|| {
             CliError::user("node_not_found", format!("node {node_id} not found"))
                 .with_invalid_value(node_id.as_str())

@@ -98,8 +98,26 @@ impl From<AgentOwnerArg> for taskfleet_core::AgentOwner {
     }
 }
 
+/// The state-only structured implementation grants no terminal command authority.
+pub(crate) fn require_terminal_transport(
+    manifest: &taskfleet_core::Manifest,
+) -> Result<(), CliError> {
+    if !manifest.transport.is_terminal() {
+        return Err(CliError::user(
+            "structured_transport_inactive",
+            format!(
+                "run {} uses dormant structured transport; leave its state and worktree intact",
+                manifest.run_id
+            ),
+        )
+        .with_invalid_value(manifest.run_id.to_string()));
+    }
+    Ok(())
+}
+
 /// Guard legacy callers that have not entered the fenced settlement path.
 pub fn require_writer_fence(manifest: &taskfleet_core::Manifest) -> Result<(), CliError> {
+    require_terminal_transport(manifest)?;
     if manifest.agent_owner == taskfleet_core::AgentOwner::Caller {
         return Err(CliError::user("writer_fence_unavailable", format!(
             "caller-owned run {} requires a fenced settlement path; preserve its checkout and inspect it manually",

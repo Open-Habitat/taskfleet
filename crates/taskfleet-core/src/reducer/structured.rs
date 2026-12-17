@@ -1,0 +1,248 @@
+//! Step-one state machine. Only internal launch/exit facts are admitted on this
+//! transport until the owner and epoch-bound command entry points are wired.
+
+use super::{corrupt, optional_value, require_envelope_node_id, ProjectionOp};
+use crate::structured::{
+    AttemptCandidate, AttemptChange, AttemptEpoch, AttemptTransition, OwnerObservation,
+    ProcessBirth, StructuredAttempt, StructuredExit, WorkerTransport, ATTEMPT_TRANSITION,
+};
+use crate::{read_manifest_opt, read_node_opt, Event, Node, Result, RunPaths};
+
+pub(super) fn guard_transport(paths: &RunPaths, ev: &Event) -> Result<()> {
+    // Bootstrap and node creation validate their own transport fields. The
+    // two attempt producers below validate the exact epoch before folding.
+    if matches!(
+        ev.kind.as_str(),
+        "run.created" | "node.created" | ATTEMPT_TRANSITION | "worker.exited"
+    ) {
+        return Ok(());
+    }
+    if read_manifest_opt(paths)?.is_some_and(|m| m.transport == WorkerTransport::Structured) {
+        return Err(corrupt(
+            &paths.events(),
+            ev,
+            "event has no authority on dormant structured transport",
+        ));
+    }
+    Ok(())
+}
+
+fn digest(text: &str) -> bool {
+    text.len() == 64
+        && text
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+fn label(text: &str) -> bool {
+    !text.trim().is_empty() && !text.chars().any(char::is_control)
+}
+
+fn candidate_valid(candidate: &AttemptCandidate) -> bool {
+    std::path::Path::new(&candidate.executable).is_absolute()
+        && digest(&candidate.executable_digest)
+        && [
+            &candidate.executable,
+            &candidate.harness,
+            &candidate.version,
+            &candidate.adapter_revision,
+            &candidate.model,
+            &candidate.trust_policy,
+        ]
+        .into_iter()
+        .chain(&candidate.settings_sources)
+        .chain(&candidate.capabilities)
+        .all(|text| label(text))
+}
+
+fn birth_valid(birth: &ProcessBirth) -> bool {
+    birth.pid > 0 && i32::try_from(birth.pid).is_ok() && birth.start_ticks > 0
+}
+
+fn epoch_matches(a: &StructuredAttempt, epoch: &AttemptEpoch) -> bool {
+    a.epoch == *epoch
+}
+
+fn observe(a: &mut StructuredAttempt, observation: &OwnerObservation) -> bool {
+    if a.contained
+        || a.claim.as_ref().map(|claim| claim.invocation_id) != Some(observation.invocation_id)
+        || a.owner_seq.checked_add(1) != Some(observation.seq)
+    {
+        return false;
+    }
+    a.owner_seq = observation.seq;
+    true
+}
+
+fn prepare(node: &mut Node, epoch: AttemptEpoch, candidate: AttemptCandidate, seq: u64) -> bool {
+    let next = match node.structured_attempt.as_deref() {
+        None => Some(0),
+        Some(prior)
+            if prior.contained
+                && prior.epoch.state_home_digest == epoch.state_home_digest
+                && prior.epoch.generation != epoch.generation =>
+        {
+            prior.epoch.attempt.checked_add(1)
+        }
+        Some(_) => None,
+    };
+    if next != Some(epoch.attempt) || !candidate_valid(&candidate) {
+        return false;
+    }
+    node.retry_attempts = epoch.attempt;
+    node.worker_exit = None;
+    node.structured_attempt = Some(Box::new(StructuredAttempt {
+        epoch,
+        candidate,
+        unit: None,
+        claim: None,
+        child: None,
+        session: None,
+        owner_seq: 0,
+        contained: false,
+        last_event_seq: seq,
+    }));
+    true
+}
+
+fn advance(a: &mut StructuredAttempt, change: AttemptChange, exited: bool) -> bool {
+    if a.contained {
+        return false;
+    }
+    match change {
+        AttemptChange::LaunchRequested { unit } if a.unit.is_none() && label(&unit) => {
+            a.unit = Some(unit);
+        }
+        AttemptChange::Claimed { unit, claim }
+            if a.unit.as_ref() == Some(&unit)
+                && a.claim.is_none()
+                && !claim.invocation_id.is_nil()
+                && !claim.boot_id.is_nil()
+                && birth_valid(&claim.owner) =>
+        {
+            a.claim = Some(claim);
+        }
+        AttemptChange::ChildRegistered { observation, child }
+            if a.child.is_none()
+                && birth_valid(&child)
+                && a.claim
+                    .as_ref()
+                    .is_some_and(|claim| claim.owner.pid != child.pid)
+                && observe(a, &observation) =>
+        {
+            a.child = Some(child);
+        }
+        AttemptChange::SessionBound {
+            observation,
+            session,
+        } if a.child.is_some()
+            && !exited
+            && a.session.is_none()
+            && label(&session.session_id)
+            && label(&session.resume_handle)
+            && observe(a, &observation) =>
+        {
+            a.session = Some(session);
+        }
+        AttemptChange::Contained { invocation_id }
+            if invocation_id == a.claim.as_ref().map(|claim| claim.invocation_id) =>
+        {
+            a.contained = true;
+        }
+        _ => return false,
+    }
+    true
+}
+
+pub(super) fn reduce_transition(paths: &RunPaths, ev: &Event) -> Result<Vec<ProjectionOp>> {
+    let path = paths.events();
+    let fail = |reason| corrupt(&path, ev, reason);
+    let node_id = require_envelope_node_id(&path, ev)?;
+    let manifest = read_manifest_opt(paths)?
+        .filter(|m| m.transport == WorkerTransport::Structured && !m.status.is_terminal())
+        .ok_or_else(|| fail("no live structured run"))?;
+    let mut node = read_node_opt(paths, &node_id)?
+        .filter(|n| !n.status.is_terminal())
+        .ok_or_else(|| fail("no live structured node"))?;
+    let AttemptTransition { epoch, change } = serde_json::from_value(ev.data.clone())
+        .map_err(|error| corrupt(&path, ev, &format!("invalid attempt transition: {error}")))?;
+    if epoch.run_id != manifest.run_id
+        || epoch.node_id != node_id
+        || !digest(&epoch.state_home_digest)
+        || epoch.generation.is_nil()
+    {
+        return Err(fail("invalid attempt epoch"));
+    }
+    if node
+        .structured_attempt
+        .as_ref()
+        .is_some_and(|a| a.last_event_seq == ev.seq)
+    {
+        // Node projection made it to disk, but the manifest watermark didn't.
+        return Ok(vec![]);
+    }
+    let valid = match change {
+        AttemptChange::Prepared { candidate } => prepare(&mut node, epoch, candidate, ev.seq),
+        change => {
+            let a = node
+                .structured_attempt
+                .as_deref_mut()
+                .filter(|a| epoch_matches(a, &epoch))
+                .ok_or_else(|| fail("stale attempt epoch"))?;
+            if !advance(a, change, node.worker_exit.is_some()) {
+                return Err(fail("conflicting or out-of-order attempt transition"));
+            }
+            a.last_event_seq = ev.seq;
+            true
+        }
+    };
+    if !valid {
+        return Err(fail(
+            "invalid candidate, conflicting generation or exhausted attempt counter",
+        ));
+    }
+    node.updated_at = ev.ts;
+    Ok(vec![ProjectionOp::Node(node)])
+}
+
+/// Fence `worker.exited` before the legacy first-write-wins guard. Returns
+/// false only when replaying the exact event whose projection already landed.
+pub(super) fn apply_exit_epoch(
+    paths: &RunPaths,
+    ev: &Event,
+    node: &mut Node,
+    attempt: u32,
+) -> Result<bool> {
+    let path = paths.events();
+    let structured =
+        read_manifest_opt(paths)?.is_some_and(|m| m.transport == WorkerTransport::Structured);
+    if !structured {
+        if ev.data.get("structured_exit").is_some() {
+            return Err(corrupt(&path, ev, "structured exit on a terminal run"));
+        }
+        return Ok(true);
+    }
+    let fail = |reason| corrupt(&path, ev, reason);
+    if ev.data.get("attempt").and_then(serde_json::Value::as_u64) != Some(u64::from(attempt)) {
+        return Err(fail("structured exit requires an explicit attempt counter"));
+    }
+    let exit: StructuredExit = optional_value(&path, ev, &ev.data, "structured_exit")?
+        .ok_or_else(|| fail("structured exit requires epoch and owner observation"))?;
+    let a = node
+        .structured_attempt
+        .as_deref_mut()
+        .filter(|a| {
+            epoch_matches(a, &exit.epoch)
+                && a.epoch.attempt == attempt
+                && node.retry_attempts == attempt
+        })
+        .ok_or_else(|| fail("stale exit epoch"))?;
+    if a.last_event_seq == ev.seq {
+        return Ok(false);
+    }
+    if a.child.is_none() || node.worker_exit.is_some() || !observe(a, &exit.observation) {
+        return Err(fail("conflicting or out-of-order structured exit"));
+    }
+    a.last_event_seq = ev.seq;
+    Ok(true)
+}

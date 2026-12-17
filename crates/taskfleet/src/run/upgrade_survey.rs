@@ -240,6 +240,11 @@ fn read_run(paths: &RunPaths, id: &str, deadline: Instant) -> Result<RunFacts, C
     let manifest = read_manifest_opt(paths)
         .map_err(from_core)?
         .ok_or_else(|| unverifiable(format!("missing manifest for run {id}")))?;
+    if !manifest.transport.is_terminal() {
+        // Step one has no manager probe. Neither terminal status nor absence of
+        // the terminal PIDs can establish quiescence for a structured owner.
+        return Err(unverifiable(format!("structured run {id}: manager invocation and teardown cannot yet be verified; preserve its state")));
+    }
     let mut state_schemas = BTreeSet::from([manifest.schema_version]);
     // Terminal status alone is insufficient: merge recovery, live worker
     // or supervisor teardown may still depend on this binary. Conversely,
@@ -610,6 +615,27 @@ fn creation_live(id: &str, why: String) -> CliError {
     .with_details(serde_json::json!({ "creation_ids": [id] }))
 }
 
+/// Check a manifest-less staging tree for a durable non-terminal bootstrap.
+/// Both upgrade archival and keyed terminal reclaim must respect this
+/// append-before-projection window. Caller holds the staging run lock if present.
+pub(super) fn has_nonterminal_bootstrap(paths: &RunPaths) -> taskfleet_core::Result<bool> {
+    let events = paths.events();
+    match events.symlink_metadata() {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(taskfleet_core::Error::io(events, e)),
+        Ok(m) if m.is_file() => {}
+        Ok(_) => {
+            return Err(taskfleet_core::Error::CorruptEventLog {
+                path: events,
+                reason: "staging log is not a regular file".into(),
+            })
+        }
+    }
+    Ok(taskfleet_core::read_all_events(&events)?.iter().any(|e| {
+        e.kind == "run.created" && e.data.get("transport").is_some_and(|t| t != "terminal")
+    }))
+}
+
 /// Probe everything recorded inside one staging tree that could still write
 /// it: its run lock, supervisor pid, recorded agents, and handshaked workers.
 fn probe_staging(dir: &Path, id: &str, evidence: &mut Vec<String>) -> Result<(), CliError> {
@@ -621,24 +647,60 @@ fn probe_staging(dir: &Path, id: &str, evidence: &mut Vec<String>) -> Result<(),
         )));
     }
     let lock = dir.join(".lock");
-    if lock.symlink_metadata().is_ok() {
+    let staging_lock = if lock.symlink_metadata().is_ok() {
         let mut opts = OpenOptions::new();
         opts.read(true).write(true);
         taskfleet_core::nofollow(&mut opts);
         let file: File = opts.open(&lock).map_err(|e| io_error(&lock, e))?;
         match FileExt::try_lock(&file) {
             Ok(()) => {
-                let _ = FileExt::unlock(&file);
                 evidence.push("staging_lock_free".into());
+                Some(file)
             }
             Err(TryLockError::WouldBlock) => {
                 return Err(creation_live(id, "its staging lock is held".into()))
             }
             Err(TryLockError::Error(e)) => return Err(io_error(&lock, e)),
         }
-    }
+    } else {
+        None
+    };
     let paths = RunPaths::new(dir, id.to_string())
         .map_err(|e| unverifiable(format!("invalid staging run {id}: {e}")))?;
+    let manifest = read_manifest_opt(&paths).map_err(from_core)?;
+    if manifest.is_none() && has_nonterminal_bootstrap(&paths).map_err(from_core)? {
+        return Err(unverifiable(format!(
+            "staging run {id} has a transport bootstrap without a manifest"
+        )));
+    }
+    let structured = manifest
+        .as_ref()
+        .is_some_and(|m| !m.transport.is_terminal());
+    if let Some(m) = manifest.as_ref().filter(|_| structured) {
+        if staging_lock.is_none() {
+            return Err(unverifiable(format!(
+                "structured staging run {id} has no run lock"
+            )));
+        }
+        // A crash after log fsync but before the node fold can hide launch
+        // intent from the projections. Never move an unreconciled staging tail.
+        let events = paths.events();
+        if !events
+            .symlink_metadata()
+            .map_err(|e| io_error(&events, e))?
+            .is_file()
+        {
+            return Err(unverifiable(format!(
+                "structured staging run {id} has no regular event log"
+            )));
+        }
+        let last = taskfleet_core::recover_last_seq(&events).map_err(from_core)?;
+        if last == 0 || last != m.applied_seq {
+            return Err(unverifiable(format!(
+                "structured staging run {id} has an unreconciled event log"
+            )));
+        }
+    }
     let pid_path = paths.supervisor_pid();
     if pid_path.symlink_metadata().is_ok() {
         match crate::supervise::pid_file::read_pid_record(&pid_path) {
@@ -670,6 +732,20 @@ fn probe_staging(dir: &Path, id: &str, evidence: &mut Vec<String>) -> Result<(),
             let node = read_node_opt(&paths, &node_id)
                 .map_err(from_core)?
                 .ok_or_else(|| unverifiable(format!("vanished node {node_id} in {id}")))?;
+            if let Some(attempt) = &node.structured_attempt {
+                if !structured
+                    || attempt.epoch.attempt != 0
+                    || attempt.unit.is_some()
+                    || attempt.claim.is_some()
+                    || attempt.child.is_some()
+                    || attempt.session.is_some()
+                    || attempt.contained
+                    || attempt.owner_seq != 0
+                    || node.worker_exit.is_some()
+                {
+                    return Err(unverifiable(format!("structured staging run {id} has attempt activity; its manager invocation cannot be verified")));
+                }
+            }
             let live = node
                 .agent_pid
                 .and_then(|pid| u32::try_from(pid).ok())
@@ -684,6 +760,9 @@ fn probe_staging(dir: &Path, id: &str, evidence: &mut Vec<String>) -> Result<(),
             }
         }
         evidence.push("recorded_agents_dead".into());
+        if structured {
+            evidence.push("structured_launch_not_requested".into());
+        }
     }
     for entry in std::fs::read_dir(dir).map_err(|e| io_error(dir, e))? {
         let entry = entry.map_err(|e| io_error(dir, e))?;

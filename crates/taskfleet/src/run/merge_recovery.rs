@@ -422,7 +422,9 @@ pub(crate) fn recover_run(paths: &RunPaths, git: &str) {
 /// under the exclusive lock after re-verifying the transaction is unchanged.
 pub(crate) fn recover_node(paths: &RunPaths, node_id: &NodeId, git: &str) -> Recovery {
     let owner = RunLock::with_shared_lock(&paths.lock(), || {
-        Ok(read_manifest_opt(paths)?.map(|m| m.agent_owner))
+        Ok(read_manifest_opt(paths)?
+            .filter(|m| m.transport.is_terminal())
+            .map(|m| m.agent_owner))
     });
     let caller = match owner {
         Ok(Some(taskfleet_core::AgentOwner::Caller)) => true,

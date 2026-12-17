@@ -654,6 +654,7 @@ mod tests {
             lifecycle: Lifecycle::Autonomous,
             caller_settlement_intent: None,
             agent_owner: taskfleet_core::AgentOwner::Taskfleet,
+            transport: taskfleet_core::structured::WorkerTransport::Terminal,
             direct_launch: None,
             title: "seed-run".to_string(),
             status: Status::Pending,

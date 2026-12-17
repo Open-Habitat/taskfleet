@@ -230,6 +230,10 @@ fn from_telemetry(error: TelemetryError) -> CliError {
         )
         .with_invalid_value(found.to_string())
         .with_expected(serde_json::Value::String(expected.to_string())),
+        TelemetryError::StructuredTransport => CliError::user(
+            "structured_transport_inactive",
+            "terminal telemetry cannot update a structured run",
+        ),
         TelemetryError::RunStateNotCurrent => CliError::system(
             "telemetry_state_not_current",
             "canonical run state is not synchronized; telemetry was not updated",

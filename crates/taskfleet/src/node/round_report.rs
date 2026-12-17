@@ -110,6 +110,7 @@ pub fn run(args: Args<'_>) -> Result<(), CliError> {
         .ok_or_else(|| {
             CliError::user("run_not_found", format!("run {} not found", paths.run_id))
         })?;
+    crate::run::require_terminal_transport(&manifest)?;
     let policy = manifest.resident.clone().ok_or_else(|| {
         CliError::user(
             "not_resident",

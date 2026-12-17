@@ -118,7 +118,22 @@ pub fn dispatch(args: RunWorkerArgs) -> Result<(), CliError> {
         _ => crate::home::root_dir()?,
     };
     let paths = run_paths_exact(&root, &run_id)?;
-    if !await_publication {
+    if await_publication {
+        // The terminal create path may start before publication. Neither a
+        // published nor a staged structured run delegates to this wrapper.
+        // Retry the published path if the staging rename raced both reads.
+        let staging = RunPaths::from_validated(
+            taskfleet_core::run_dir(&root.join(".creating"), &run_id),
+            run_id.clone(),
+        )
+        .map_err(from_core)?;
+        for path in [&paths, &staging, &paths] {
+            if let Some(manifest) = read_manifest_opt(path).map_err(from_core)? {
+                crate::run::require_terminal_transport(&manifest)?;
+                break;
+            }
+        }
+    } else {
         require_published_node(&paths, &node_id, &args)?;
     }
 
@@ -240,12 +255,11 @@ fn require_published_node(
         Ok((read_manifest_opt(paths)?, read_node_opt(paths, node_id)?))
     })
     .map_err(from_core)?;
-    if manifest.is_none() {
-        return Err(
-            CliError::user("run_not_found", format!("no run with id {}", args.run_id))
-                .with_invalid_value(&args.run_id),
-        );
-    }
+    let manifest = manifest.ok_or_else(|| {
+        CliError::user("run_not_found", format!("no run with id {}", args.run_id))
+            .with_invalid_value(&args.run_id)
+    })?;
+    crate::run::require_terminal_transport(&manifest)?;
     if node.is_none() {
         return Err(CliError::user(
             "node_not_found",

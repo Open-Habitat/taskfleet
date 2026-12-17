@@ -451,7 +451,7 @@ fn boot_supervisor(run_id: &str) -> Result<SupervisorBoot, CliError> {
             )
             .with_invalid_value(run_id));
         }
-        Some(_) => {}
+        Some(m) => crate::run::require_terminal_transport(&m)?,
     }
 
     let pid_path = paths.supervisor_pid();
@@ -3921,6 +3921,7 @@ mod tests {
             last_report: None,
             last_processed_report_seq_by_child: serde_json::Map::default(),
             retry_attempts: 0,
+            structured_attempt: None,
             worker_exit: None,
             pending_merge: None,
             first_death_at: None,

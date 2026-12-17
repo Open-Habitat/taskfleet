@@ -380,6 +380,7 @@ mod tests {
             last_report: report,
             last_processed_report_seq_by_child: serde_json::Map::new(),
             retry_attempts: 0,
+            structured_attempt: None,
             worker_exit: None,
             pending_merge: None,
             first_death_at: None,

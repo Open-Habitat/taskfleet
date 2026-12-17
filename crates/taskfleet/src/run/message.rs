@@ -155,6 +155,7 @@ pub fn run(
             format!("run {} not found", paths.run_id),
         ));
     };
+    crate::run::require_terminal_transport(&manifest)?;
     // A resident between rounds (ADR 0003) is resumed from its native session;
     // a Pi resident mid-round keeps the acknowledged adapter path below.
     if manifest.resident.is_some() {

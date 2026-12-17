@@ -91,7 +91,8 @@ expression: value
         1,
         2,
         3,
-        4
+        4,
+        5
       ],
       "config": [
         2
@@ -103,12 +104,13 @@ expression: value
         1
       ]
     },
-    "state_schema_version": 4,
+    "state_schema_version": 5,
     "supported_state_schemas": [
       1,
       2,
       3,
-      4
+      4,
+      5
     ]
   },
   "warnings": []

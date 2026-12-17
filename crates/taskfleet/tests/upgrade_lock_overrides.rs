@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
-use serde_json::Value;
+use serde_json::{json, Value};
 use tempfile::TempDir;
 
 fn call(home: &TempDir, args: &[&str]) -> std::process::Output {
@@ -48,6 +48,37 @@ fn create(home: &TempDir) -> String {
         ],
     );
     data_of(&out)["run_id"].as_str().unwrap().to_string()
+}
+
+// Use core producers, not a CLI path to activate dormant structured state.
+fn structured_fixture(home: &TempDir, staged: bool) -> (String, taskfleet_core::RunPaths, Value) {
+    let id = taskfleet_core::new_run_id();
+    let root = if staged {
+        home.path().join(".creating")
+    } else {
+        home.path().to_path_buf()
+    };
+    if staged {
+        std::fs::create_dir(&root).unwrap();
+    }
+    let paths = taskfleet_core::RunPaths::new(root.join("runs").join(&id), &id).unwrap();
+    std::fs::create_dir_all(&paths.root).unwrap();
+    let node = taskfleet_core::NodeId::parse_str("n-0001").unwrap();
+    let epoch = json!({"run_id":id,"node_id":node,"attempt":0,"state_home_digest":"a".repeat(64),
+        "generation":"74c494de-a7fd-4d81-a7d4-a506241c13b8"});
+    taskfleet_core::RunLock::with_lock(&paths, |lock| {
+        taskfleet_core::append_and_apply_unlocked(lock, &paths, "run.created", None, None,
+            json!({"kind":"spinoff","title":"structured fixture","lifecycle":"autonomous","transport":"structured"}))?;
+        taskfleet_core::append_and_apply_unlocked(lock, &paths, "node.created", Some(&node), None,
+            json!({"kind":"spinoff","branch":"worker","worktree_path":home.path()}))?;
+        taskfleet_core::append_and_apply_unlocked(lock, &paths, taskfleet_core::structured::ATTEMPT_TRANSITION,
+            Some(&node), None, json!({"epoch":epoch,"change":{"phase":"prepared","candidate":{
+                "candidate_index":0,"harness":"pi","executable":"/opt/example/pi","version":"1.10.0",
+                "executable_digest":"b".repeat(64),"adapter_revision":"rpc-1","model":"fixture-model",
+                "settings_sources":[],"trust_policy":"fixture-policy","capabilities":[]}}}))?;
+        Ok(())
+    }).unwrap();
+    (id, paths, epoch)
 }
 
 fn marker(home: &TempDir) -> PathBuf {
@@ -126,6 +157,211 @@ fn wait_for(path: &Path) {
 fn stop(mut child: Child) {
     child.kill().unwrap();
     child.wait().unwrap();
+}
+
+#[test]
+fn structured_merge_and_report_entry_points_refuse_before_effects() {
+    use std::os::unix::fs::PermissionsExt;
+    let home = TempDir::new().unwrap();
+    let (id, paths, mut epoch) = structured_fixture(&home, false);
+    epoch["generation"] = json!("0c70dd6b-b559-4b2d-be21-2b9ef2543c80");
+    let report = home.path().join("report.json");
+    std::fs::write(
+        &report,
+        json!({"success":true,"summary":"stale report","epoch":epoch}).to_string(),
+    )
+    .unwrap();
+    let git = home.path().join("git");
+    std::fs::write(&git, "#!/bin/sh\n: > \"$HOME/git-was-called\"\nexit 1\n").unwrap();
+    std::fs::set_permissions(&git, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let before = std::fs::read(paths.events()).unwrap();
+    for args in [
+        vec!["run", "merge", &id],
+        vec!["run", "salvage", &id],
+        vec!["run", "land", &id],
+        vec![
+            "node",
+            "report",
+            &id,
+            "n-0001",
+            "--from-file",
+            report.to_str().unwrap(),
+        ],
+        vec!["node", "round-report", &id, "--summary", "stale round"],
+        vec![
+            "node",
+            "telemetry",
+            "update",
+            "--run-id",
+            &id,
+            "--node-id",
+            "n-0001",
+            "--attempt",
+            "0",
+            "--state",
+            "settled",
+        ],
+        vec![
+            "event",
+            "create",
+            &id,
+            "--kind",
+            "node.created",
+            "--node-id",
+            "n-0001",
+            "--from-file",
+            report.to_str().unwrap(),
+        ],
+        vec!["supervise", &id, "--once"],
+        vec!["run", "reattach", &id],
+    ] {
+        let out = Command::new(env!("CARGO_BIN_EXE_taskfleet"))
+            .env("TASKFLEET_HOME", home.path())
+            .env("HOME", home.path())
+            .env("GIT_BIN", &git)
+            .current_dir(home.path())
+            .arg("--json")
+            .args(&args)
+            .output()
+            .unwrap();
+        assert_eq!(
+            error_of(&out)["code"],
+            "structured_transport_inactive",
+            "{args:?}"
+        );
+    }
+    assert!(!home.path().join("git-was-called").exists());
+    assert_eq!(std::fs::read(paths.events()).unwrap(), before);
+    assert!(!paths.supervisor_pid().exists());
+    assert_eq!(
+        data_of(&call(&home, &["run", "show", &id]))["status"],
+        "pending"
+    );
+}
+
+#[test]
+fn mixed_live_schema_is_rejected_and_structured_ownership_cannot_be_waived() {
+    let home = TempDir::new().unwrap();
+    let id = create(&home);
+    let schema = taskfleet_core::STATE_SCHEMA_VERSION.to_string();
+    let flags = ["--allow-live-runs", "--target-state-schema", &schema];
+    let manifest = home.path().join("runs").join(id).join("manifest.json");
+    let mut m: Value = serde_json::from_slice(&std::fs::read(&manifest).unwrap()).unwrap();
+    m["schema_version"] = json!(4);
+    std::fs::write(manifest, m.to_string()).unwrap();
+    assert_eq!(
+        error_of(&upgrade(&home, &flags, "exit 99"))["code"],
+        "upgrade_state_schema_incompatible"
+    );
+    assert!(!marker(&home).exists());
+
+    let home = TempDir::new().unwrap();
+    let (_, paths, _) = structured_fixture(&home, false);
+    // Even an inconsistent terminal projection cannot prove the dedicated unit is gone.
+    let mut m: Value = serde_json::from_slice(&std::fs::read(paths.manifest()).unwrap()).unwrap();
+    m["status"] = json!("failed");
+    std::fs::write(paths.manifest(), m.to_string()).unwrap();
+    assert_eq!(
+        error_of(&upgrade(&home, &flags, "exit 99"))["code"],
+        "upgrade_state_unverifiable"
+    );
+    assert!(!marker(&home).exists());
+}
+
+#[test]
+fn staging_override_archives_unstarted_state_but_not_launch_intent() {
+    let flags = ["--abandon-stale-creations"];
+    for crash_before_projection in [false, true] {
+        let home = TempDir::new().unwrap();
+        let (_, paths, epoch) = structured_fixture(&home, true);
+        let before =
+            std::fs::read(paths.node(&taskfleet_core::NodeId::parse_str("n-0001").unwrap()))
+                .unwrap();
+        let manifest_before = std::fs::read(paths.manifest()).unwrap();
+        let node = taskfleet_core::NodeId::parse_str("n-0001").unwrap();
+        taskfleet_core::append_and_apply_event(
+            &paths,
+            taskfleet_core::structured::ATTEMPT_TRANSITION,
+            Some(&node),
+            None,
+            json!({"epoch":epoch,"change":{"phase":"launch-requested","unit":"fixture.service"}}),
+        )
+        .unwrap();
+        if crash_before_projection {
+            std::fs::write(paths.node(&node), before).unwrap();
+            std::fs::write(paths.manifest(), manifest_before).unwrap();
+        }
+        assert_eq!(
+            error_of(&upgrade(&home, &flags, "exit 99"))["code"],
+            "upgrade_state_unverifiable"
+        );
+        assert!(paths.root.exists());
+        assert!(!marker(&home).exists());
+    }
+    let home = TempDir::new().unwrap();
+    let (id, paths, _) = structured_fixture(&home, true);
+    let events = std::fs::read(paths.events()).unwrap();
+    data_of(&upgrade(&home, &flags, &checks_marker(&home)));
+    assert!(!paths.root.exists());
+    assert_eq!(
+        std::fs::read(
+            home.path()
+                .join("abandoned-creations")
+                .join(id)
+                .join("run/events.jsonl")
+        )
+        .unwrap(),
+        events
+    );
+}
+
+#[test]
+fn staging_override_refuses_unfolded_bootstrap_and_reset_prior_attempt() {
+    let flags = ["--abandon-stale-creations"];
+    let node = taskfleet_core::NodeId::parse_str("n-0001").unwrap();
+    let home = TempDir::new().unwrap();
+    let (_, paths, _) = structured_fixture(&home, true);
+    // Crash immediately after run.created fsync; no projection exists yet.
+    let bytes = std::fs::read(paths.events()).unwrap();
+    let end = bytes.iter().position(|&b| b == b'\n').unwrap();
+    std::fs::write(paths.events(), &bytes[..=end]).unwrap();
+    std::fs::remove_file(paths.manifest()).unwrap();
+    std::fs::remove_file(paths.node(&node)).unwrap();
+    assert_eq!(
+        error_of(&upgrade(&home, &flags, "exit 99"))["code"],
+        "upgrade_state_unverifiable"
+    );
+    assert!(paths.root.exists());
+
+    let home = TempDir::new().unwrap();
+    let (_, paths, epoch) = structured_fixture(&home, true);
+    let mut next = taskfleet_core::read_all_events(&paths.events())
+        .unwrap()
+        .pop()
+        .unwrap()
+        .data;
+    next["epoch"]["attempt"] = json!(1);
+    next["epoch"]["generation"] = json!("170ce3ee-5072-47a6-8884-e825941615a4");
+    for data in [
+        json!({"epoch":epoch,"change":{"phase":"launch-requested","unit":"fixture.service"}}),
+        json!({"epoch":epoch,"change":{"phase":"contained","invocation_id":null}}),
+        next,
+    ] {
+        taskfleet_core::append_and_apply_event(
+            &paths,
+            taskfleet_core::structured::ATTEMPT_TRANSITION,
+            Some(&node),
+            None,
+            data,
+        )
+        .unwrap();
+    }
+    assert_eq!(
+        error_of(&upgrade(&home, &flags, "exit 99"))["code"],
+        "upgrade_state_unverifiable"
+    );
+    assert!(paths.root.exists());
+    assert!(!marker(&home).exists());
 }
 
 #[test]

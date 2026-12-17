@@ -28,7 +28,7 @@ expression: v
   "pending_merge": null,
   "retry_attempts": 0,
   "run_id": "01jxsnap000000000000000000",
-  "schema_version": 4,
+  "schema_version": 5,
   "started_at": "<ts>",
   "status": "pending",
   "supervisor_pid": null,

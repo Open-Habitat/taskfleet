@@ -100,12 +100,13 @@ pub fn run(args: Args<'_>) -> Result<(), CliError> {
     // node that doesn't exist would silently no-op in the reducer
     // (`apply_node_report` returns Ok if the node file is missing) and
     // the caller would never learn their `--node-id` was wrong.
-    if read_manifest_opt(&paths).map_err(from_core)?.is_none() {
-        return Err(
+    let manifest = read_manifest_opt(&paths)
+        .map_err(from_core)?
+        .ok_or_else(|| {
             CliError::user("run_not_found", format!("no run with id {run_id}"))
-                .with_invalid_value(&run_id),
-        );
-    }
+                .with_invalid_value(&run_id)
+        })?;
+    crate::run::require_terminal_transport(&manifest)?;
     if read_node_opt(&paths, &node_id)
         .map_err(from_core)?
         .is_none()

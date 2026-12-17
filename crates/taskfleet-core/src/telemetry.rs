@@ -144,6 +144,9 @@ pub enum TelemetryError {
     /// attempt/terminal validation cannot be proven.
     #[error("canonical run state is not synchronized with the event log")]
     RunStateNotCurrent,
+    /// Terminal telemetry producers have no epoch authority on structured runs.
+    #[error("terminal telemetry cannot update a structured run")]
+    StructuredTransport,
     /// The named node does not exist.
     #[error("no node {node_id} in this run")]
     NodeNotFound {
@@ -291,6 +294,9 @@ pub fn update_telemetry_with_clock(
     // crash-tail recovery.
     if !canonical_projections_current(paths)? {
         return Err(TelemetryError::RunStateNotCurrent);
+    }
+    if crate::read_manifest_opt(paths)?.is_some_and(|m| !m.transport.is_terminal()) {
+        return Err(TelemetryError::StructuredTransport);
     }
     let node = match crate::read_node_opt(paths, &update.node_id)? {
         Some(node) => node,
