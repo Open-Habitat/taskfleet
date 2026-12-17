@@ -2,6 +2,7 @@
 //! transport until the owner and epoch-bound command entry points are wired.
 
 use super::{corrupt, optional_value, require_envelope_node_id, ProjectionOp};
+use crate::structured::delivery;
 use crate::structured::{
     AttemptCandidate, AttemptChange, AttemptEpoch, AttemptTransition, OwnerObservation,
     ProcessBirth, StructuredAttempt, StructuredExit, WorkerTransport, ATTEMPT_TRANSITION,
@@ -22,6 +23,7 @@ pub(super) fn guard_transport(paths: &RunPaths, ev: &Event) -> Result<()> {
             | "supervisor.reattach-requested"
             | "supervisor.reattached"
             | crate::structured::ATTEMPT_CONTROL
+            | delivery::EVENT
     ) {
         return Ok(());
     }
@@ -228,7 +230,8 @@ pub(super) fn reduce_control(paths: &RunPaths, ev: &Event) -> Result<Vec<Project
                 && cgroup.starts_with('/')
                 && label(&cgroup) => {}
         AttemptControlFact::Authorize if may_send && !authorized => {}
-        AttemptControlFact::Sending if may_send && authorized => {}
+        AttemptControlFact::Sending
+            if may_send && authorized && a.candidate.adapter_revision != delivery::FIXTURE => {}
         AttemptControlFact::Cancelled if !cancelled => {}
         AttemptControlFact::TransportLost if !lost && a.child.is_some() => {}
         AttemptControlFact::ReconnectUnverified if !disconnected => {}
@@ -239,6 +242,89 @@ pub(super) fn reduce_control(paths: &RunPaths, ev: &Event) -> Result<Vec<Project
             ))
         }
     }
+    Ok(vec![])
+}
+
+pub(super) fn reduce_delivery(paths: &RunPaths, ev: &Event) -> Result<Vec<ProjectionOp>> {
+    use crate::structured::{AttemptControl, AttemptControlFact};
+    use delivery::{Fact, Target};
+    let path = paths.events();
+    let fail = |reason| corrupt(&path, ev, reason);
+    let id = require_envelope_node_id(&path, ev)?;
+    let manifest = read_manifest_opt(paths)?
+        .filter(|m| m.transport == WorkerTransport::Structured)
+        .ok_or_else(|| fail("no structured run"))?;
+    let entry: delivery::Entry =
+        serde_json::from_value(ev.data.clone()).map_err(|_| fail("invalid delivery metadata"))?;
+    let node = read_node_opt(paths, &id)?.ok_or_else(|| fail("no structured node"))?;
+    let a = node
+        .structured_attempt
+        .as_deref()
+        .ok_or_else(|| fail("no structured attempt"))?;
+    let mut ledger = delivery::Ledger::default();
+    let mut authorized = false;
+    let mut fenced = false;
+    for prior in crate::read_all_events(&paths.checked_events()?)? {
+        if prior.seq >= ev.seq || prior.node_id.as_ref() != Some(&id) {
+            continue;
+        }
+        match prior.kind.as_str() {
+            delivery::EVENT => ledger
+                .apply(
+                    serde_json::from_value(prior.data)
+                        .map_err(|_| fail("invalid prior delivery"))?,
+                    prior.ts,
+                )
+                .map_err(fail)?,
+            crate::structured::ATTEMPT_CONTROL => {
+                let c: AttemptControl = serde_json::from_value(prior.data)
+                    .map_err(|_| fail("invalid prior control"))?;
+                if c.epoch != a.epoch {
+                    continue;
+                }
+                match c.fact {
+                    AttemptControlFact::Authorize => authorized = true,
+                    AttemptControlFact::Cancelled | AttemptControlFact::TransportLost => {
+                        fenced = true;
+                    }
+                    _ => (),
+                }
+            }
+            _ => (),
+        }
+    }
+    // Historical body expiry has no send authority, even after advancement.
+    if !matches!(entry.fact, Fact::ExpireBody { .. }) {
+        if a.epoch != entry.epoch
+            || a.candidate.adapter_revision != delivery::FIXTURE
+            || entry.invocation_id != a.claim.as_ref().map(|c| c.invocation_id)
+        {
+            return Err(fail("stale delivery epoch or invocation"));
+        }
+        let live = !a.contained
+            && node.worker_exit.is_none()
+            && !fenced
+            && !manifest.status.is_terminal()
+            && !node.status.is_terminal();
+        let ready = live && authorized && a.session.is_some() && a.claim.is_some();
+        match &entry.fact {
+            Fact::Queue { request }
+                if request.target == Target::Initial && live && a.unit.is_none() => {}
+            Fact::Queue { request }
+                if request.target != Target::Initial
+                    && ready
+                    && !ledger.has_uncertain(&a.epoch) => {}
+            Fact::Claim { .. }
+            | Fact::Ack { .. }
+            | Fact::Dialog { .. }
+            | Fact::ExpireDialog { .. }
+                if ready => {}
+            Fact::Uncertain { .. } if !live => {}
+            Fact::Withdraw { .. } => {}
+            _ => return Err(fail("delivery is outside its authorization fence")),
+        }
+    }
+    ledger.apply(entry, ev.ts).map_err(fail)?;
     Ok(vec![])
 }
 

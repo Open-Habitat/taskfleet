@@ -2,18 +2,21 @@
 //! to the terminal watchdog. The run supervisor requests one unit and observes
 //! it; only the separately managed owner can touch the harness pipes.
 
+mod duplex;
 mod manager;
+mod outbox;
 mod owner;
 
-use std::fs::{File, Permissions};
-use std::io::{self, Read, Write};
+use std::fs::File;
+use std::io::{self, Read};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use serde_json::json;
 use sha2::{Digest, Sha256};
+use taskfleet_core::structured::delivery::{self, Ledger, Target};
 use taskfleet_core::structured::{
     AttemptCandidate, AttemptChange, AttemptControl, AttemptControlFact as Fact, AttemptEpoch,
     AttemptTransition, StructuredAttempt, WorkerTransport, ATTEMPT_CONTROL, ATTEMPT_TRANSITION,
@@ -55,6 +58,17 @@ pub(crate) enum Action {
     Cancel {
         run: String,
     },
+    Post {
+        run: String,
+        #[arg(long)]
+        key: String,
+        #[arg(long)]
+        dialog: Option<Uuid>,
+    },
+    Receipt {
+        run: String,
+        id: Uuid,
+    },
 }
 
 pub(crate) fn dispatch(action: Action) -> Result<(), CliError> {
@@ -74,7 +88,42 @@ pub(crate) fn dispatch(action: Action) -> Result<(), CliError> {
             }
             Ok(())
         }),
+        Action::Post { run, key, dialog } => {
+            let paths = exact(&run)?;
+            fixture_opt_in(outbox::root(&paths))?;
+            let mut bytes = vec![];
+            io::stdin()
+                .take((delivery::MAX_BODY + 1) as u64)
+                .read_to_end(&mut bytes)
+                .map_err(error)?;
+            let target = dialog.map_or(Target::Message, |dialog| Target::Reply { dialog });
+            let id = locked(&paths, |paths, w, state| {
+                outbox::queue(paths, w, &state, &key, target, &bytes)
+            })?;
+            print_receipt(&paths, id)
+        }
+        Action::Receipt { run, id } => {
+            let paths = exact(&run)?;
+            fixture_opt_in(outbox::root(&paths))?;
+            print_receipt(&paths, id)
+        }
     }
+}
+
+fn print_receipt(paths: &RunPaths, id: Uuid) -> Result<(), CliError> {
+    let _ = maintain_outbox(paths);
+    let receipt = locked(paths, |paths, _, state| {
+        let receipt = state
+            .ledger
+            .receipts
+            .get(&id)
+            .cloned()
+            .ok_or_else(|| error("unknown delivery request"))?;
+        outbox::sync_journal(paths)?;
+        Ok(receipt)
+    })?;
+    println!("{}", serde_json::to_string(&receipt).map_err(error)?);
+    Ok(())
 }
 
 fn error(message: impl std::fmt::Display) -> CliError {
@@ -129,6 +178,17 @@ fn request(paths: &RunPaths) -> Result<Vec<u8>, CliError> {
     Ok(bytes)
 }
 
+fn fixture_opt_in(root: &Path) -> Result<(), CliError> {
+    if std::env::var_os("TASKFLEET_TEST_STRUCTURED_HOME")
+        .as_deref()
+        .map(Path::new)
+        != Some(root)
+    {
+        return Err(error("structured fixture creation is disabled; explicitly select a disposable TASKFLEET_HOME and set TASKFLEET_TEST_STRUCTURED_HOME to that canonical path"));
+    }
+    Ok(())
+}
+
 fn create(
     repo: &Path,
     source: &str,
@@ -137,13 +197,7 @@ fn create(
     no_hooks: bool,
 ) -> Result<(), CliError> {
     let root = crate::home::root_dir()?;
-    if std::env::var_os("TASKFLEET_TEST_STRUCTURED_HOME")
-        .as_deref()
-        .map(Path::new)
-        != Some(root.as_path())
-    {
-        return Err(error("structured fixture creation is disabled; explicitly select a disposable TASKFLEET_HOME and set TASKFLEET_TEST_STRUCTURED_HOME to that canonical path"));
-    }
+    fixture_opt_in(&root)?;
     writer_fence::preflight(&root)?;
     if root.canonicalize().map_err(error)? != root {
         return Err(error("use a canonical state home"));
@@ -168,24 +222,24 @@ fn create(
         || bytes.len() > MAX_INPUT
         || bytes[..bytes.len() - 1].contains(&b'\n')
         || key.trim().is_empty()
+        || std::str::from_utf8(&bytes).is_err()
     {
         return Err(error(
             "require a key and one newline-terminated fixture input frame (at most 4096 bytes)",
         ));
     }
-    let signature = format!(
-        "{:x}",
-        Sha256::digest(
-            serde_json::to_vec(&json!([
-                ADAPTER,
-                executable,
-                executable_digest,
-                no_hooks,
-                bytes
-            ]))
-            .map_err(error)?
-        )
-    );
+    let secret = outbox::create_secret(&root)?;
+    let signature = outbox::mac(
+        &secret,
+        &(
+            "fixture-create",
+            delivery::FIXTURE,
+            executable,
+            &executable_digest,
+            no_hooks,
+            &bytes,
+        ),
+    )?;
     let id = {
         let _admission = admission::admit(&root)?;
         let proposed = taskfleet_core::new_run_id();
@@ -202,7 +256,28 @@ fn create(
         reservation.structured_request = Some(signature.clone());
         match idempotency::reserve_in(&keys, Some(repo_text), Some(source), key, &reservation)? {
             Reservation::AlreadyReserved(prior) => {
-                if prior.structured_request.as_ref() != Some(&signature) {
+                // Keep lookup of v1 reservations readable. Never create a
+                // new legacy signature or feed legacy input to a v2 owner.
+                let legacy = || {
+                    format!(
+                        "{:x}",
+                        Sha256::digest(
+                            serde_json::to_vec(&json!([
+                                ADAPTER,
+                                executable,
+                                executable_digest,
+                                no_hooks,
+                                bytes
+                            ]))
+                            .expect("fixture reservation tuple is serializable")
+                        )
+                    )
+                };
+                if prior
+                    .structured_request
+                    .as_ref()
+                    .is_none_or(|value| value != &signature && value != &legacy())
+                {
                     return Err(error(
                         "idempotency key already used for a different operation",
                     ));
@@ -212,28 +287,15 @@ fn create(
                     return Err(error(format!("run {}: reserved but not published; preserve staging and inspect the direct preparation journal before any new invocation", prior.run_id)));
                 }
                 // A lost response is a lookup, not new launch authority.
-                println!("{}", json!({"run_id": prior.run_id, "phase": "published"}));
-                return Ok(());
+                return print_create(&paths, "published");
             }
             Reservation::Reserved => (),
         }
         direct::crash_at("reservation");
         let public = exact(&proposed)?;
         let dir = root.join(".creating/runs").join(&proposed);
-        let stage_dir = writer_fence::open_directory(&dir, 4, true).map_err(error)?;
+        writer_fence::open_directory(&dir, 4, true).map_err(error)?;
         let stage = RunPaths::from_validated(&dir, public.run_id.clone()).map_err(from_core)?;
-        let mut file = writer_fence::open_at(
-            &stage_dir,
-            REQUEST,
-            libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL,
-            0o600,
-        )?;
-        file.set_permissions(Permissions::from_mode(0o600))
-            .map_err(error)?;
-        file.write_all(&bytes)
-            .and_then(|()| file.sync_all())
-            .map_err(error)?;
-        stage_dir.sync_all().map_err(error)?;
         direct::crash_at("request");
         let plan =
             direct::prepare_structured(&repo, source, &format!("wt/{proposed}"), &dir, no_hooks)?;
@@ -246,15 +308,15 @@ fn create(
         };
         let candidate = AttemptCandidate {
             candidate_index: 0,
-            harness: ADAPTER.into(),
+            harness: delivery::FIXTURE.into(),
             executable: executable.into(),
-            version: "1".into(),
+            version: "2".into(),
             executable_digest,
-            adapter_revision: ADAPTER.into(),
+            adapter_revision: delivery::FIXTURE.into(),
             model: "fixture".into(),
             settings_sources: vec![],
             trust_policy: "fixture-only".into(),
-            capabilities: vec!["initial-frame".into()],
+            capabilities: vec!["correlated-delivery".into(), "typed-dialog".into()],
         };
         RunLock::with_lock(&stage, |w| {
             let append = |kind, node, data| taskfleet_core::append_and_apply_unlocked(w, &stage, kind, node, None, data);
@@ -265,6 +327,10 @@ fn create(
             append(ATTEMPT_TRANSITION, Some(&epoch.node_id), json!(AttemptTransition { epoch: epoch.clone(), change: AttemptChange::Prepared { candidate } }))?;
             Ok(())
         }).map_err(from_core)?;
+        {
+            let guard = RunLock::acquire_existing(&stage.lock()).map_err(from_core)?;
+            outbox::stage(&stage, &guard.witness(), &epoch, true, &bytes)?;
+        }
         direct::crash_at("prepared");
         std::fs::rename(&dir, &public.root).map_err(error)?;
         for path in [&dir, &public.root] {
@@ -280,7 +346,26 @@ fn create(
         Ok(supervisor_spawn::SupervisorSpawn::Confirmed { .. }) => "supervisor-confirmed",
         _ => "published",
     };
-    println!("{}", json!({"run_id": id, "phase": phase}));
+    print_create(&paths, phase)
+}
+
+fn print_create(paths: &RunPaths, phase: &str) -> Result<(), CliError> {
+    let mut result = json!({"run_id": paths.run_id, "phase": phase});
+    locked(paths, |paths, _, s| {
+        if s.v2() {
+            let receipt = s
+                .ledger
+                .receipts
+                .values()
+                .find(|r| r.target == Target::Initial)
+                .ok_or_else(|| error("published fixture is missing initial intent"))?;
+            outbox::sync_journal(paths)?;
+            result["request_id"] = json!(receipt.id);
+            result["delivery_phase"] = json!(receipt.phase);
+        }
+        Ok(())
+    })?;
+    println!("{result}");
     Ok(())
 }
 
@@ -293,7 +378,9 @@ enum Dispatch {
 
 fn is_fixture(a: &StructuredAttempt) -> bool {
     let c = &a.candidate;
-    c.adapter_revision == ADAPTER && c.harness == ADAPTER && c.trust_policy == "fixture-only"
+    matches!(c.adapter_revision.as_str(), ADAPTER | delivery::FIXTURE)
+        && c.harness == c.adapter_revision
+        && c.trust_policy == "fixture-only"
 }
 
 struct State {
@@ -303,6 +390,7 @@ struct State {
     cancelled: bool,
     lost: bool,
     reconnect_unverified: bool,
+    ledger: Ledger,
 }
 
 impl State {
@@ -386,6 +474,7 @@ fn locked<T>(
             cancelled: false,
             lost: false,
             reconnect_unverified: false,
+            ledger: Ledger::default(),
         };
         let a = state.attempt()?;
         if a.epoch.state_home_digest != home_digest(root) || !is_fixture(a) {
@@ -393,6 +482,16 @@ fn locked<T>(
         }
         let epoch = a.epoch.clone();
         for ev in taskfleet_core::read_all_events(&paths.events()).map_err(from_core)? {
+            if ev.node_id.as_ref() != Some(&epoch.node_id) {
+                continue;
+            }
+            if ev.kind == delivery::EVENT {
+                state
+                    .ledger
+                    .apply(serde_json::from_value(ev.data).map_err(error)?, ev.ts)
+                    .map_err(error)?;
+                continue;
+            }
             if ev.kind != ATTEMPT_CONTROL {
                 continue;
             }
@@ -496,7 +595,13 @@ pub(crate) fn supervise(
     Ok(())
 }
 
+fn maintain_outbox(paths: &RunPaths) -> Result<(), CliError> {
+    locked(paths, |paths, w, state| outbox::maintain(paths, w, &state))
+}
+
 fn tick(paths: &RunPaths, since: &mut Instant) -> Result<bool, CliError> {
+    // Payload-store trouble is not authority to leave a cancelled unit alive.
+    let _ = maintain_outbox(paths);
     let (a, cgroup, worker_exited, cancelled) = locked(paths, |_, _, s| {
         Ok((
             s.attempt()?.clone(),
@@ -522,7 +627,7 @@ fn tick(paths: &RunPaths, since: &mut Instant) -> Result<bool, CliError> {
         *since = Instant::now();
         authorize_reconnect(paths, &a, cursor)?;
     } else if manager::contained(&unit, claim, a.child.as_ref(), &cgroup) {
-        return locked(paths, |paths, w, s| {
+        let contained = locked(paths, |paths, w, s| {
             let current = s.attempt()?;
             if current.epoch != a.epoch
                 || current.claim != a.claim
@@ -543,7 +648,11 @@ fn tick(paths: &RunPaths, since: &mut Instant) -> Result<bool, CliError> {
                 },
             )?;
             Ok(true)
-        });
+        })?;
+        if contained {
+            let _ = maintain_outbox(paths);
+        }
+        return Ok(contained);
     } else if since.elapsed() >= Duration::from_secs(3) {
         record_reconnect_failure(paths, &a)?;
         if cancelled && !worker_exited {

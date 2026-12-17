@@ -25,6 +25,7 @@ fn reconnect_rejects_recycled_birth_wrong_invocation_and_partial_cursor() {
     let dir = private_dir();
     let path = dir.path().join("control.sock");
     let listener = UnixListener::bind(&path).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
     let generation = Uuid::new_v4();
     let claim = fake_claim();
     let mut frame = [0; HELLO_SIZE];
@@ -52,14 +53,20 @@ fn reconnect_rejects_recycled_birth_wrong_invocation_and_partial_cursor() {
     let mut foreign = claim.clone();
     foreign.invocation_id = Uuid::new_v4();
     assert!(check(&frame, &foreign, 10).is_err());
-    let mut recycled = claim;
+    let mut recycled = claim.clone();
     recycled.owner.start_ticks += 1;
     assert!(check(&frame, &recycled, 10).is_err());
+    let alias = dir.path().join("alias.sock");
+    std::os::unix::fs::symlink(&path, &alias).unwrap();
+    assert!(read_hello(&alias, generation, &claim, 10).is_err());
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o660)).unwrap();
+    assert!(read_hello(&path, generation, &claim, 10).is_err());
 }
 
-#[test]
-fn reopened_supervisor_reads_the_durable_cursor_without_dispatching_twice() {
-    use super::super::{authorize_reconnect, home_digest, node_id, ADAPTER, REQUEST};
+pub(super) fn fixture(v2: bool) -> (tempfile::TempDir, RunPaths, AttemptEpoch, AttemptClaim) {
+    use super::super::{home_digest, node_id, ADAPTER, REQUEST};
+    use taskfleet_core::structured::delivery::FIXTURE;
+    let adapter = if v2 { FIXTURE } else { ADAPTER };
     let dir = private_dir();
     let root = dir.path().canonicalize().unwrap();
     let checkout = root.to_str().unwrap();
@@ -71,12 +78,14 @@ fn reopened_supervisor_reads_the_durable_cursor_without_dispatching_twice() {
         .mode(0o700)
         .create(&paths.root)
         .unwrap();
-    std::fs::write(paths.root.join(REQUEST), b"private fixture payload\n").unwrap();
-    std::fs::set_permissions(
-        paths.root.join(REQUEST),
-        std::fs::Permissions::from_mode(0o600),
-    )
-    .unwrap();
+    if !v2 {
+        std::fs::write(paths.root.join(REQUEST), b"private fixture payload\n").unwrap();
+        std::fs::set_permissions(
+            paths.root.join(REQUEST),
+            std::fs::Permissions::from_mode(0o600),
+        )
+        .unwrap();
+    }
     let epoch = AttemptEpoch {
         state_home_digest: home_digest(&root),
         run_id,
@@ -88,11 +97,11 @@ fn reopened_supervisor_reads_the_durable_cursor_without_dispatching_twice() {
     let unit = manager::unit(&epoch);
     let candidate = AttemptCandidate {
         candidate_index: 0,
-        harness: ADAPTER.into(),
+        harness: adapter.into(),
         executable: "/usr/bin/python3".into(),
         version: "fixture".into(),
         executable_digest: "a".repeat(64),
-        adapter_revision: ADAPTER.into(),
+        adapter_revision: adapter.into(),
         model: "fake".into(),
         settings_sources: vec![],
         trust_policy: "fixture-only".into(),
@@ -106,6 +115,9 @@ fn reopened_supervisor_reads_the_durable_cursor_without_dispatching_twice() {
     let lock = RunLock::acquire_existing(&paths.lock()).unwrap();
     let w = &lock.witness();
     transition(&paths, w, &epoch, AttemptChange::Prepared { candidate }).unwrap();
+    if v2 {
+        outbox::stage(&paths, w, &epoch, false, b"private fixture payload\n").unwrap();
+    }
     transition(
         &paths,
         w,
@@ -124,6 +136,48 @@ fn reopened_supervisor_reads_the_durable_cursor_without_dispatching_twice() {
     )
     .unwrap();
     drop(lock);
+    (dir, paths, epoch, claim)
+}
+
+pub(super) fn wait_for<T>(mut check: impl FnMut() -> Option<T>) -> T {
+    let deadline = Instant::now() + Duration::from_secs(8);
+    loop {
+        if let Some(value) = check() {
+            return value;
+        }
+        assert!(Instant::now() < deadline, "timed out waiting for fixture");
+        std::thread::sleep(TICK);
+    }
+}
+
+pub(super) fn register_child(paths: &RunPaths, epoch: &AttemptEpoch, pid: u32) {
+    locked(paths, |paths, w, s| {
+        s.control(
+            paths,
+            w,
+            Fact::Scope {
+                cgroup: "/fake.service".into(),
+            },
+        )?;
+        transition(
+            paths,
+            w,
+            epoch,
+            AttemptChange::ChildRegistered {
+                observation: observe(s.attempt()?)?,
+                child: manager::birth(pid)?,
+            },
+        )
+    })
+    .unwrap();
+}
+
+#[test]
+fn reopened_supervisor_reads_the_durable_cursor_without_dispatching_twice() {
+    use super::super::authorize_reconnect;
+    let (dir, paths, epoch, claim) = fixture(false);
+    let root = dir.path();
+    let checkout = root.to_str().unwrap();
     let script = r"import os, select, time
 assert os.read(0, 1) == b'X'
 os.write(1, b'RE')
@@ -142,37 +196,20 @@ os.write(1, b'TOOL_FINISHED\n' + b'TOOL_STARTED\nTOOL_FINISHED\n' * 120)";
     let mut child = HeldChild(
         Command::new("/usr/bin/python3")
             .args(["-c", script])
-            .current_dir(&root)
+            .current_dir(root)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
             .unwrap(),
     );
-    locked(&paths, |paths, w, s| {
-        s.control(
-            paths,
-            w,
-            Fact::Scope {
-                cgroup: "/fake.service".into(),
-            },
-        )?;
-        transition(
-            paths,
-            w,
-            &epoch,
-            AttemptChange::ChildRegistered {
-                observation: observe(s.attempt()?)?,
-                child: manager::birth(child.0.id())?,
-            },
-        )
-    })
-    .unwrap();
+    register_child(&paths, &epoch, child.0.id());
     let path = root.join("worker.sock");
     let listener = Listener {
         socket: UnixListener::bind(&path).unwrap(),
         path: path.clone(),
     };
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
     listener.socket.set_nonblocking(true).unwrap();
     let mut pipes = Pipes::take(&mut child.0);
     let await_seq = |seq| {

@@ -196,6 +196,10 @@ fn creator_death_preserves_one_reservation_and_never_reruns_setup() {
         "setup",
         "manifest",
         "node",
+        "delivery-body-written",
+        "delivery-file-synced",
+        "delivery-directory-synced",
+        "delivery-intent",
         "prepared",
         "published",
     ] {

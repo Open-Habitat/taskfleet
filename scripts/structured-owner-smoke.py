@@ -19,7 +19,7 @@ import time
 
 PAYLOAD = b"private synthetic release canary\n"
 FIXTURE = r"""#!/usr/bin/python3
-import os, select, subprocess, time
+import json, os, select, subprocess, sys, time
 scenario = %r
 cap = time.monotonic() + 16
 if scenario == 'cancel-held':
@@ -29,7 +29,11 @@ if scenario == 'cancel-held':
 os.write(1, b'RE')
 os.write(1, b'ADY\n')
 assert select.select([0],[],[],9)[0]
-with open('.dirty', 'ab') as f: f.write(os.read(0, 4096))
+initial = json.loads(sys.stdin.buffer.readline())
+assert initial['kind'] == 'initial'
+with open('.dirty', 'ab') as f: f.write(initial['text'].encode())
+if scenario != 'owner-death':
+    print(json.dumps({'kind': 'ack', 'id': initial['id'], 'accepted': True}), flush=True)
 if scenario in ('owner-death', 'cancel-running', 'cancel-wedged'):
     tool = subprocess.Popen(['/bin/sleep', '30'])
     fields = open('/proc/%%d/stat' %% tool.pid).read().rsplit(') ', 1)[1].split()
@@ -117,6 +121,9 @@ def exercise(root, state, repo, binary, cli, scenario):
         if scenario == "reconnect":
             wait(lambda: attempt()["owner_seq"] >= 3, "tool started")
             pid = int((run / "supervisor.pid").read_text().split()[0])
+            for actor in (pid, attempt()["claim"]["owner"]["pid"], attempt()["child"]["pid"]):
+                for name in ("cmdline", "environ"):
+                    assert PAYLOAD.strip() not in Path(f"/proc/{actor}/{name}").read_bytes()
             send_exact(pid, process(pid)[1], [binary, "supervise", rid])
             (checkout / ".finish").touch()
             wait(lambda: attempt()["owner_seq"] >= 4, "observation without supervisor")
@@ -137,8 +144,12 @@ def exercise(root, state, repo, binary, cli, scenario):
             cli("attempt", "cancel", rid)
         wait(contained, "cgroup contained")
         log = (run / "events.jsonl").read_text()
-        controls = [e["data"]["fact"] for e in map(json.loads, log.splitlines())
-                    if e["kind"] == "attempt.control"]
+        events = list(map(json.loads, log.splitlines()))
+        controls = [e["data"]["fact"] for e in events if e["kind"] == "attempt.control"]
+        delivery = [e["data"]["fact"] for e in events if e["kind"] == "attempt.delivery"]
+        claims = [d for d in delivery if d["delivery"] == "claim"]
+        request, = (d["request"]["id"] for d in delivery if d["delivery"] == "queue")
+        receipt = json.loads(cli("attempt", "receipt", rid, request))
         facts = [c["fact"] for c in controls]
         scope, = (c["cgroup"] for c in controls if c["fact"] == "scope")
         cgroup = Path("/sys/fs/cgroup") / scope.lstrip("/")
@@ -149,11 +160,14 @@ def exercise(root, state, repo, binary, cli, scenario):
             assert not cgroup.exists()
         assert node()["status"] == "pending" and not (checkout / ".duplicate").exists()
         assert PAYLOAD.decode().strip() not in log and log.count('"launch-requested"') == 1
+        assert not any(e["kind"].startswith("telemetry.") for e in events)
         if scenario == "cancel-held":
-            assert "authorize" not in facts and "sending" not in facts
+            assert "authorize" not in facts and not claims
             assert not (checkout / ".dirty").exists()
+            assert receipt["phase"] == "withdrawn" and not receipt["body_available"]
         else:
-            assert facts.count("sending") == 1 and (checkout / ".dirty").read_bytes() == PAYLOAD
+            assert len(claims) == 1 and (checkout / ".dirty").read_bytes() == PAYLOAD
+            assert receipt["phase"] == ("uncertain" if scenario == "owner-death" else "accepted")
         if scenario == "reconnect":
             assert node()["worker_exit"]["code"] == 0 and "transport-lost" not in facts
         if scenario in ("owner-death", "cancel-wedged"):

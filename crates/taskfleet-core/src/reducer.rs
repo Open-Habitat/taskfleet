@@ -321,6 +321,7 @@ pub(crate) fn reduce_event_to_ops(paths: &RunPaths, ev: &Event) -> Result<Vec<Pr
         "worker.exited" => reduce_worker_exited(paths, ev),
         ATTEMPT_TRANSITION => structured::reduce_transition(paths, ev),
         crate::structured::ATTEMPT_CONTROL => structured::reduce_control(paths, ev),
+        crate::structured::delivery::EVENT => structured::reduce_delivery(paths, ev),
         "worker.evidence.archived" => reduce_worker_evidence_archived(paths, ev),
         "worker.evidence.failed" => reduce_worker_evidence_failed(paths, ev),
         "worker.display.retained" => reduce_worker_display_retained(paths, ev),

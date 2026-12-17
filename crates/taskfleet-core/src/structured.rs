@@ -3,6 +3,8 @@
 //! These records are facts, not process probes. In particular a told child
 //! exit does not prove that the manager invocation and its tools are gone.
 
+pub mod delivery;
+
 use serde::{Deserialize, Serialize};
 
 use crate::{NodeId, RunId};

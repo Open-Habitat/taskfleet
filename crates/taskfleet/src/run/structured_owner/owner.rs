@@ -6,7 +6,7 @@ use std::fs::File;
 use std::io::{self, Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
@@ -14,6 +14,7 @@ use std::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command, ExitSta
 use std::time::{Duration, Instant};
 
 use serde_json::json;
+use taskfleet_core::structured::delivery::{Dialog, Fact as Delivery, Phase, Target};
 use taskfleet_core::structured::{
     AttemptChange, AttemptClaim, AttemptEpoch, AttemptSession, FixtureActivity, OwnerObservation,
     StructuredAttempt, StructuredExit,
@@ -22,10 +23,14 @@ use taskfleet_core::RunPaths;
 use uuid::Uuid;
 
 use super::{
-    append, digest, error, locked, manager, request, transition, uid, writer_fence, Dispatch, Fact,
+    append, digest, duplex, error, locked, manager, outbox, request, transition, uid, writer_fence,
+    Dispatch, Fact,
 };
 use crate::error::CliError;
 
+#[cfg(test)]
+#[path = "delivery_tests.rs"]
+mod delivery_tests;
 #[cfg(test)]
 #[path = "owner_tests.rs"]
 mod tests;
@@ -187,6 +192,14 @@ fn read_hello(
     claim: &AttemptClaim,
     floor: u64,
 ) -> Result<u64, CliError> {
+    let metadata = std::fs::symlink_metadata(path).map_err(error)?;
+    if !metadata.file_type().is_socket()
+        || metadata.uid() != uid()
+        || metadata.mode() & 0o7777 != 0o600
+        || metadata.nlink() != 1
+    {
+        return Err(error("unsafe attempt socket"));
+    }
     let mut socket = nonblocking_connect(path).map_err(error)?;
     if credentials(&socket).map_err(error)? != (claim.owner.pid, claim.uid)
         || claim.uid != uid()
@@ -354,6 +367,7 @@ pub(super) fn run(paths: &RunPaths, generation: Uuid) -> Result<(), CliError> {
             append(paths, w, "worker.exited", data)
         })?;
     }
+    let _ = super::maintain_outbox(paths);
     // Close all pipes and exit the main service. Any descendants, including
     // those holding inherited pipe ends, are the manager's containment job.
     Ok(())
@@ -449,7 +463,8 @@ struct Pipes {
     input: ChildStdin,
     output: ChildStdout,
     stderr: ChildStderr,
-    frame: Vec<u8>,
+    frame: duplex::Frames,
+    stderr_tail: duplex::StderrTail,
 }
 
 impl Pipes {
@@ -458,7 +473,8 @@ impl Pipes {
             input: child.stdin.take().unwrap(),
             output: child.stdout.take().unwrap(),
             stderr: child.stderr.take().unwrap(),
-            frame: Vec::new(),
+            frame: duplex::Frames::default(),
+            stderr_tail: duplex::StderrTail::default(),
         }
     }
 
@@ -487,19 +503,25 @@ impl Pipes {
         let startup = Instant::now() + Duration::from_secs(8);
         let mut closing_since = None;
         let mut last_progress = Instant::now();
+        let mut writer = duplex::Writer::default();
+        let mut next_maintenance = Instant::now();
         loop {
             let s = snapshot()?;
             if s.cancelled {
                 return Err(error("cancelled"));
             }
             let a = s.attempt()?;
+            if s.v2() && Instant::now() >= next_maintenance {
+                let _ = super::maintain_outbox(paths);
+                next_maintenance = Instant::now() + Duration::from_secs(1);
+            }
             // An exhausted or failing control endpoint cannot revoke a
             // working byte stream. The supervisor separately grades reconnect.
             let _ = listener.answer(a);
             if a.session.is_none() && Instant::now() >= startup {
                 return Err(error("fixture did not become ready"));
             }
-            if a.session.is_some() && s.dispatch == Dispatch::Authorized {
+            if !s.v2() && a.session.is_some() && s.dispatch == Dispatch::Authorized {
                 let bytes = request(paths)?;
                 let send = locked(paths, |paths, w, s| {
                     current(&s, epoch, claim)?;
@@ -530,6 +552,9 @@ impl Pipes {
                         return Err(error("cancelled while observing fixture"));
                     }
                     let a = s.attempt()?;
+                    if s.v2() && bytes.starts_with(b"{") {
+                        return Self::incoming(paths, w, &s, &mut writer, bytes);
+                    }
                     let observation = observe(a)?;
                     let change = match bytes {
                         b"READY" if a.session.is_none() => AttemptChange::SessionBound {
@@ -539,7 +564,9 @@ impl Pipes {
                                 resume_handle: checkout.into(),
                             },
                         },
-                        b"TOOL_STARTED" | b"TOOL_FINISHED" if s.dispatch == Dispatch::Claimed => {
+                        b"TOOL_STARTED" | b"TOOL_FINISHED"
+                            if s.dispatch == Dispatch::Claimed || s.ledger.began(epoch) =>
+                        {
                             AttemptChange::Observed {
                                 observation,
                                 activity: if bytes == b"TOOL_STARTED" {
@@ -554,21 +581,32 @@ impl Pipes {
                     transition(paths, w, epoch, change)
                 })
             })?;
-            // Only drain, never mirror untrusted stderr to the journal. Raw
-            // retention and full bounded duplex transport belong to step 3.
             let mut discard = [0; 4096];
             for _ in 0..4 {
                 match self.stderr.read(&mut discard) {
                     Ok(0) => break,
-                    Ok(_) => (),
+                    Ok(n) => self.stderr_tail.push(&discard[..n]),
                     Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
                     Err(e) => return Err(error(e)),
                 }
             }
             let exit = child.try_wait().map_err(error)?;
             if let Some(status) = exit.filter(|_| drain == Drain::Eof) {
-                if !self.frame.is_empty() {
-                    return Err(error("fixture exited mid-frame"));
+                self.frame.finish()?;
+                if s.v2() {
+                    // Frames drained above may have closed a claim; read fresh.
+                    let s = snapshot()?;
+                    if s.ledger
+                        .receipts
+                        .values()
+                        .any(|r| r.epoch == *epoch && r.phase == Phase::Sending)
+                        || s.ledger
+                            .dialogs
+                            .values()
+                            .any(|d| d.epoch == *epoch && s.ledger.active_dialog(d))
+                    {
+                        return Err(error("fixture exited with unresolved delivery"));
+                    }
                 }
                 return Ok(status);
             }
@@ -588,8 +626,143 @@ impl Pipes {
                     return Err(error("fixture exit and pipe close disagree"));
                 }
             }
+            if s.v2() && exit.is_none() && drain != Drain::Eof {
+                // Keep stdout, stderr and the handshake moving even while a
+                // slow child holds the only serialized writer in WouldBlock.
+                let progress = locked(paths, |paths, w, s| {
+                    current(&s, epoch, claim)?;
+                    Self::next_write(paths, w, &s, &mut writer)
+                });
+                progress?;
+                let was_writing = writer.writing();
+                writer.tick(&mut self.input, Instant::now())?;
+                if was_writing && !writer.writing() {
+                    super::direct::crash_at("delivery-written");
+                }
+            }
             if drain != Drain::Progress {
                 std::thread::sleep(TICK);
+            }
+        }
+    }
+
+    fn next_write(
+        paths: &RunPaths,
+        w: &taskfleet_core::LockedRun<'_>,
+        s: &super::State,
+        writer: &mut duplex::Writer,
+    ) -> Result<(), CliError> {
+        let a = s.attempt()?;
+        if s.fenced() {
+            return Err(error("delivery fenced"));
+        }
+        let now = jiff::Timestamp::now();
+        if let Some(d) =
+            s.ledger.dialogs.values().find(|d| {
+                d.epoch == a.epoch && s.ledger.active_dialog(d) && now >= d.dialog.deadline
+            })
+        {
+            s.delivery(paths, w, Delivery::ExpireDialog { id: d.dialog.id })?;
+            return Err(error(
+                "dialog expired; stopping the attempt without assuming approval",
+            ));
+        }
+        if !s.can_deliver() || writer.writing() {
+            return Ok(());
+        }
+        let queued = || {
+            s.ledger
+                .queued(&a.epoch)
+                .filter(|r| s.ledger.can_claim(r, now))
+        };
+        // Control has its own queue quota and is selected before ordinary
+        // input, even while the initial prompt is awaiting its receipt.
+        let Some(r) = queued()
+            .find(|r| matches!(r.target, Target::Reply { .. }))
+            .or_else(|| queued().next())
+        else {
+            return Ok(());
+        };
+        let native = Uuid::new_v4();
+        let dialog = match r.target {
+            Target::Reply { dialog } => Some(s.ledger.dialogs[&dialog].dialog.native),
+            _ => None,
+        };
+        let bytes = duplex::encode(native, r.target, dialog, &outbox::payload(paths, r)?)?;
+        s.delivery(paths, w, Delivery::Claim { id: r.id, native })?;
+        super::direct::crash_at("delivery-claimed");
+        writer.install(r.id, native, bytes, Instant::now());
+        Ok(())
+    }
+
+    fn incoming(
+        paths: &RunPaths,
+        w: &taskfleet_core::LockedRun<'_>,
+        s: &super::State,
+        writer: &mut duplex::Writer,
+        bytes: &[u8],
+    ) -> Result<(), CliError> {
+        // Serde diagnostics can contain raw peer data; never propagate them.
+        let frame =
+            serde_json::from_slice(bytes).map_err(|_| error("malformed structured frame"))?;
+        match frame {
+            duplex::Incoming::Ack {
+                id: native,
+                accepted,
+            } => {
+                let phase = if accepted {
+                    Phase::Accepted
+                } else {
+                    Phase::Rejected
+                };
+                let epoch = &s.attempt()?.epoch;
+                if s.ledger
+                    .receipts
+                    .values()
+                    .any(|r| &r.epoch == epoch && r.native == Some(native) && r.phase == phase)
+                {
+                    return Ok(()); // exact duplicate, not a second decision
+                }
+                let id = writer
+                    .ack(native, Instant::now())
+                    .ok_or_else(|| error("uncorrelated or late structured acknowledgement"))?;
+                super::direct::crash_at("delivery-ack-received");
+                s.delivery(
+                    paths,
+                    w,
+                    Delivery::Ack {
+                        id,
+                        native,
+                        accepted,
+                    },
+                )?;
+                super::direct::crash_at("delivery-ack-committed");
+                if !accepted && s.ledger.receipts[&id].target != Target::Message {
+                    return Err(error(
+                        "initial input or dialog reply was definitively refused",
+                    ));
+                }
+                Ok(())
+            }
+            duplex::Incoming::Dialog {
+                id: native,
+                answer,
+                timeout_ms,
+                detail,
+            } => {
+                if !(100..=300_000).contains(&timeout_ms) {
+                    return Err(error("invalid fixture dialog deadline"));
+                }
+                let deadline = jiff::Timestamp::now()
+                    .checked_add(Duration::from_millis(u64::from(timeout_ms)))
+                    .map_err(error)?;
+                let dialog = Dialog {
+                    id: Uuid::new_v4(),
+                    native,
+                    answer,
+                    deadline,
+                };
+                outbox::pending_dialog(paths, w, s, dialog, detail.as_bytes())
             }
         }
     }
@@ -628,16 +801,7 @@ impl Pipes {
         match self.output.read(&mut buf) {
             Ok(0) => Ok(Drain::Eof),
             Ok(n) => {
-                for &byte in &buf[..n] {
-                    if byte == b'\n' {
-                        observe(&self.frame)?;
-                        self.frame.clear();
-                    } else if self.frame.len() < 64 {
-                        self.frame.push(byte);
-                    } else {
-                        return Err(error("fixture frame exceeds its bound"));
-                    }
-                }
+                self.frame.receive(&buf[..n], &mut observe)?;
                 Ok(Drain::Progress)
             }
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => Ok(Drain::Idle),

@@ -1,0 +1,438 @@
+//! Private bodies are not authority. Publish a body before committing intent;
+//! journal the one-use claim before passing any bytes to the pipe. Recovery
+//! folds metadata only and never hands a Sending/Uncertain body to a writer.
+
+use std::ffi::CString;
+use std::fs::{File, Permissions};
+use std::io::{self, Read, Write};
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::PermissionsExt;
+use std::path::Path;
+
+use hmac::{Hmac, Mac};
+use jiff::Timestamp;
+use serde::Serialize;
+use sha2::Sha256;
+use taskfleet_core::structured::delivery::{
+    self, Answer, Dialog, Entry, Fact, Phase, Receipt, Request, Target,
+};
+use taskfleet_core::structured::AttemptEpoch;
+use taskfleet_core::{LockedRun, RunPaths};
+use uuid::Uuid;
+
+use super::{append, direct, ensure_private_file, error, uid, writer_fence, Dispatch, State};
+use crate::error::CliError;
+
+const KEY: &str = "delivery.key";
+const BODIES: &str = "structured-bodies";
+const MAX_KEY: usize = 256;
+
+fn unlink(dir: &File, name: &str) -> Result<(), CliError> {
+    let name = CString::new(name).map_err(error)?;
+    if unsafe { libc::unlinkat(dir.as_raw_fd(), name.as_ptr(), 0) } != 0 {
+        let e = io::Error::last_os_error();
+        if e.kind() != io::ErrorKind::NotFound {
+            return Err(error(e));
+        }
+    }
+    Ok(())
+}
+
+fn write_private(dir: &File, name: &str, bytes: &[u8], fault_body: bool) -> Result<(), CliError> {
+    let mut f = writer_fence::open_at(
+        dir,
+        name,
+        libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL,
+        0o600,
+    )?;
+    f.set_permissions(Permissions::from_mode(0o600))
+        .map_err(error)?;
+    ensure_private_file(&f)?;
+    f.write_all(bytes).map_err(error)?;
+    if fault_body {
+        direct::crash_at("delivery-body-written");
+    }
+    f.sync_all().map_err(error)?;
+    if fault_body {
+        direct::crash_at("delivery-file-synced");
+    }
+    dir.sync_all().map_err(error)?;
+    if fault_body {
+        direct::crash_at("delivery-directory-synced");
+    }
+    Ok(())
+}
+
+fn read_private(dir: &File, name: &str, max: usize) -> Result<Vec<u8>, CliError> {
+    let f = writer_fence::open_at(dir, name, libc::O_RDONLY | libc::O_NONBLOCK, 0)?;
+    ensure_private_file(&f)?;
+    let mut bytes = vec![];
+    f.take((max + 1) as u64)
+        .read_to_end(&mut bytes)
+        .map_err(error)?;
+    if bytes.is_empty() || bytes.len() > max {
+        return Err(error("invalid private body size"));
+    }
+    Ok(bytes)
+}
+
+fn random_key() -> Result<[u8; 32], CliError> {
+    let mut secret = [0; 32];
+    File::open("/dev/urandom")
+        .and_then(|mut f| f.read_exact(&mut secret))
+        .map_err(error)?;
+    Ok(secret)
+}
+
+pub(super) fn create_secret(root: &Path) -> Result<Vec<u8>, CliError> {
+    let path = root.join(".structured-fixtures");
+    let dir = writer_fence::open_directory(&path, 2, false).map_err(error)?;
+    match std::fs::symlink_metadata(path.join(KEY)) {
+        Ok(_) => (),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            let tmp = format!(".key-{}", Uuid::new_v4());
+            write_private(&dir, &tmp, &random_key()?, false)?;
+            let src = CString::new(tmp.as_str()).unwrap();
+            let dst = CString::new(KEY).unwrap();
+            let rc = unsafe {
+                libc::renameat2(
+                    dir.as_raw_fd(),
+                    src.as_ptr(),
+                    dir.as_raw_fd(),
+                    dst.as_ptr(),
+                    libc::RENAME_NOREPLACE,
+                )
+            };
+            if rc != 0 {
+                let e = io::Error::last_os_error();
+                unlink(&dir, &tmp)?;
+                if e.kind() != io::ErrorKind::AlreadyExists {
+                    return Err(error(e));
+                }
+            }
+        }
+        Err(e) => return Err(error(e)),
+    }
+    // Also cover a losing creator or crash between rename and directory fsync.
+    dir.sync_all().map_err(error)?;
+    read_key(&dir)
+}
+
+fn read_key(dir: &File) -> Result<Vec<u8>, CliError> {
+    let key = read_private(dir, KEY, 32)?;
+    if key.len() != 32 {
+        return Err(error("invalid delivery secret"));
+    }
+    Ok(key)
+}
+
+pub(super) fn mac(secret: &[u8], data: &impl Serialize) -> Result<String, CliError> {
+    let mut h = Hmac::<Sha256>::new_from_slice(secret).map_err(error)?;
+    h.update(&serde_json::to_vec(data).map_err(|_| error("cannot encode digest input"))?);
+    Ok(format!("{:x}", h.finalize().into_bytes()))
+}
+
+fn dir(paths: &RunPaths, staging: bool, create: bool) -> Result<File, CliError> {
+    writer_fence::open_directory(
+        &paths.root.join(BODIES),
+        if staging { 5 } else { 4 },
+        create,
+    )
+    .map_err(error)
+}
+
+fn body_name(id: Uuid) -> String {
+    format!("r-{id}")
+}
+fn dialog_name(id: Uuid) -> String {
+    format!("d-{id}")
+}
+
+pub(super) fn root(paths: &RunPaths) -> &Path {
+    paths
+        .root
+        .parent()
+        .and_then(Path::parent)
+        .expect("published fixture path")
+}
+
+pub(super) fn record(
+    paths: &RunPaths,
+    w: &LockedRun<'_>,
+    epoch: &AttemptEpoch,
+    invocation_id: Option<Uuid>,
+    fact: Fact,
+) -> Result<(), CliError> {
+    append(
+        paths,
+        w,
+        delivery::EVENT,
+        serde_json::to_value(Entry {
+            epoch: epoch.clone(),
+            invocation_id,
+            fact,
+        })
+        .map_err(error)?,
+    )
+}
+
+fn request(
+    secret: &[u8],
+    epoch: &AttemptEpoch,
+    caller: (&str, &str),
+    target: Target,
+    body: &[u8],
+) -> Result<Request, CliError> {
+    if caller.1.trim().is_empty()
+        || caller.1.len() > MAX_KEY
+        || caller.1.chars().any(char::is_control)
+        || body.is_empty()
+        || body.len() > delivery::MAX_BODY
+    {
+        return Err(error("invalid delivery key or body size"));
+    }
+    Ok(Request {
+        id: Uuid::new_v4(),
+        key: mac(secret, &("key-v1", &epoch.run_id, &epoch.node_id, caller))?,
+        digest: body_digest(secret, target, body)?,
+        target,
+        bytes: body.len(),
+    })
+}
+
+fn body_digest(secret: &[u8], target: Target, body: &[u8]) -> Result<String, CliError> {
+    mac(secret, &("body-v1", target, body))
+}
+
+pub(super) fn stage(
+    paths: &RunPaths,
+    w: &LockedRun<'_>,
+    epoch: &AttemptEpoch,
+    staging: bool,
+    bytes: &[u8],
+) -> Result<(), CliError> {
+    let fd = dir(paths, staging, true)?;
+    let secret = random_key()?;
+    write_private(&fd, KEY, &secret, false)?;
+    let r = request(
+        &secret,
+        epoch,
+        ("launch", &epoch.generation.to_string()),
+        Target::Initial,
+        bytes,
+    )?;
+    // The path is not a publication mechanism: a partially written UUID
+    // file cannot dispatch until its separate journal intent exists.
+    write_private(&fd, &body_name(r.id), bytes, true)?;
+    record(paths, w, epoch, None, Fact::Queue { request: r })?;
+    direct::crash_at("delivery-intent");
+    Ok(())
+}
+
+pub(super) fn queue(
+    paths: &RunPaths,
+    w: &LockedRun<'_>,
+    state: &State,
+    key: &str,
+    target: Target,
+    bytes: &[u8],
+) -> Result<Uuid, CliError> {
+    let a = state.attempt()?;
+    let fd = dir(paths, false, false)?;
+    let secret = read_key(&fd)?;
+    let r = request(&secret, &a.epoch, ("client", key), target, bytes)?;
+    // Logical retry lookup precedes routing and the live/expiry gate.
+    if let Some(prior) = state.ledger.lookup(&r.key) {
+        if prior.digest != r.digest {
+            return Err(error("delivery key already binds different input"));
+        }
+        sync_journal(paths)?;
+        return Ok(prior.id);
+    }
+    if !state.can_deliver()
+        || !state
+            .ledger
+            .can_queue(&a.epoch, target, bytes.len(), Timestamp::now())
+    {
+        return Err(error("delivery is fenced, full, or its dialog is closed"));
+    }
+    match target {
+        Target::Message => {
+            std::str::from_utf8(bytes).map_err(|_| error("message must be UTF-8"))?;
+        }
+        Target::Reply { dialog } => {
+            validate_answer(state.ledger.dialogs[&dialog].dialog.answer, bytes)?;
+        }
+        Target::Initial => return Err(error("initial input requires private staging")),
+    }
+    let id = r.id;
+    write_private(&fd, &body_name(id), bytes, true)?;
+    state.delivery(paths, w, Fact::Queue { request: r })?;
+    direct::crash_at("delivery-intent");
+    Ok(id)
+}
+
+fn validate_answer(expected: Answer, bytes: &[u8]) -> Result<(), CliError> {
+    let answer: serde_json::Value =
+        serde_json::from_slice(bytes).map_err(|_| error("invalid typed answer"))?;
+    let valid = match expected {
+        Answer::Confirm => answer.is_boolean(),
+        Answer::Text => answer.is_string(),
+        Answer::Select { choices } => answer.as_u64().is_some_and(|i| i < u64::from(choices)),
+    };
+    if !valid {
+        return Err(error("answer does not match the dialog type"));
+    }
+    Ok(())
+}
+
+pub(super) fn payload(paths: &RunPaths, r: &Receipt) -> Result<Vec<u8>, CliError> {
+    let fd = dir(paths, false, false)?;
+    let bytes = read_private(&fd, &body_name(r.id), r.bytes)?;
+    let secret = read_key(&fd)?;
+    if bytes.len() != r.bytes || body_digest(&secret, r.target, &bytes)? != r.digest {
+        return Err(error("private body differs from its durable intent"));
+    }
+    Ok(bytes)
+}
+
+pub(super) fn pending_dialog(
+    paths: &RunPaths,
+    w: &LockedRun<'_>,
+    s: &State,
+    dialog: Dialog,
+    detail: &[u8],
+) -> Result<(), CliError> {
+    if detail.len() > 4096 {
+        return Err(error("dialog detail exceeds its bound"));
+    }
+    // Include a newline so even a notice with empty detail is a private file.
+    let mut bytes = detail.to_vec();
+    bytes.push(b'\n');
+    write_private(
+        &dir(paths, false, false)?,
+        &dialog_name(dialog.id),
+        &bytes,
+        false,
+    )?;
+    s.delivery(paths, w, Fact::Dialog { dialog })
+}
+
+/// File removal follows the durable metadata state, never the other way round.
+/// Orphan bodies (including a failed queue transaction) have no authority.
+fn scrub(paths: &RunPaths, s: &State) -> Result<(), CliError> {
+    let fd = dir(paths, false, false)?;
+    let is_needed = |name: &str| {
+        if let Some(id) = name
+            .strip_prefix("r-")
+            .and_then(|v| Uuid::parse_str(v).ok())
+        {
+            return Some(s.ledger.receipts.get(&id).is_some_and(|r| r.body_available));
+        }
+        if let Some(id) = name
+            .strip_prefix("d-")
+            .and_then(|v| Uuid::parse_str(v).ok())
+        {
+            return Some(s.ledger.dialogs.get(&id).is_some_and(|d| {
+                !s.fenced()
+                    && s.attempt().is_ok_and(|a| a.epoch == d.epoch)
+                    && s.ledger.active_dialog(d)
+            }));
+        }
+        None
+    };
+    let mut deletion = vec![];
+    for entry in std::fs::read_dir(format!("/proc/self/fd/{}", fd.as_raw_fd())).map_err(error)? {
+        let entry = entry.map_err(error)?;
+        let name = entry.file_name();
+        if let Some(name) = name.to_str().filter(|n| is_needed(n) == Some(false)) {
+            deletion.push(name.to_owned());
+        }
+    }
+    if !deletion.is_empty() {
+        // Catch an ambiguous earlier journal fsync before erasing a body.
+        sync_journal(paths)?;
+        for name in deletion {
+            unlink(&fd, &name)?;
+        }
+        fd.sync_all().map_err(error)?;
+    }
+    Ok(())
+}
+
+pub(super) fn sync_journal(paths: &RunPaths) -> Result<(), CliError> {
+    use std::os::unix::fs::MetadataExt;
+    let run = writer_fence::open_directory(&paths.root, 3, false).map_err(error)?;
+    let journal =
+        writer_fence::open_at(&run, "events.jsonl", libc::O_RDONLY | libc::O_NONBLOCK, 0)?;
+    let m = journal.metadata().map_err(error)?;
+    if !m.is_file() || m.uid() != uid() || m.nlink() != 1 {
+        return Err(error("unsafe journal"));
+    }
+    journal.sync_all().map_err(error)
+}
+
+pub(super) fn maintain(paths: &RunPaths, w: &LockedRun<'_>, s: &State) -> Result<(), CliError> {
+    if !s.v2() {
+        return Ok(());
+    }
+    let a = s.attempt()?;
+    let now = Timestamp::now();
+    for r in s.ledger.receipts.values() {
+        if r.epoch == a.epoch && s.fenced() {
+            if r.phase == Phase::Sending {
+                s.delivery(paths, w, Fact::Uncertain { id: r.id })?;
+            }
+            if r.phase == Phase::Unsent {
+                s.delivery(paths, w, Fact::Withdraw { id: r.id })?;
+            }
+        }
+        if r.body_available
+            && r.expired(now)
+            && r.phase != Phase::Sending
+            && !(r.epoch == a.epoch && s.fenced() && r.phase == Phase::Unsent)
+        {
+            record(paths, w, &r.epoch, None, Fact::ExpireBody { id: r.id })?;
+        }
+    }
+    scrub(paths, s)
+}
+
+impl State {
+    pub(super) fn v2(&self) -> bool {
+        self.attempt()
+            .is_ok_and(|a| a.candidate.adapter_revision == delivery::FIXTURE)
+    }
+
+    pub(super) fn fenced(&self) -> bool {
+        self.cancelled
+            || self.lost
+            || self.node.worker_exit.is_some()
+            || self.attempt().is_ok_and(|a| a.contained)
+    }
+
+    pub(super) fn can_deliver(&self) -> bool {
+        self.v2()
+            && !self.fenced()
+            && self.dispatch == Dispatch::Authorized
+            && self.attempt().is_ok_and(|a| {
+                a.session.is_some() && a.claim.is_some() && !self.ledger.has_uncertain(&a.epoch)
+            })
+    }
+
+    pub(super) fn delivery(
+        &self,
+        paths: &RunPaths,
+        w: &LockedRun<'_>,
+        fact: Fact,
+    ) -> Result<(), CliError> {
+        let a = self.attempt()?;
+        record(
+            paths,
+            w,
+            &a.epoch,
+            a.claim.as_ref().map(|c| c.invocation_id),
+            fact,
+        )
+    }
+}

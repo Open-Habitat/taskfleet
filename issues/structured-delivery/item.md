@@ -2,7 +2,7 @@
 created: 2026-12-17
 updated: 2026-12-17
 type: task
-status: untriaged
+status: testing
 priority: normal
 provenance: chat
 source_ref: taskfleet:01ma1x31zk1hc3vg5d1z7ntv66/decision:structured-delivery
