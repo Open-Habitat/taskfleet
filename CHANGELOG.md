@@ -9,9 +9,11 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- Start workers directly in tmux with `taskfleet run create --worker-launch direct`, without needing Workmux for those launches. Workmux remains the default. Use direct launch only for trusted repositories: it does not apply Workmux sandboxing, layouts, or file operations.
+
 ### Changed
 
-- Run state schema 4 records when a run owns only its direct-launch pane, not a Workmux window. Older run state remains readable; quiesce live runs before crossing the schema boundary with the upgrade gate.
+- New runs write state schema 4. Older run records remain readable, but live runs using an older schema must settle before upgrading. No need to delete or migrate completed runs.
 
 ### Fixed
 <!-- oss-changelog:unreleased-end -->
