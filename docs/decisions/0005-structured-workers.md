@@ -12,7 +12,7 @@
   Habitat it is an experimental-features switch, and from then on that
   person's new workers use the structured path. Graduation to a default is a
   later decision after that use.
-- **Claude.** Follow the approach most comparable products take: drive Claude
+- **Claude (proposed, awaiting the maintainer's confirmation).** Follow the approach most comparable products take: drive Claude
   through a pinned Agent SDK helper whose permission callback decides each
   tool request, rather than trusting a mode reported after start. Until that
   helper passes the gate, the Claude combination stays unavailable on the
