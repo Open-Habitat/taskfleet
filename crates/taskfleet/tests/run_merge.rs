@@ -1163,8 +1163,8 @@ fn disjoint_untracked_target_files_survive_merge_and_preview() {
     );
 }
 
-/// Git's final fast-forward must refuse an untracked target file that would be
-/// overwritten; the source ref, file bytes, and run report remain unchanged.
+/// An untracked file in the way blocks the fast-forward by name; the source
+/// ref, file bytes, and run report remain unchanged.
 #[test]
 fn overlapping_untracked_target_file_refuses_without_losing_work() {
     let home = TestHome::new();
@@ -1189,13 +1189,8 @@ fn overlapping_untracked_target_file_refuses_without_losing_work() {
         .unwrap();
     assert!(!out.status.success());
     let err: Value = serde_json::from_slice(&out.stderr).unwrap();
-    assert_eq!(err["error"]["code"], "merge_failed");
-    let message = err["error"]["message"].as_str().unwrap();
-    assert!(message.contains("prototype.txt"), "{message}");
-    assert!(
-        message.contains("untracked") && message.contains("overwritten"),
-        "{message}"
-    );
+    assert_eq!(err["error"]["code"], "merge_target_dirty");
+    assert_eq!(err["error"]["details"]["paths"], json!(["prototype.txt"]));
     assert_eq!(
         std::fs::read_to_string(repo.join("prototype.txt")).unwrap(),
         "local version\n"
@@ -1215,18 +1210,18 @@ fn overlapping_untracked_target_file_refuses_without_losing_work() {
     );
 }
 
-/// Git normally overwrites ignored untracked paths on fast-forward. Explicitly
-/// disable that behavior so a user's ignored prototype is protected as well.
+/// A worker file cannot replace a directory containing an ignored prototype.
 #[test]
 fn ignored_untracked_collision_is_not_overwritten() {
     let home = TestHome::new();
     let gitroot = TempDir::new().unwrap();
     let (repo, wt) = init_repo_with_worktree(gitroot.path());
-    std::fs::write(wt.join("scratch.txt"), "worker\n").unwrap();
-    git(&wt, &["add", "scratch.txt"]);
+    std::fs::write(wt.join("scratch"), "worker\n").unwrap();
+    git(&wt, &["add", "scratch"]);
     git(&wt, &["commit", "-qm", "worker scratch"]);
-    std::fs::write(repo.join(".git/info/exclude"), "scratch.txt\n").unwrap();
-    std::fs::write(repo.join("scratch.txt"), "local ignored scratch\n").unwrap();
+    std::fs::write(repo.join(".git/info/exclude"), "/scratch/\n").unwrap();
+    std::fs::create_dir(repo.join("scratch")).unwrap();
+    std::fs::write(repo.join("scratch/notes.txt"), "local ignored scratch\n").unwrap();
     let run_id = create_run(&home, "spinoff", "ignored-collision");
     forge_worker_node(&home, &run_id, "spinoff", &wt, "wt/foo");
 
@@ -1236,13 +1231,13 @@ fn ignored_untracked_collision_is_not_overwritten() {
         .unwrap();
     assert!(!out.status.success());
     let err: Value = serde_json::from_slice(&out.stderr).unwrap();
-    assert_eq!(err["error"]["code"], "merge_failed");
-    assert!(err["error"]["message"]
-        .as_str()
-        .unwrap()
-        .contains("scratch.txt"));
+    assert_eq!(err["error"]["code"], "merge_target_dirty");
     assert_eq!(
-        std::fs::read_to_string(repo.join("scratch.txt")).unwrap(),
+        err["error"]["details"]["paths"],
+        json!(["scratch/notes.txt"])
+    );
+    assert_eq!(
+        std::fs::read_to_string(repo.join("scratch/notes.txt")).unwrap(),
         "local ignored scratch\n"
     );
     assert_eq!(
@@ -1251,48 +1246,104 @@ fn ignored_untracked_collision_is_not_overwritten() {
     );
 }
 
-/// The genuine dirty-target safety check is preserved: with NO concurrent merge
-/// (the lock is free) but the target worktree carrying real uncommitted user
-/// work, Rust merge driver acquires the lock, finds the target dirty, and blocks with its
-/// existing dirty-target message (`merge_failed`). Guards against the fix
-/// weakening the real safety check while removing the racy pre-lock one.
+/// A diverged worker must be checked against the source-to-rebased-tip delta,
+/// not a diff that includes source-only commits. Both layers of a foreign edit
+/// must survive, even when the target has merge.autostash enabled.
 #[test]
-fn genuine_dirty_target_still_blocks() {
+fn disjoint_dirty_target_preserves_index_and_worktree() {
     let home = TestHome::new();
     let gitroot = TempDir::new().unwrap();
     let (repo, wt) = init_repo_with_worktree(gitroot.path());
     commit_worker_change(&wt);
-    let run_id = create_run(&home, "spinoff", "dirty-target");
+    std::fs::write(repo.join("README"), "source-only commit\n").unwrap();
+    git(&repo, &["commit", "-qam", "change only on source"]);
+    git(&repo, &["config", "merge.autostash", "true"]);
+    std::fs::write(repo.join("README"), "foreign staged edit\n").unwrap();
+    git(&repo, &["add", "README"]);
+    std::fs::write(repo.join("README"), "foreign unstaged edit\n").unwrap();
+    std::fs::write(repo.join("notes.txt"), "foreign untracked file\n").unwrap();
+    let git_bytes = |args: &[&str]| {
+        let out = Command::new("git")
+            .current_dir(&repo)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        out.stdout
+    };
+    let before = git_bytes(&["status", "--porcelain"]);
+    let run_id = create_run(&home, "spinoff", "disjoint-dirty-target");
     forge_worker_node(&home, &run_id, "spinoff", &wt, "wt/foo");
 
-    // Real uncommitted user work in the target, and NO lock holder — the merge
-    // will acquire the lock and must still refuse a dirty target.
-    std::fs::write(repo.join("README"), "human's uncommitted edit").unwrap();
-
-    let out = bin(&home)
-        .args([
-            "--output", "json", "run", "merge", &run_id, "--source", "main",
-        ])
-        .output()
-        .expect("spawn");
-
-    assert!(
-        !out.status.success(),
-        "a genuinely dirty target must still block the merge"
-    );
-    let err: Value = serde_json::from_slice(&out.stderr).expect("stderr is JSON envelope");
+    let v = run_ok(bin(&home).args(["--output", "json", "run", "merge", &run_id]));
+    assert_eq!(v["data"]["merged"], true);
+    assert_eq!(git_bytes(&["status", "--porcelain"]), before);
+    assert_eq!(git_bytes(&["show", ":README"]), b"foreign staged edit\n");
     assert_eq!(
-        err["error"]["code"], "merge_failed",
-        "a genuine dirty target is a hard merge failure, not a serialization retry: {err}"
+        std::fs::read(repo.join("README")).unwrap(),
+        b"foreign unstaged edit\n"
     );
-    let msg = err["error"]["message"].as_str().unwrap_or_default();
-    assert!(
-        msg.to_lowercase()
-            .contains("uncommitted tracked changes in target"),
-        "the genuine dirty-target message must survive: {msg}"
+    assert_eq!(
+        std::fs::read(repo.join("notes.txt")).unwrap(),
+        b"foreign untracked file\n"
     );
-    let events = run_dir(&home, &run_id).join("events.jsonl");
-    assert_eq!(node_reports(&events).len(), 0);
+    assert_eq!(
+        std::fs::read(repo.join("WORKER.txt")).unwrap(),
+        b"worker change\n"
+    );
+    assert_eq!(
+        node_reports(&run_dir(&home, &run_id).join("events.jsonl")).len(),
+        1
+    );
+}
+
+/// Even an identical staged edit is foreign work: a fast-forward could absorb
+/// it and silently clear its staged status. Paths are not line-oriented.
+#[test]
+fn overlapping_dirty_target_names_paths_and_preserves_edits() {
+    let home = TestHome::new();
+    let gitroot = TempDir::new().unwrap();
+    let (repo, wt) = init_repo_with_worktree(gitroot.path());
+    let unusual = "draft \twith\nnewline";
+    std::fs::write(wt.join("README"), "worker replacement\n").unwrap();
+    std::fs::write(wt.join(unusual), "worker addition\n").unwrap();
+    git(&wt, &["add", "--", "README", unusual]);
+    git(&wt, &["commit", "-qm", "overlapping worker changes"]);
+    std::fs::write(repo.join("README"), "foreign unstaged edit\n").unwrap();
+    std::fs::write(repo.join(unusual), "worker addition\n").unwrap();
+    git(&repo, &["add", "--", unusual]);
+    let head_before = oid(&repo, "HEAD");
+    let run_id = create_run(&home, "spinoff", "overlapping-dirty-target");
+    forge_worker_node(&home, &run_id, "spinoff", &wt, "wt/foo");
+
+    for flags in [&["--dry-run"][..], &[][..]] {
+        let out = bin(&home)
+            .args(["--output", "json", "run", "merge", &run_id])
+            .args(flags)
+            .output()
+            .unwrap();
+        assert!(!out.status.success());
+        let err: Value = serde_json::from_slice(&out.stderr).unwrap();
+        assert_eq!(err["error"]["code"], "merge_target_dirty", "{err}");
+        assert_eq!(err["error"]["details"]["paths"], json!(["README", unusual]));
+        assert!(err["error"]["message"].as_str().unwrap().contains("README"));
+    }
+    assert_eq!(oid(&repo, "HEAD"), head_before);
+    assert_eq!(
+        std::fs::read(repo.join("README")).unwrap(),
+        b"foreign unstaged edit\n"
+    );
+    assert_eq!(
+        std::fs::read(repo.join(unusual)).unwrap(),
+        b"worker addition\n"
+    );
+    let staged = Command::new("git")
+        .current_dir(&repo)
+        .args(["diff", "--cached", "--name-only", "-z"])
+        .output()
+        .unwrap();
+    assert_eq!(staged.stdout, format!("{unusual}\0").as_bytes());
+    assert!(node_reports(&run_dir(&home, &run_id).join("events.jsonl")).is_empty());
 }
 
 /// The PRIMARY behavior the fix enables: a merge that starts while a concurrent

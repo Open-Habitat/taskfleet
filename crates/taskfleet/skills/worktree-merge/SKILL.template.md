@@ -48,14 +48,14 @@ to satisfy a skill reference.
 **The source branch.** The merge target is the branch the run was spawned from,
 recorded as the run's `source_branch` (usually `main`; an integration branch for
 a fan-out unit). When a worktree has that branch checked out, the merge
-fast-forwards it there, so that worktree has to be clean; a colleague's
-uncommitted edit there blocks the merge rather than being swept into it. When
-no worktree has it checked out, the merge moves the branch ref alone, with a
+fast-forwards it there. Unrelated local changes, including staged edits, stay
+in place; edits that overlap the incoming paths block the merge. When no
+worktree has it checked out, the merge moves the branch ref alone, with a
 compare-and-swap from the source tip recorded when the merge started, and no
 files are touched anywhere.
 
-**Your work.** Every merge failure leaves the node live and submits no report,
-so a failed `run merge` costs nothing but a retry. The supervisor's teardown
+**Your work.** A refused merge leaves the node live and submits no report.
+Retry only when the cause is resolved. The supervisor's teardown
 runs only after a confirmed merge, and on every other path it checks for
 unmerged commits and uncommitted files before removing anything. Doing the
 teardown by hand (`tmux kill-window`, `git worktree remove`, `git branch -d`)
@@ -163,14 +163,14 @@ taskfleet run merge "$run_id" \
 `--source` overrides the recorded `source_branch`; with neither, the backend
 auto-detects the `main`/`master` worktree. `--node-id` defaults to `n-0001`,
 the only node a single-worker run has. `--dry-run` reads the report file,
-resolves the target worktree, and checks its cleanliness without taking the
-lock, running the merge, or appending any event, so it doubles as a preflight
-for a doubtful `--source` or report file. Output defaults to `--output jsonl`.
+resolves the target, and checks for overlap if the worker can already
+fast-forward it. It does not take the lock, rebase, or append events, so it
+cannot predict the overlap after a rebase. Output defaults to `--output jsonl`.
 
 Inside the call, in order: the report file is validated; a `merge.started`
 transaction records the source tip and worker commit; the bundled backend takes
-the lock, checks both trees, verifies the source tip is still the recorded one,
-and runs the rebase-and-merge; the report is appended; a supervisor is confirmed
+the lock, verifies the source tip, rebases, and checks the incoming paths
+before fast-forwarding; the report is appended; a supervisor is confirmed
 or restarted. The recorded transaction is what makes a retry safe: if the driver
 dies after git moved but before the report was written, the next `run merge`
 recognises the landed work by commit id and completes the record instead of
@@ -211,11 +211,17 @@ Failures print `{"schema_version": 1, "error": {"code": "<code>", "message":
 below no report was submitted and the node is still live, so the same command
 can be re-run once the cause is fixed.
 
+- `merge_target_dirty` — foreign local changes overlap the merge. The error
+  gives the target checkout and the blocking `details.paths`. Do not stash,
+  reset, or otherwise edit that checkout. Do not retry on a timer: tell the
+  parent or checkout owner the named paths and retry only if they confirm the
+  blocker is gone. Otherwise report blocked and preserve the worker branch.
+  Treat a `merge_failed` whose Git message names local paths that would be
+  overwritten in the target the same way (Git also checks during checkout).
 - `merge_failed` — the backend refused or the rebase conflicted; the message
-  carries its stderr. Uncommitted changes in the worker tree or in the
-  worktree that has the target branch checked out, a target branch that does
-  not exist (correct `--source`), or conflicts to resolve, with
-  `/complex-rebase` for a deeply diverged pair.
+  carries its stderr. Commit uncommitted worker changes, correct a missing
+  `--source`, or resolve the rebase conflict (`/complex-rebase` for deeply
+  diverged branches) before retrying.
 - `merge_in_progress` — another merge into the same target held the lock past
   the timeout, or another `run merge` is driving this node. Retry; if nothing is
   running, the message names the stale lock directory.

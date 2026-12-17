@@ -11,10 +11,10 @@
 //!   1. **Merge mechanics** — resolve exact registered worktrees, serialize in
 //!      the shared git directory, then rebase and fast-forward through Git
 //!      subprocesses. The fast-forward happens in the worktree that has the
-//!      source branch checked out; when none has, it is an atomic
-//!      compare-and-swap of `refs/heads/<source>` alone (issue
-//!      `merge-unchecked-source`). Only the supervisor tears down worktrees and
-//!      windows (state-integrity invariant #5).
+//!      source branch checked out, letting Git preserve unrelated local changes.
+//!      With no checkout, it is an atomic compare-and-swap of
+//!      `refs/heads/<source>` alone (issue `merge-unchecked-source`). Only the
+//!      supervisor tears down worktrees and windows (state-integrity invariant #5).
 //!   2. **Terminal report** — on a clean merge, append a `node.report`
 //!      with `via: "explicit-merge"`. That flag is the signal the
 //!      supervisor's cleanup gate checks to extend teardown to
@@ -49,6 +49,7 @@
 //! hand the conflict to, so it aborts the rebase it started instead
 //! ([`OnRebaseConflict`]).
 
+use std::collections::HashSet;
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -1209,45 +1210,33 @@ fn execute_caller_merge(
 
 /// Perform the read-only part of merge target eligibility for `--dry-run`.
 ///
-/// Target resolution is the real driver's ([`resolve_merge_target`]): the
-/// worktree that has the source checked out, else the bare local branch ref,
-/// which needs no cleanliness check because no files follow it. The real
-/// operation repeats cleanliness under its merge lock; this preview
-/// intentionally does not acquire that mkdir lock because dry-run has a
-/// no-write contract.
+/// Check target overlap when the existing commits already form a fast-forward.
+/// A diverged worker needs a rebase to establish the actual delta. Dry-run
+/// neither rebases nor locks the repository, so it cannot predict that case.
 fn validate_dry_run_target(
     worktree_path: &str,
     branch: &str,
     source: Option<&str>,
 ) -> Result<(), CliError> {
-    let git = Git::with_bin(git_bin());
-    let registrations = git
+    let git = git_bin();
+    let g = Git::with_bin(&git);
+    let registrations = g
         .worktree_registrations(worktree_path)
-        .ok_or_else(|| merge_failed(branch, "Error: could not inspect registered worktrees"))?;
-
-    let target_path =
-        match resolve_merge_target(&git, worktree_path, &registrations, source, branch)? {
-            MergeTarget::Checkout { path, .. } => path,
-            MergeTarget::RefOnly { .. } => return Ok(()),
-        };
-
-    // Untracked target files do not make a fast-forward unsafe by themselves.
-    // Git checks for collisions at the actual merge; the preview cannot reserve
-    // that result, so it only refuses tracked/staged edits here.
-    match git.worktree_tracked_clean(&target_path, true) {
-        Some(true) => Ok(()),
-        Some(false) => Err(merge_failed(
-            branch,
-            format!(
-                "Error: Uncommitted tracked changes in target worktree ({target_path})\n\
-                 Please commit or stash tracked changes in the target before merging"
-            ),
-        )),
-        None => Err(merge_failed(
-            branch,
-            format!("Error: could not inspect target worktree status ({target_path})"),
-        )),
+        .ok_or_else(|| merge_failed(branch, "could not inspect registered worktrees"))?;
+    if let MergeTarget::Checkout {
+        path,
+        branch: source,
+    } = resolve_merge_target(&g, worktree_path, &registrations, source, branch)?
+    {
+        let source_oid = merge_recovery::read_oid(&git, &path, &format!("refs/heads/{source}"))
+            .ok_or_else(|| merge_failed(branch, "could not resolve source branch"))?;
+        let worker_oid = merge_recovery::read_oid(&git, &path, &format!("refs/heads/{branch}"))
+            .ok_or_else(|| merge_failed(branch, "could not resolve worker branch"))?;
+        if g.is_ancestor(&path, &source_oid, &worker_oid) {
+            check_target_overlap(&git, &path, branch, &source_oid, &worker_oid)?;
+        }
     }
+    Ok(())
 }
 
 /// Build the stable error shape for Git merge eligibility failures.
@@ -1688,6 +1677,11 @@ impl Drop for MergeLock {
 }
 
 fn git_output(git: &str, dir: &Path, args: &[&str], branch: &str) -> Result<String, CliError> {
+    let stdout = git_bytes(git, dir, args, branch)?;
+    Ok(String::from_utf8_lossy(&stdout).trim().to_string())
+}
+
+fn git_bytes(git: &str, dir: &Path, args: &[&str], branch: &str) -> Result<Vec<u8>, CliError> {
     let out = Command::new(git)
         .arg("-C")
         .arg(dir)
@@ -1703,7 +1697,107 @@ fn git_output(git: &str, dir: &Path, args: &[&str], branch: &str) -> Result<Stri
             ),
         ));
     }
-    Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+    Ok(out.stdout)
+}
+
+/// Refuse even a staged change identical to the incoming one: Git can absorb
+/// it in a fast-forward, silently clearing its staged status. Use raw paths
+/// and both sides of renames (as delete/add), including file/dir collisions.
+/// Git's own checkout guards still protect files at the actual fast-forward.
+fn check_target_overlap(
+    git: &str,
+    target: &str,
+    branch: &str,
+    old: &str,
+    new: &str,
+) -> Result<(), CliError> {
+    let dir = Path::new(target);
+    let changed = git_bytes(
+        git,
+        dir,
+        &[
+            "diff",
+            "--name-only",
+            "-z",
+            "--no-renames",
+            "--no-relative",
+            "--no-ext-diff",
+            "--ignore-submodules=none",
+            old,
+            new,
+            "--",
+        ],
+        branch,
+    )?;
+    let incoming: HashSet<_> = nul_paths(&changed).collect();
+    if incoming.is_empty() {
+        return Ok(());
+    }
+    let incoming_dirs: HashSet<_> = incoming.iter().flat_map(|path| parents(path)).collect();
+    let status = git_bytes(
+        git,
+        dir,
+        &[
+            "--no-optional-locks",
+            "status",
+            "--porcelain=v1",
+            "-z",
+            "--no-renames",
+            "--untracked-files=all",
+            "--ignored=traditional",
+            "--ignore-submodules=none",
+        ],
+        branch,
+    )?;
+    let mut paths = Vec::new();
+    for record in nul_paths(&status) {
+        // Porcelain v1 -z with renames disabled is always `XY path\0`.
+        let raw = record
+            .get(3..)
+            .filter(|path| !path.is_empty())
+            .ok_or_else(|| {
+                merge_failed(
+                    branch,
+                    format!("could not parse target worktree status ({target})"),
+                )
+            })?;
+        let path = raw.strip_suffix(b"/").unwrap_or(raw);
+        if incoming.contains(path)
+            || incoming_dirs.contains(path)
+            || parents(path).any(|parent| incoming.contains(parent))
+        {
+            paths.push(match std::str::from_utf8(path) {
+                Ok(path) => path.to_owned(),
+                Err(_) => path.escape_ascii().to_string(),
+            });
+        }
+    }
+    paths.sort_unstable();
+    paths.dedup();
+    if paths.is_empty() {
+        return Ok(());
+    }
+    Err(CliError::user(
+        "merge_target_dirty",
+        format!(
+            "local changes in the target worktree {target:?} overlap the merge: {}; \
+             ask the checkout owner to reconcile these paths before retrying",
+            json!(paths)
+        ),
+    )
+    .with_details(json!({"worktree": target, "paths": paths})))
+}
+
+fn nul_paths(bytes: &[u8]) -> impl Iterator<Item = &[u8]> {
+    bytes
+        .split(|&byte| byte == 0)
+        .filter(|path| !path.is_empty())
+}
+
+fn parents(path: &[u8]) -> impl Iterator<Item = &[u8]> {
+    path.iter()
+        .enumerate()
+        .filter_map(|(i, &b)| (b == b'/').then_some(&path[..i]))
 }
 
 /// What [`run_git_merge`] does when rebasing the worker branch stops on a
@@ -1827,32 +1921,18 @@ pub(crate) fn run_git_merge(
             ),
         ));
     }
-    // Git commands that read refs run in the target checkout when there is one
-    // (unchanged behaviour) and otherwise in the worker checkout, which shares
-    // the repository's refs. Without a checkout the source is always named by
-    // its exact `refs/heads/` ref, so a same-named tag can never stand in.
-    let (ref_dir, source_rev) = match &target {
+    let ref_dir = match &target {
         MergeTarget::Checkout { path, .. } => {
             if g.head_branch(path).as_deref() != Some(source) {
                 return Err(merge_failed(branch, "target worktree changed branch"));
             }
-            // Preserve the tracked-dirty guard after acquiring the merge lock.
-            // Untracked paths may belong to another session; Git's final FF
-            // refuses collisions.
-            if g.worktree_tracked_clean(path, false) != Some(true) {
-                return Err(merge_failed(
-                    branch,
-                    format!(
-                        "Uncommitted tracked changes in target worktree ({path}) (or status unavailable)"
-                    ),
-                ));
-            }
-            (path.clone(), source.to_string())
+            path.as_str()
         }
-        MergeTarget::RefOnly { .. } => (probe_dir.to_string(), format!("refs/heads/{source}")),
+        MergeTarget::RefOnly { .. } => probe_dir,
     };
-    let ref_dir = ref_dir.as_str();
-    let source_rev = source_rev.as_str();
+    let source_ref = format!("refs/heads/{source}");
+    let source_rev = source_ref.as_str();
+    let worker_ref = format!("refs/heads/{branch}");
     // The source OID was recorded before the lock. Refuse if another writer
     // advanced it while we waited. Check again just before the FF below.
     let check_source = || -> Result<(), CliError> {
@@ -1872,7 +1952,7 @@ pub(crate) fn run_git_merge(
     // submit a report, and `on_conflict` decides whether the stopped rebase is
     // left for the worker or aborted.
     // An already integrated branch needs no rebase (idempotent retry).
-    let worker_oid = merge_recovery::read_oid(&git, ref_dir, branch)
+    let worker_oid = merge_recovery::read_oid(&git, ref_dir, &worker_ref)
         .ok_or_else(|| merge_failed(branch, "could not resolve worker branch"))?;
     let source_oid = merge_recovery::read_oid(&git, ref_dir, source_rev)
         .ok_or_else(|| merge_failed(branch, "could not resolve source branch"))?;
@@ -1899,8 +1979,11 @@ pub(crate) fn run_git_merge(
         }
     }
     check_source()?;
-    let integrated_oid = merge_recovery::read_oid(&git, ref_dir, branch)
+    let integrated_oid = merge_recovery::read_oid(&git, ref_dir, &worker_ref)
         .ok_or_else(|| merge_failed(branch, "could not resolve rebased worker tip"))?;
+    if let MergeTarget::Checkout { path, .. } = &target {
+        check_target_overlap(&git, path, branch, &source_oid, &integrated_oid)?;
+    }
     before_ref_move(&integrated_oid)?;
     before_mutation()?;
     // No separate shell driver survives us. A git child may survive a SIGKILL
@@ -1908,13 +1991,24 @@ pub(crate) fn run_git_merge(
     // the recorded OIDs allow recovery to decide whether the ref moved.
     match &target {
         MergeTarget::Checkout { path, .. } => {
-            // --no-overwrite-ignore extends Git's collision protection to
-            // ignored untracked files too; by default merge silently
-            // overwrites those paths.
+            // Keep Git's final index/worktree checks, including for ignored
+            // files and edits made after our status snapshot. Never stash
+            // foreign work, even if merge.autostash is enabled.
+            if g.head_branch(path).as_deref() != Some(source) {
+                return Err(merge_failed(branch, "target worktree changed branch"));
+            }
+            check_source()?;
             git_output(
                 &git,
                 Path::new(path),
-                &["merge", "--ff-only", "--no-overwrite-ignore", "--", branch],
+                &[
+                    "merge",
+                    "--ff-only",
+                    "--no-overwrite-ignore",
+                    "--no-autostash",
+                    "--",
+                    &integrated_oid,
+                ],
                 branch,
             )?;
         }
@@ -1957,7 +2051,7 @@ pub(crate) fn run_git_merge(
 #[derive(Debug, PartialEq, Eq)]
 enum MergeTarget {
     /// The source branch is checked out in this worktree: fast-forward there,
-    /// so its files follow the ref and its tracked-dirty guard applies.
+    /// so its index and worktree follow the ref.
     Checkout { path: String, branch: String },
     /// The source branch exists but no worktree has it checked out: the
     /// fast-forward is a compare-and-swap of `refs/heads/<branch>` alone.

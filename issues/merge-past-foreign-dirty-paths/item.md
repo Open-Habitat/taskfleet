@@ -3,7 +3,7 @@ created: 2026-12-17
 updated: 2026-12-17
 type: feature
 reporter: jari
-status: open
+status: testing
 priority: normal
 lane: merge-past-foreign-dirty-paths
 ---
@@ -24,6 +24,15 @@ A worker finished, passed its gate and called `taskfleet run merge`. The target 
 
 ## Acceptance Criteria
 
-- [ ] A branch whose changes are disjoint from the dirty paths lands without touching the other session's uncommitted edit.
-- [ ] A real overlap is refused promptly, naming the paths.
-- [ ] The worker-facing guidance stops retrying a refusal that names a foreign dirty path for longer than a bounded time.
+- [x] A branch whose changes are disjoint from the dirty paths lands without touching the other session's uncommitted edit.
+- [x] A real overlap is refused promptly, naming the paths.
+- [x] The worker-facing guidance stops retrying a refusal that names a foreign dirty path for longer than a bounded time.
+
+## Implementation
+
+The merge driver refused every tracked or staged edit in the target checkout before asking Git to fast-forward. It now checks the actual delta from the source tip to the rebased worker tip. Disjoint edits stay in the target index and checkout; overlapping paths are reported as `merge_target_dirty`. Git performs the final fast-forward without autostash or permission to overwrite ignored files. Worker guidance requires a confirmed change before any retry.
+
+## Tests
+
+- Reproduced the preserved staged and unstaged edits using a Git fast-forward in a disposable repository. Both new tracked-edit regressions failed against the original Taskfleet backend.
+- Release-mode `run_merge`, `run_salvage`, `e2e_spinoff`, and `skill` integration tests passed. Coverage includes changes on a diverged source, an identical staged edit, untracked and ignored collisions, and read-only previews.

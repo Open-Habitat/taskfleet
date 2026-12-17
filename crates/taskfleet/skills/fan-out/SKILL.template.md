@@ -365,8 +365,10 @@ taskfleet run merge "$run_id"
 No `--source` is needed; the integration branch is the child's recorded
 `source_branch`. On `merge_source_moved` or `merge_in_progress` nothing was
 merged and the node is still live: re-run the same command. On
-`merge_failed` the message carries the backend's stderr (a dirty target, a
-missing target worktree, or a real conflict); resolve it (or `/complex-rebase`
+`merge_target_dirty` (or a Git error naming local target paths that would be
+overwritten), tell the parent the paths and retry only after it confirms the
+blocker is gone; otherwise report blocked. Do not edit the target or retry on
+a timer. For a worker-side rebase conflict, resolve it (or use `/complex-rebase`
 for a deeply diverged branch) and re-run. After a clean merge the supervisor
 tears down the window, worktree, and branch within a second or two; the
 worker does not touch tmux or git itself and does not resubmit because

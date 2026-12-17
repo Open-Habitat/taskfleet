@@ -419,9 +419,12 @@ For the completed path, once the work is committed:
    second or two and the worker's session ends as the window closes. The worker
    does not run `tmux kill-window`, `git worktree remove`, or `git branch -d`
    itself, and does not resubmit because `run show` still reads `pending` for a
-   moment. On `error.code: "merge_failed"` no report was submitted and the node
-   stays live: resolve the conflict (or `/complex-rebase` for a deeply diverged
-   branch) and re-run the same `run merge` command.
+   moment. On `merge_target_dirty` (or a Git error naming local target paths
+   that would be overwritten), tell the parent the blocking paths. Do not
+   change the target checkout or retry on a timer. Retry only after the parent
+   confirms the blocker is gone; otherwise report blocked and preserve work.
+   For a worker-side rebase conflict, resolve it (or use `/complex-rebase` for
+   a deeply diverged branch) before retrying.
 
    `run merge` is the worker's last command, and the run ends with its report.
    Teardown kills anything scheduled after it in the same shell, so a brief

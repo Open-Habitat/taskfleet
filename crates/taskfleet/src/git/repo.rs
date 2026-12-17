@@ -210,33 +210,9 @@ impl Git {
     /// reported — they are disposable by policy, exactly as git's own non-force
     /// `worktree remove` treats them.
     pub fn worktree_status_clean(&self, dir: &str) -> Option<bool> {
-        self.worktree_status_clean_impl(dir, false)
-    }
-
-    /// Merge eligibility on the target: tracked/staged edits must be absent,
-    /// but unrelated untracked files are left to Git's overwrite protection at
-    /// the final fast-forward. Do not use this for teardown: there, untracked
-    /// work must count as dirty even if no merge would touch it. With
-    /// `read_only`, disable Git's optional index locks for dry-run previews.
-    pub fn worktree_tracked_clean(&self, dir: &str, read_only: bool) -> Option<bool> {
-        self.worktree_status_impl(dir, read_only, "no")
-    }
-
-    fn worktree_status_clean_impl(&self, dir: &str, read_only: bool) -> Option<bool> {
-        self.worktree_status_impl(dir, read_only, "all")
-    }
-
-    fn worktree_status_impl(&self, dir: &str, read_only: bool, untracked: &str) -> Option<bool> {
-        let mut cmd = self.at(dir);
-        if read_only {
-            cmd.env("GIT_OPTIONAL_LOCKS", "0");
-        }
-        match cmd
-            .args([
-                "status",
-                "--porcelain",
-                &format!("--untracked-files={untracked}"),
-            ])
+        match self
+            .at(dir)
+            .args(["status", "--porcelain", "--untracked-files=all"])
             .stderr(Stdio::null())
             .output()
         {

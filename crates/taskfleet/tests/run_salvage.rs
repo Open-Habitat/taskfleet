@@ -304,11 +304,10 @@ fn dry_run_previews_without_mutating() {
     );
 }
 
-/// Regression: dry-run auto-detects main and rejects unrelated uncommitted work
-/// in that target with the same stable error class/message as the real backend,
-/// without changing refs, worktree contents, or run events.
+/// Dry-run auto-detects main and reports overlapping local work without
+/// changing refs, index, worktree contents, or run events.
 #[test]
-fn dry_run_refuses_dirty_auto_detected_target_without_mutating() {
+fn dry_run_refuses_overlapping_dirty_auto_detected_target_without_mutating() {
     let home = TempDir::new().unwrap();
     let gitroot = TempDir::new().unwrap();
     let (repo, worktree) = repo_with_worker(gitroot.path());
@@ -317,6 +316,8 @@ fn dry_run_refuses_dirty_auto_detected_target_without_mutating() {
     add_worker_node(&paths, Some(&worktree), Some("wt/dry"), json!({}));
     record_clean_exit(&paths);
     std::fs::write(repo.join("tracked.txt"), "uncommitted tracked edit\n").unwrap();
+    std::fs::write(worktree.join("tracked.txt"), "worker replacement\n").unwrap();
+    git(&worktree, &["commit", "-qam", "worker replacement"]);
 
     let events_before = std::fs::read(paths.events()).unwrap();
     let refs_before = git(&repo, &["show-ref"]);
@@ -324,11 +325,8 @@ fn dry_run_refuses_dirty_auto_detected_target_without_mutating() {
     let v =
         salvage_err(bin(&home).args(["--output", "json", "run", "salvage", &run_id, "--dry-run"]));
 
-    assert_eq!(v["error"]["code"], "merge_failed");
-    assert_eq!(v["error"]["invalid_value"], "wt/dry");
-    let message = v["error"]["message"].as_str().unwrap_or_default();
-    assert!(message.contains("Uncommitted tracked changes in target worktree"));
-    assert!(message.contains("Please commit or stash tracked changes in the target before merging"));
+    assert_eq!(v["error"]["code"], "merge_target_dirty");
+    assert_eq!(v["error"]["details"]["paths"], json!(["tracked.txt"]));
     assert_eq!(std::fs::read(paths.events()).unwrap(), events_before);
     assert_eq!(git(&repo, &["show-ref"]), refs_before);
     assert_eq!(
