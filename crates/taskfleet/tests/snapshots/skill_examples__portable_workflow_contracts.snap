@@ -260,6 +260,7 @@ taskfleet run create \
   [--profile <resolved-profile>] \
   [--source-branch <branch>] \
   [--headless | --tmux-session <name>] \
+  [--worker-launch direct|workmux] \
   [--notify <cmd>] \
   [--parent-run-id <id> --parent-node-id <id>] \
   [--idempotency-key <key>] \
