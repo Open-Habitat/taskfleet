@@ -540,12 +540,9 @@ impl Pipes {
             .map(|session| pi::Adapter::start(session, &mut writer))
             .transpose()?;
         let mut next_maintenance = Instant::now();
-        loop {
+        let result = (|| loop {
             let s = snapshot()?;
             if s.cancelled {
-                if pi.as_ref().is_some_and(|p| !p.has_pending_command()) && !writer.writing() {
-                    self.abort_pi();
-                }
                 return Err(error("cancelled"));
             }
             let a = s.attempt()?;
@@ -702,7 +699,19 @@ impl Pipes {
             if drain != Drain::Progress {
                 std::thread::sleep(TICK);
             }
+        })();
+        // Cancellation can first be seen by the frame or dispatch lock, not
+        // only at the top of a poll. All of these exits get the same bounded
+        // native control attempt before manager containment. Never splice a
+        // control into a partial write or race pending prompt preflight.
+        if result.is_err()
+            && pi.as_ref().is_some_and(pi::Adapter::can_abort)
+            && !writer.writing()
+            && snapshot().is_ok_and(|s| s.cancelled)
+        {
+            self.abort_pi();
         }
+        result
     }
 
     fn next_write(
@@ -1014,7 +1023,7 @@ impl Pipes {
         // The cancellation event has already fenced all user input. Do not
         // send abort unless the same pipe confirmed clearing the native queue;
         // Pi may otherwise continue queued work. Neither ack proves tool exit.
-        let end = Instant::now() + Duration::from_millis(250);
+        let end = Instant::now() + Duration::from_millis(750);
         let mut writer = duplex::Writer::default();
         for command in ["clear_queue", "abort"] {
             let id = Uuid::new_v4();
@@ -1028,7 +1037,11 @@ impl Pipes {
                     return;
                 }
                 let drain = self.drain_frames(|bytes| {
-                    let record = pi::decode(bytes)?;
+                    // A read interrupted by the cancel fence may have dropped
+                    // old stdout. Only this fresh control ID is authoritative.
+                    let Ok(record) = pi::decode(bytes) else {
+                        return Ok(());
+                    };
                     if record["type"] == "response"
                         && record["id"].as_str().and_then(|s| Uuid::parse_str(s).ok()) == Some(id)
                     {

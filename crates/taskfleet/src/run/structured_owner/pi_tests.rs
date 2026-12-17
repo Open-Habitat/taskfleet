@@ -79,6 +79,23 @@ ack(abort)
 open('aborted', 'w').close()
 ";
 
+// If an assertion fails, stop the owner before thread::scope joins it.
+// Otherwise a peer waiting for the next command can hide the real assertion.
+struct CancelOnPanic<'a>(&'a RunPaths);
+
+impl Drop for CancelOnPanic<'_> {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            let _ = locked(self.0, |paths, w, s| {
+                if !s.cancelled {
+                    s.control(paths, w, Fact::Cancelled)?;
+                }
+                Ok(())
+            });
+        }
+    }
+}
+
 #[test]
 fn scripted_pi_drains_dialog_before_ack_retries_usage_and_clears_native_queue_before_abort() {
     let (dir, paths, epoch, claim) = fixture_with_candidate(
@@ -127,6 +144,7 @@ fn scripted_pi_drains_dialog_before_ack_retries_usage_and_clears_native_queue_be
     std::thread::scope(|threads| {
         let owner = threads
             .spawn(|| pipes.operate(&paths, &listener, &epoch, &claim, checkout, &mut child.0));
+        let _stop_on_panic = CancelOnPanic(&paths);
         let current = wait_for(|| {
             locked(&paths, |_, _, s| {
                 let a = s.attempt()?;
@@ -190,7 +208,7 @@ fn scripted_pi_drains_dialog_before_ack_retries_usage_and_clears_native_queue_be
         assert!(owner.join().unwrap().is_err());
     });
     wait_for(|| dir.path().join("aborted").exists().then_some(()));
-    assert!(child.0.wait().unwrap().success());
+    assert!(wait_for(|| child.0.try_wait().unwrap()).success());
     let text = events();
     for private in [
         "raw-error-canary",

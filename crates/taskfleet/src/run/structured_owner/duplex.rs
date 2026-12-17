@@ -46,8 +46,9 @@ impl Frames {
     ) -> Result<(), CliError> {
         for &b in bytes {
             if b == b'\n' {
-                frame(&self.0)?;
+                let result = frame(&self.0);
                 self.0.clear();
+                result?;
             } else if self.0.len() < MAX_FRAME {
                 self.0.push(b);
             } else {

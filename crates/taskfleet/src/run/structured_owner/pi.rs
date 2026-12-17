@@ -270,6 +270,10 @@ impl Adapter {
         self.command.is_some()
     }
 
+    pub(super) fn can_abort(&self) -> bool {
+        self.bound && self.command.is_none()
+    }
+
     pub(super) fn can_encode(&self, target: Target) -> bool {
         // Between exchanges, a live message has neither an idle session nor
         // an observed active turn to address. Wait rather than start work.

@@ -151,6 +151,7 @@ pub(super) fn fixture_with_candidate(
     (dir, paths, epoch, claim)
 }
 
+#[track_caller]
 pub(super) fn wait_for<T>(mut check: impl FnMut() -> Option<T>) -> T {
     let deadline = Instant::now() + Duration::from_secs(8);
     loop {
