@@ -114,6 +114,11 @@ case "$1" in
     esac
     exit 0 ;;
   list-windows) [ -f "$NATIVE_TEST_TMUX_STATE" ] && printf '@77\n'; exit 0 ;;
+  list-panes)
+    if [ -f "$NATIVE_TEST_TMUX_STATE" ]; then
+      printf '%s\t%s\n' "$NATIVE_TEST_WORKTREE" "$NATIVE_TEST_WORKTREE"
+    fi
+    exit 0 ;;
   pipe-pane) exit 0 ;;
   capture-pane)
     # Opt-in realism: a closed window has no pane to capture.
@@ -158,13 +163,20 @@ case "$1" in
       export ANTHROPIC_BASE_URL=https://stale.example.invalid CLAUDE_CONFIG_DIR=/stale-config
     fi
     cd "$NATIVE_TEST_WORKTREE" || exit 1
-    TMUX_PANE=%77 "$agent" -- "$text" </dev/null >"$NATIVE_TEST_AGENT_STDOUT" 2>"$NATIVE_TEST_AGENT_STDERR" &
+    : > "$NATIVE_TEST_TMUX_STATE"
+    # Workmux may open a pane successfully while shell init drops its input.
+    if [ "${NATIVE_TEST_SKIP_DISPATCH:-}" = 1 ]; then
+      if [ "${NATIVE_TEST_DIRTY_HOOK:-}" = 1 ]; then printf 'hook output\n' > hook-output; fi
+      exit 0
+    fi
+    TMUX_PANE="${NATIVE_TEST_LAUNCH_PANE:-%77}" "$agent" -- "$text" </dev/null >"$NATIVE_TEST_AGENT_STDOUT" 2>"$NATIVE_TEST_AGENT_STDERR" &
     pid=$!
     echo "$pid" > "$NATIVE_TEST_AGENT_PID"
     /bin/ps -o lstart= -p "$pid" > "$NATIVE_TEST_AGENT_START"
     exit 0 ;;
   path) printf '%s\n' "$NATIVE_TEST_WORKTREE"; exit 0 ;;
   close)
+    if [ "${NATIVE_TEST_CLOSE_LEAVES_PANE:-}" = 1 ]; then exit 0; fi
     if [ -f "$NATIVE_TEST_AGENT_PID" ]; then kill "$(/bin/cat "$NATIVE_TEST_AGENT_PID")" 2>/dev/null || true; fi
     /bin/rm -f "$NATIVE_TEST_TMUX_STATE"
     exit 0 ;;

@@ -78,12 +78,16 @@ pub struct AgentLauncher {
     pi_trust: Option<PiTrustDecision>,
     // Roll back an unused handoff on launch failure; the pane unlinks it
     // before publishing its handshake on success.
-    _route_handoff: Option<std::sync::Arc<tempfile::TempPath>>,
+    route_handoff: Option<std::sync::Arc<tempfile::TempPath>>,
 }
 
 impl AgentLauncher {
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    fn entry_receipt(&self) -> PathBuf {
+        self.path.with_extension("entered")
     }
 
     /// The Claude session id this launcher starts (`--session-id`) or resumes
@@ -97,18 +101,28 @@ impl AgentLauncher {
     }
 
     pub fn cleanup_private_session(&self) {
-        if let Some(path) = self.pi_session_source_path.as_deref() {
+        for path in self.private_session_files() {
             let _ = std::fs::remove_file(path);
-            if let Some(creating) = path.parent().and_then(Path::parent).and_then(Path::parent) {
-                let _ = std::fs::remove_file(creating.join(format!("message-{}.ts", self.run_id)));
-                let _ = std::fs::remove_file(
-                    creating.join(format!("message-{}-{}.sock", self.run_id, self.attempt)),
-                );
-            }
-            if let Some(parent) = path.parent() {
-                let _ = std::fs::remove_dir(parent);
-            }
         }
+        if let Some(parent) = self
+            .pi_session_source_path
+            .as_deref()
+            .and_then(Path::parent)
+        {
+            let _ = std::fs::remove_dir(parent);
+        }
+    }
+
+    fn private_session_files(&self) -> Vec<PathBuf> {
+        let Some(path) = self.pi_session_source_path.as_ref() else {
+            return Vec::new();
+        };
+        let mut files = vec![path.clone()];
+        if let Some(creating) = path.parent().and_then(Path::parent).and_then(Path::parent) {
+            files.push(creating.join(format!("message-{}.ts", self.run_id)));
+            files.push(creating.join(format!("message-{}-{}.sock", self.run_id, self.attempt)));
+        }
+        files
     }
 }
 
@@ -532,9 +546,21 @@ pub fn write_agent_launcher_with(
     inner_body.extend_from_slice(b" \"$@\"\n");
     write_executable(&inner, &inner_body)?;
 
-    let mut body =
-        b"#!/bin/sh\nset -eu\nunset TASKFLEET_RUN_ID TASKFLEET_NODE_ID TASKFLEET_ATTEMPT TASKFLEET_CREATOR_SESSION\n"
-            .to_vec();
+    // Workmux can report success before the pane's login shell consumes the
+    // launch line. Record entry independently of the pre-exec PID handshake
+    // so a timeout can distinguish lost dispatch from a failure inside it.
+    let receipt = absolute_path(&outer.with_extension("entered"))
+        .map_err(|e| io_error("resolve launcher receipt", &outer, e))?;
+    if let Err(e) = std::fs::remove_file(&receipt) {
+        if e.kind() != std::io::ErrorKind::NotFound {
+            return Err(io_error("remove stale launcher receipt", &receipt, e));
+        }
+    }
+    let mut body = b"#!/bin/sh\nset -eu\n: > ".to_vec();
+    body.extend_from_slice(&shell_literal_path(&receipt));
+    body.extend_from_slice(
+        b"\nunset TASKFLEET_RUN_ID TASKFLEET_NODE_ID TASKFLEET_ATTEMPT TASKFLEET_CREATOR_SESSION\n",
+    );
     if let Some(resolver) = &options.model_resolver {
         writeln!(
             body,
@@ -588,7 +614,7 @@ pub fn write_agent_launcher_with(
             .map(|(_, path)| path.clone()),
         claude_session_id: claude_session.clone(),
         pi_trust: pi_session.as_ref().map(|_| pi_trust.decision()),
-        _route_handoff: route_handoff.map(std::sync::Arc::new),
+        route_handoff: route_handoff.map(std::sync::Arc::new),
     };
     private_session_guard.0 = None;
     private_session_guard.1 = None;
@@ -836,13 +862,51 @@ pub fn materialize_native(
             launch.expect("successful spawn built a launcher"),
             model,
         )),
-        Err(error) => {
+        Err(mut error) => {
             if let Some(launcher) = launch {
-                launcher.cleanup_private_session();
+                match &mut error {
+                    LaunchFailure::Launch(e) if e.code == "worker_handshake_timeout" => {
+                        describe_private_timeout_cleanup(launcher, e);
+                    }
+                    _ => launcher.cleanup_private_session(),
+                }
             }
             Err(error)
         }
     }
+}
+
+fn describe_private_timeout_cleanup(launcher: AgentLauncher, error: &mut CliError) {
+    let mut artifacts = launcher.private_session_files();
+    if let Some(parent) = launcher
+        .pi_session_source_path
+        .as_deref()
+        .and_then(Path::parent)
+    {
+        artifacts.push(parent.to_path_buf());
+    }
+    if let Some(path) = &launcher.route_handoff {
+        artifacts.push(path.as_ref().to_path_buf());
+    }
+    let mut details = error
+        .details
+        .take()
+        .unwrap_or_else(|| Box::new(serde_json::json!({})));
+    // A worker that gained a handshake late might have written a transcript.
+    // Do not discard it without proof the candidate never started.
+    if details["workmux_close_accepted"] == true
+        && details["checkout_panes"] == "absent"
+        && details["late_handshake"] == "absent"
+    {
+        launcher.cleanup_private_session();
+    }
+    drop(launcher); // Unlink any unused private route handoff first.
+    let remaining: Vec<_> = artifacts.into_iter().filter_map(|path| {
+        let state = path_presence(&path);
+        (state != Some(false)).then(|| serde_json::json!({"path": path.display().to_string(), "state": presence_label(state)}))
+    }).collect();
+    details["private_launcher_remaining"] = serde_json::json!(remaining);
+    error.details = Some(details);
 }
 
 /// Workmux owns checkout creation and starts the pane as part of `add`. Keep
@@ -1033,10 +1097,17 @@ fn materialize(
     rollback.worktree_path = Some(worktree.clone());
     let launcher = launcher_for(Path::new(&worktree))?;
 
-    let handshake = await_handshake(
+    let handshake = match await_handshake(
         &launcher,
         Duration::from_secs(u64::from(req.agent_startup_timeout)),
-    )?;
+    ) {
+        Err(error) if error.code == "worker_handshake_timeout" => {
+            return Err(rollback
+                .after_handshake_timeout(error, &launcher, &worktree)
+                .into());
+        }
+        result => result?,
+    };
     // The helper returns immediately and the shell execs the candidate with the
     // same PID. A short settle window makes missing and immediate-exit commands
     // fail privately instead of publishing a stillborn node.
@@ -1638,7 +1709,142 @@ impl Rollback {
     fn commit(&mut self) {
         self.committed = true;
     }
+
+    fn after_handshake_timeout(
+        mut self,
+        mut error: CliError,
+        launcher: &AgentLauncher,
+        worktree: &str,
+    ) -> CliError {
+        self.commit(); // Do not fall back to the blind Drop rollback on this path.
+        let (phase, diagnosis) = match path_presence(&launcher.entry_receipt()) {
+            Some(false) => ("launcher_entry_unobserved", "No launcher entry was recorded by the deadline; inspect Workmux and the pane shell's startup for queued terminal input being discarded."),
+            Some(true) => ("launcher_entered", "The pane entered the launcher but the pre-exec handshake did not finish; inspect the launcher environment and state-directory access."),
+            None => ("unverified", "Could not verify whether the pane entered the launcher."),
+        };
+        let checkout = Path::new(worktree);
+        let physical = checkout.canonicalize().ok();
+        let closed = !self.keep_tmux_on_error
+            && command_output_with_budget(
+                "workmux",
+                &["close".into(), self.branch.clone()],
+                &self.cwd,
+                "rollback",
+                Some(Duration::from_secs(5)),
+            )
+            .is_ok_and(|out| out.status.success());
+        let panes = physical.as_deref().and_then(|path| {
+            let deadline = Instant::now() + Duration::from_millis(500);
+            loop {
+                let present = checkout_panes_present(&self.cwd, checkout, path);
+                if !closed || present != Some(true) || Instant::now() >= deadline {
+                    break present;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        });
+        let git = crate::git::repo::Git::with_bin(crate::supervise::cleanup::git_bin());
+        let repo = self.cwd.to_str();
+        // Workmux can acknowledge a scheduled close before tmux performs it.
+        // Preserve the checkout if the pane is still there, the observation
+        // failed, or a late handshake means the candidate may have run.
+        let late_handshake = path_presence(&launcher.handshake_path);
+        if closed && panes == Some(false) && late_handshake == Some(false) {
+            if let Some((repo, physical)) = repo.zip(physical.as_deref().and_then(Path::to_str)) {
+                let owns_checkout = git.worktree_registrations(repo).is_some_and(|rows| {
+                    rows.iter().any(|row| {
+                        row.path == physical && row.branch.as_deref() == Some(self.branch.as_str())
+                    })
+                });
+                // Workmux hooks can leave changes even before any launcher ran.
+                // Git must refuse an unsafe removal, not throw that work away.
+                if owns_checkout && git.worktree_remove(repo, physical, false) {
+                    git.workmux_meta_remove(repo, physical);
+                    git.branch_delete(repo, &self.branch, false);
+                }
+            }
+        }
+        let registered = repo
+            .and_then(|repo| git.worktree_registrations(repo))
+            .map(|rows| {
+                rows.iter().any(|row| {
+                    row.branch.as_deref() == Some(&self.branch)
+                        || row.path == worktree
+                        || physical.as_deref() == Some(Path::new(&row.path))
+                })
+            });
+        let worktree_state = match (path_presence(checkout), registered) {
+            (Some(true), _) | (_, Some(true)) => Some(true),
+            (Some(false), Some(false)) => Some(false),
+            _ => None,
+        };
+        let branch_state = repo.and_then(|repo| git.branch_exists(repo, &self.branch));
+        error.message = format!("{}. {diagnosis}", error.message);
+        error.with_details(serde_json::json!({
+            "launch_phase": phase,
+            "workmux_close_accepted": closed,
+            "checkout_panes": presence_label(panes),
+            "late_handshake": presence_label(late_handshake),
+            "worktree": {"state": presence_label(worktree_state), "path": worktree},
+            "branch": {"state": presence_label(branch_state), "name": self.branch},
+        }))
+    }
 }
+
+/// Start paths still identify panes whose shell has since changed directory.
+/// Neither a failed tmux probe nor a malformed inventory proves absence.
+fn checkout_panes_present(repo: &Path, checkout: &Path, physical: &Path) -> Option<bool> {
+    let out = command_output_with_budget(
+        "tmux",
+        &[
+            "list-panes".into(),
+            "-a".into(),
+            "-F".into(),
+            "#{pane_start_path}\t#{pane_current_path}".into(),
+        ],
+        repo,
+        "rollback",
+        Some(Duration::from_secs(1)),
+    )
+    .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    for line in std::str::from_utf8(&out.stdout).ok()?.lines() {
+        let (start, current) = line.split_once('\t')?;
+        if !Path::new(start).is_absolute()
+            || (!current.is_empty() && !Path::new(current).is_absolute())
+            || current.contains('\t')
+        {
+            return None;
+        }
+        if [start, current]
+            .into_iter()
+            .map(Path::new)
+            .any(|p| p.starts_with(checkout) || p.starts_with(physical))
+        {
+            return Some(true);
+        }
+    }
+    Some(false)
+}
+
+pub(super) fn path_presence(path: &Path) -> Option<bool> {
+    match std::fs::symlink_metadata(path) {
+        Ok(_) => Some(true),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(false),
+        Err(_) => None,
+    }
+}
+
+pub(super) fn presence_label(present: Option<bool>) -> &'static str {
+    match present {
+        Some(true) => "present",
+        Some(false) => "absent",
+        None => "unverified",
+    }
+}
+
 impl Drop for Rollback {
     fn drop(&mut self) {
         if self.committed || !self.workmux_added {
@@ -1669,6 +1875,16 @@ fn command_output(
     args: &[String],
     cwd: &Path,
     code: &'static str,
+) -> Result<Output, CliError> {
+    command_output_with_budget(bin, args, cwd, code, None)
+}
+
+fn command_output_with_budget(
+    bin: &str,
+    args: &[String],
+    cwd: &Path,
+    code: &'static str,
+    budget: Option<Duration>,
 ) -> Result<Output, CliError> {
     let actual = match bin {
         "tmux" => std::env::var("TMUX_BIN").unwrap_or_else(|_| bin.into()),
@@ -1702,12 +1918,34 @@ fn command_output(
             _tmux_client = Some(wrapper);
         }
     }
-    command
-        .args(args)
-        .current_dir(cwd)
-        .stdin(Stdio::null())
-        .output()
-        .map_err(|e| CliError::system(code, format!("spawn {actual}: {e}")))
+    command.args(args).current_dir(cwd);
+    let Some(budget) = budget else {
+        return command
+            .stdin(Stdio::null())
+            .output()
+            .map_err(|e| CliError::system(code, format!("spawn {actual}: {e}")));
+    };
+    use crate::proc::{run_with_timeout, TimedOutcome};
+    match run_with_timeout(command, budget, 256 * 1024) {
+        TimedOutcome::Exited {
+            status,
+            stdout,
+            stderr,
+        } if !stdout.truncated => Ok(Output {
+            status,
+            stdout: stdout.bytes,
+            stderr: stderr.bytes,
+        }),
+        TimedOutcome::Exited { .. } => Err(CliError::system(
+            code,
+            format!("{actual} output exceeded capture limit"),
+        )),
+        TimedOutcome::TimedOut => Err(CliError::system(
+            code,
+            format!("{actual} timed out after {budget:?}"),
+        )),
+        TimedOutcome::SpawnErr(e) => Err(CliError::system(code, format!("spawn {actual}: {e}"))),
+    }
 }
 fn command_ok(bin: &str, args: &[String], cwd: &Path, code: &'static str) -> Result<(), CliError> {
     let out = command_output(bin, args, cwd, code)?;
@@ -1778,7 +2016,7 @@ pub(crate) mod tests {
             pi_session_source_path: None,
             claude_session_id: None,
             pi_trust: None,
-            _route_handoff: None,
+            route_handoff: None,
         }
     }
 

@@ -1109,7 +1109,11 @@ pub fn run(mut args: Args<'_>) -> Result<(), CliError> {
         }
         Err(spawn::LaunchFailure::Launch(error)) => {
             cleanup_staging();
-            return Err(error);
+            return Err(if error.code == "worker_handshake_timeout" {
+                describe_create_timeout(error, &run_id, &staging_dir, reservation.as_mut())
+            } else {
+                error
+            });
         }
     };
     let cleanup_orphan_child = || {
@@ -1450,6 +1454,56 @@ fn rollback_reclaimed_materialization(stale_dir: &Path, stale_id: &RunId) {
         .stderr(Stdio::null())
         .status();
     git.rollback_own_worktree(repo, &branch, path.as_deref());
+}
+
+fn describe_create_timeout(
+    mut error: CliError,
+    run_id: &str,
+    staging_dir: &Path,
+    reservation: Option<&mut ReservationGuard>,
+) -> CliError {
+    let staging = spawn::presence_label(spawn::path_presence(staging_dir));
+    let key_state = match reservation {
+        None => "not_used",
+        Some(guard) if !guard.preserve_cleanup_obligation => {
+            if guard.release().is_ok() {
+                "released"
+            } else {
+                "unverified"
+            }
+        }
+        Some(_) => "unverified",
+    };
+    let mut details = error.details.take().unwrap_or_else(|| Box::new(json!({})));
+    let worktree = details["worktree"]["state"]
+        .as_str()
+        .unwrap_or("unverified");
+    let branch = details["branch"]["state"].as_str().unwrap_or("unverified");
+    let safe = staging == "absent"
+        && worktree == "absent"
+        && branch == "absent"
+        && details["workmux_close_accepted"] == true
+        && details["checkout_panes"] == "absent"
+        && details["late_handshake"] == "absent"
+        && details["private_launcher_remaining"]
+            .as_array()
+            .is_some_and(Vec::is_empty)
+        && key_state != "unverified";
+    let next = if safe {
+        "No run was published; safe to retry the same create (including the same idempotency key)."
+    } else {
+        "No run was published; inspect the exact staging path, worktree, branch and pane state in the error details before retrying. Recover retained work using Git."
+    };
+    error.message = format!(
+        "{} Staging: {staging}; worktree: {worktree}; branch: {branch}. {next}",
+        error.message
+    );
+    details["run_id"] = json!(run_id);
+    details["published_run"] = json!(false);
+    details["staging"] = json!({"path": staging_dir.display().to_string(), "state": staging});
+    details["idempotency_reservation"] = json!(key_state);
+    details["retry_safe"] = json!(safe);
+    error.with_details(*details)
 }
 
 /// Atomically publish a fully materialized staging run into the public run

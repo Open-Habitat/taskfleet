@@ -94,6 +94,114 @@ fn native_spawn_without_declared_placement_rejects_bare_context() {
         .map_or(true, |mut entries| entries.next().is_none()));
 }
 
+const TIMEOUT_CREATE: &[&str] = &[
+    "run",
+    "create",
+    "--kind",
+    "spinoff",
+    "--headless",
+    "--title",
+    "dispatch fixture",
+    "--task",
+    "work",
+    "--agent-startup-timeout",
+    "1",
+    "--idempotency-key",
+    "dispatch-fixture",
+    "--json",
+];
+
+#[test]
+fn missed_dispatch_reports_verified_rollback_and_same_key_retry_succeeds() {
+    let home = TestHome::new();
+    let scratch = TempDir::new().unwrap();
+    let tools = NativeSpawnTools::new();
+    profile(&home, &scratch);
+    let worktree = tools.worktree("worktree");
+    let output = command(&home, &tools, &worktree, "headless")
+        .args(TIMEOUT_CREATE)
+        .env("NATIVE_TEST_SKIP_DISPATCH", "1")
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2));
+    let error = serde_json::from_slice::<Value>(&output.stderr).unwrap();
+    assert_eq!(error["error"]["code"], "worker_handshake_timeout");
+    let details = &error["error"]["details"];
+    assert_eq!(details["launch_phase"], "launcher_entry_unobserved");
+    assert_eq!(details["staging"]["state"], "absent");
+    assert_eq!(details["worktree"]["state"], "absent");
+    assert_eq!(details["branch"]["state"], "absent");
+    assert_eq!(details["retry_safe"], true);
+    assert!(!worktree.exists());
+    assert!(std::fs::read_dir(home.path().join("runs"))
+        .unwrap()
+        .next()
+        .is_none());
+    assert!(std::fs::read_dir(home.path().join(".creating/runs"))
+        .unwrap()
+        .next()
+        .is_none());
+
+    let created = run_ok(command(&home, &tools, &worktree, "headless").args(TIMEOUT_CREATE));
+    assert_ne!(created["data"]["run_id"], details["run_id"]);
+}
+
+#[test]
+fn started_launcher_and_unconfirmed_window_close_preserve_the_checkout() {
+    let home = TestHome::new();
+    let scratch = TempDir::new().unwrap();
+    let tools = NativeSpawnTools::new();
+    profile(&home, &scratch);
+    let worktree = tools.worktree("worktree");
+    let output = command(&home, &tools, &worktree, "headless")
+        .args(TIMEOUT_CREATE)
+        .env("NATIVE_TEST_LAUNCH_PANE", "invalid")
+        .env("NATIVE_TEST_CLOSE_LEAVES_PANE", "1")
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2));
+    let error = serde_json::from_slice::<Value>(&output.stderr).unwrap();
+    assert_eq!(error["error"]["code"], "worker_handshake_timeout");
+    let details = &error["error"]["details"];
+    assert_eq!(details["launch_phase"], "launcher_entered");
+    assert_eq!(details["staging"]["state"], "absent");
+    assert_eq!(details["worktree"]["state"], "present");
+    assert_eq!(
+        details["worktree"]["path"],
+        worktree.canonicalize().unwrap().to_str().unwrap()
+    );
+    assert_eq!(details["branch"]["state"], "present");
+    assert_eq!(details["checkout_panes"], "present");
+    assert_eq!(details["retry_safe"], false);
+}
+
+#[test]
+fn timeout_does_not_discard_workmux_hook_output() {
+    let home = TestHome::new();
+    let scratch = TempDir::new().unwrap();
+    let tools = NativeSpawnTools::new();
+    profile(&home, &scratch);
+    let worktree = tools.worktree("worktree");
+    let output = command(&home, &tools, &worktree, "headless")
+        .args(TIMEOUT_CREATE)
+        .env("NATIVE_TEST_SKIP_DISPATCH", "1")
+        .env("NATIVE_TEST_DIRTY_HOOK", "1")
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2));
+    let error = serde_json::from_slice::<Value>(&output.stderr).unwrap();
+    assert_eq!(error["error"]["code"], "worker_handshake_timeout");
+    let details = &error["error"]["details"];
+    assert_eq!(details["checkout_panes"], "absent");
+    assert_eq!(details["worktree"]["state"], "present");
+    assert_eq!(details["branch"]["state"], "present");
+    assert_eq!(details["retry_safe"], false);
+    assert_eq!(
+        std::fs::read_to_string(worktree.join("hook-output")).unwrap(),
+        "hook output\n"
+    );
+}
+
 #[test]
 fn each_kind_native_spawn_publishes_a_live_handshaken_node() {
     for kind in KINDS {

@@ -3,7 +3,7 @@ created: 2026-12-17
 updated: 2026-12-17
 type: bug
 reporter: jari
-status: open
+status: testing
 priority: normal
 lane: first-create-handshake-timeout
 ---
@@ -22,7 +22,71 @@ Anonymized report from a production deployment.
 
 The first launch succeeds, or the error says whether anything was left behind and whether a retry is safe.
 
+
 ## Acceptance Criteria
 
-- [ ] Root cause of the slow first handshake found (cold start of the harness, user unit startup, or similar) and the timeout or startup path fixed.
-- [ ] On timeout, the error reports what state remains (none, a `.creating` record, a worktree) and whether retry is safe; leftovers are cleaned or adoptable.
+- [x] Reproduce the lost pre-exec dispatch and distinguish it from a launcher that started without completing the PID handshake.
+- [x] On timeout, report the exact staging record, checkout and branch, whether cleanup was verified, and whether the same request is safe to retry. Preserve work when cleanup cannot be proved safe.
+- [ ] Upstream: prevent the first dispatch from being lost during shell startup. This requires a Workmux change, not a longer Taskfleet handshake deadline.
+
+## Implementation notes
+
+Reproduced with installed Taskfleet 0.28.0, Workmux 0.1.288 and tmux 3.4 in a disposable Git repository. The test target was a sleep script configured as a Claude candidate. The first launch never reached the candidate. A one-time PTY input flush in the pane login shell produced the same timeout and no public run; the identical retry crossed the PID handshake. The original deployment did not retain a launcher trace, so the exact trigger there remains unconfirmed.
+
+Workmux signals its own readiness before `exec <shell> -l`, then sends the pane command as keystrokes. A shell startup that flushes pending input can consume the whole launch request. The Taskfleet handshake runs before the harness binary, and the Linux tmux server readiness check runs before Workmux add; neither is the delayed stage in this reproduction.
+
+Taskfleet now records launcher entry separately from the handshake. Timeout rollback leaves work intact if pane closure cannot be verified, a handshake arrived late, or non-forced Git removal would refuse. The error retains `worker_handshake_timeout` and adds observed state and `retry_safe` in `error.details`. A verified clean timeout can be retried with the same idempotency key. A remaining checkout or branch can be recovered with Git; no public run was created. No automatic reopen or raw retry in the pane: Taskfleet does not own the Workmux readiness gate or the final shell command (including its configured layout, prompt injection, and sandbox wrapper). On affected installations, use a pane login startup that does not flush pending terminal input until Workmux fixes dispatch.
+
+### Ready-to-post upstream reproduction for raine/workmux #155
+
+I can reproduce the lost pane command without Pure, zsh or an AI harness, on Workmux 0.1.288 and tmux 3.4. The first `workmux add` below returns success, creates the pane and leaves it at a shell prompt, but the marker never runs. The second runs the same marker because only the first login initialization flushes input. A Workmux caller waiting on its own launch acknowledgement therefore times out even though `workmux add` succeeded.
+
+The race is between `TmuxHandshake` unlocking the channel and `setup_panes` calling `send_keys` before the shell is ready. Could Workmux offer an opt-in launch mode for non-interactive callers that hands the complete pane command to tmux as a startup command, rather than typing it into a login shell? For users who need interactive shell startup, use a bounded, explicit readiness signal or a visible delivery failure instead. A prompt appearing briefly is not proof the shell has finished startup. This is the same failure class as PR #193; the fixture below does not depend on a particular prompt theme.
+
+```bash
+
+#!/usr/bin/env bash
+set -euo pipefail
+root=$(mktemp -d -p /var/tmp/agent-scratch)
+export FIXTURE="$root"
+export HOME="$root/home" XDG_CONFIG_HOME="$root/home/.config"
+mkdir -p "$HOME" "$root/repo"
+socket="$root/tmux.sock"
+trap 'tmux -S "$socket" kill-server 2>/dev/null || true' EXIT
+unset TMUX TMUX_PANE
+cd "$root/repo"
+git init -qb main
+git -c user.name=Fixture -c user.email=fixture@example.invalid commit --allow-empty -qm base
+cat > "$root/shell" <<'EOF'
+#!/bin/bash
+if [[ "$#" = 1 && "$1" = -l ]] && mkdir "$FIXTURE/flushed" 2>/dev/null; then
+  # Make one login initialization flush input before the real shell reads it.
+  sleep .7
+  python3 -c 'import termios; termios.tcflush(0, termios.TCIFLUSH)'
+fi
+exec /bin/bash --noprofile --norc -i "$@"
+EOF
+cat > "$root/marker" <<'EOF'
+#!/bin/sh
+/bin/pwd > "$FIXTURE/marker-ran"
+EOF
+chmod +x "$root/shell" "$root/marker"
+printf 'set -g default-shell %s/shell\n' "$root" > "$root/tmux.conf"
+tmux -S "$socket" -f "$root/tmux.conf" new-session -d -s fixture -c "$PWD" /bin/sleep 30
+export TMUX="$socket,0,0"
+printf 'disposable repro\n' > "$root/prompt"
+timeout 8 workmux add missed -b --parent-session fixture -a "$root/marker" -P "$root/prompt"
+sleep 1
+test -d "$root/flushed" && test ! -e "$root/marker-ran"
+timeout 8 workmux close missed
+timeout 8 workmux add received -b --parent-session fixture -a "$root/marker" -P "$root/prompt"
+sleep 1
+grep -E 'received$' "$root/marker-ran"
+```
+
+## Tests run
+
+- Real Workmux/tmux: the theme-free `tcflush` fixture loses the first launch command, then runs the second.
+- Real Workmux/tmux with packaged Taskfleet 0.28.0 and the patched binary (a disposable user-manager stub for the successful launch): the packaged binary emits a bare timeout; the patched binary verifies cleanup and publishes the same-key retry.
+- Added a failing-before regression for the missing timeout details. Release-mode focus suites `spawn_all_kinds`, `model_resolver` and `e2e_spinoff` passed (32 tests), including dirty hook output and a pane still present after close acknowledgement.
+- Exact-commit release gate outcome is recorded in the worker report.
