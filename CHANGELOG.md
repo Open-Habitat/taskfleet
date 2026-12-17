@@ -15,6 +15,10 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - The `stint-handoff` skill is rewritten around one common handoff with tracker-specific parts, and ends by offering a prepared next-session prompt where the host can publish one.
 
 ### Fixed
+
+- `run merge` lands a branch while the target checkout has uncommitted edits in paths the branch does not touch; a real overlap is refused promptly and names the paths.
+- A `run create` that times out waiting for the worker handshake reports what it left behind and whether retrying is safe, cleans up only what it can prove is safe, and keeps work it cannot. The underlying lost first pane command is a Workmux issue (raine/workmux#155).
+- Tests no longer read the caller's model resolver from the environment.
 <!-- oss-changelog:unreleased-end -->
 
 ## [0.28.0] - 2026-12-13
