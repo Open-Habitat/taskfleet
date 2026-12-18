@@ -55,7 +55,7 @@ impl Fixture {
                 .unwrap_or_else(|| panic!("{name} required by direct launch tests"))
         };
         let tmux = tool("tmux");
-        for name in ["git", "tmux", "python3", "ps", "ln", "grep", "bash"] {
+        for name in ["git", "tmux", "python3", "ps", "ln", "grep", "bash", "sh"] {
             std::os::unix::fs::symlink(tool(name), bin.join(name)).unwrap();
         }
         let mut unused = Command::new("false");
