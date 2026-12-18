@@ -6,6 +6,17 @@
 set -euo pipefail
 
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
+fixture_branch=main
+branch_args=()
+case "$#:${1:-}" in
+  0:) ;;
+  1:--named)
+    fixture_branch=maintenance/fixture
+    branch_args=(--branch "$fixture_branch")
+    ;;
+  *) echo "usage: $0 [--named]" >&2; exit 2 ;;
+esac
+fixture_ref="refs/heads/$fixture_branch"
 expected_version="$(shipshape version --json | jq -er .data.version)"
 expected_commit="$(shipshape version --json | jq -er .data.commit)"
 # The nested isolated Cargo target can grow beyond a small tmpfs. Default to
@@ -103,10 +114,20 @@ case "$*" in
   "remote get-url origin"|"remote get-url --push --all origin")
     printf '%s\n' 'git@github.com:Open-Habitat/taskfleet.git'
     ;;
-  "push origin refs/tags/v"*)
+  "ls-remote --refs -- git@github.com:Open-Habitat/taskfleet.git "*)
+    exec "$REAL_GIT" ls-remote --refs -- "$FIXTURE_ORIGIN" "${@:5}"
+    ;;
+  "ls-remote -- git@github.com:Open-Habitat/taskfleet.git "*)
+    exec "$REAL_GIT" ls-remote -- "$FIXTURE_ORIGIN" "${@:4}"
+    ;;
+  "push origin refs/tags/v"*|"push --no-follow-tags origin refs/tags/v"*)
     printf '%s\n' "$*" >>"$TAG_PUSH_LOG"
     if [[ "${ALLOW_TAG_PUSH:-0}" == 1 ]]; then
-      [[ "$*" == "push origin refs/tags/$EXPECTED_TAG:refs/tags/$EXPECTED_TAG" ]] || {
+      expected_push="push origin refs/tags/$EXPECTED_TAG:refs/tags/$EXPECTED_TAG"
+      if [[ "$FIXTURE_BRANCH_REF" != refs/heads/main ]]; then
+        expected_push="push --no-follow-tags origin refs/tags/$EXPECTED_TAG:refs/tags/$EXPECTED_TAG"
+      fi
+      [[ "$*" == "$expected_push" ]] || {
         echo "refusing unexpected fixture tag push: $*" >&2
         exit 97
       }
@@ -128,7 +149,8 @@ case "$*" in
     "$REAL_GIT" "$@"
     push_status=$?
     set -e
-    if [[ "$push_status" -eq 0 || -n "$("$REAL_GIT" ls-remote --tags origin "${3#*:}")" ]]; then
+    push_ref="${!#}"
+    if [[ "$push_status" -eq 0 || -n "$("$REAL_GIT" ls-remote --tags origin "${push_ref#*:}")" ]]; then
       echo "fixture engine bypassed the pre-push hold" >&2
       exit 97
     fi
@@ -141,7 +163,7 @@ case "$*" in
     mv "$marker.normalized" "$marker"
     exit 1
     ;;
-  "push origin HEAD:refs/heads/main"|push\ */probe.git\ refs/tags/v0.0.0-shipshape-pretag-probe)
+  "push origin HEAD:$FIXTURE_BRANCH_REF"|push\ */probe.git\ refs/tags/v0.0.0-shipshape-pretag-probe)
     exec "$REAL_GIT" "$@"
     ;;
   push\ *)
@@ -202,6 +224,7 @@ STUB
 chmod +x "$tmp/bin/gh"
 
 git init --bare -q "$tmp/origin.git"
+git --git-dir="$tmp/origin.git" symbolic-ref HEAD refs/heads/main
 git -C "$repo_root" push -q "$tmp/origin.git" HEAD:refs/heads/main
 git clone -q --branch main "$tmp/origin.git" "$tmp/repo"
 git -C "$tmp/repo" config user.name protocol-test
@@ -250,7 +273,11 @@ git -C "$tmp/repo" add release/taskfleet-release.json release/taskfleet-distribu
   dist-workspace.toml Cargo.toml CHANGELOG.md .github/workflows/release.yml \
   scripts/validate-local-release.sh scripts/test-shipshape-release-current-protocol.sh
 git -C "$tmp/repo" commit -qm 'fixture: activate isolated release topology'
-git -C "$tmp/repo" push -q origin HEAD:refs/heads/main
+if [[ "$fixture_branch" != main ]]; then
+  git -C "$tmp/repo" switch -qc "$fixture_branch"
+fi
+git -C "$tmp/repo" push -q origin "HEAD:$fixture_ref"
+main_tip="$(git --git-dir="$tmp/origin.git" rev-parse refs/heads/main)"
 
 run_env=(
   env -i
@@ -266,6 +293,7 @@ run_env=(
   GIT_STUB_LOG="$tmp/git.log"
   TAG_PUSH_LOG="$tmp/tag-push.log"
   FIXTURE_ORIGIN="$tmp/origin.git"
+  FIXTURE_BRANCH_REF="$fixture_ref"
   GH_STUB_LOG="$tmp/gh.log"
   LOCAL_VALIDATION_LOG="$tmp/local-validation.log"
   GIT_CONFIG_GLOBAL=/dev/null
@@ -281,11 +309,12 @@ run_env=(
       echo "refusing real protocol cut: every publish target must be delegated to CI" >&2
       exit 1
     }
-  "${run_env[@]}" ./scripts/shipshape-release.sh plan minor >"$tmp/plan.json"
+  "${run_env[@]}" ./scripts/shipshape-release.sh plan minor "${branch_args[@]}" >"$tmp/plan.json"
 )
 plan_id="$(jq -er '.data.plan_id' "$tmp/plan.json")"
-jq -e '
+jq -e --arg named "${branch_args[1]:-}" '
   .schema_version == 1 and .data.bump.level == "minor" and
+  .data.release_branch == (if $named == "" then null else $named end) and
   (.data.bump.from_version | type == "string") and
   (.data.bump.to_version | type == "string") and
   .data.bump.from_version != .data.bump.to_version
@@ -311,10 +340,26 @@ mv "$tmp/plan.original.json" "$plan_file"
     jq -e '.data.in_flight_count == 0 and (.data.unreadable | length) == 0' >/dev/null
 )
 
+if [[ "$fixture_branch" != main ]]; then
+  # Make both branch tips equal so only the seal, not a HEAD mismatch, can
+  # prevent a named plan from being used on main.
+  git -C "$tmp/repo" push -q origin HEAD:refs/heads/main
+  git -C "$tmp/repo" switch -q main
+  git -C "$tmp/repo" merge -q --ff-only origin/main
+  main_tip="$(git -C "$tmp/repo" rev-parse HEAD)"
+  if (cd "$tmp/repo"; "${run_env[@]}" ./scripts/shipshape-release.sh cut "$plan_id") \
+      >"$tmp/wrong-cut.stdout" 2>"$tmp/wrong-cut.stderr"; then
+    echo "wrapper accepted a named plan on main" >&2; exit 1
+  fi
+  grep -F 'release branch does not match the Shipshape plan or journal' "$tmp/wrong-cut.stderr" >/dev/null
+  test ! -s "$tmp/tag-push.log"
+  git -C "$tmp/repo" switch -q "$fixture_branch"
+fi
+
 set +e
 (
   cd "$tmp/repo"
-  "${run_env[@]}" ./scripts/shipshape-release.sh cut "$plan_id"
+  "${run_env[@]}" ./scripts/shipshape-release.sh cut "$plan_id" "${branch_args[@]}"
 ) >"$tmp/cut.stdout" 2>"$tmp/cut.stderr"
 status=$?
 set -e
@@ -385,7 +430,18 @@ jq -e --arg tag "$tag" '
 test -z "$(git -C "$tmp/repo" ls-remote --tags origin "refs/tags/$tag" "refs/tags/$tag^{}")"
 test -s "$tmp/repo/.git/shipshape-held-tags/$run_id.json"
 
-# Intake filings land on main while a cut is held. Rewind the disposable
+if [[ "$fixture_branch" != main ]]; then
+  # The journal binding is checked before resume or destination verification.
+  for verb in resume verify; do
+    if (cd "$tmp/repo"; "${run_env[@]}" ./scripts/shipshape-release.sh "$verb" "$run_id") \
+        >"$tmp/wrong-$verb.stdout" 2>"$tmp/wrong-$verb.stderr"; then
+      echo "wrapper accepted a named run without --branch on $verb" >&2; exit 1
+    fi
+    grep -F 'release branch does not match the Shipshape plan or journal' "$tmp/wrong-$verb.stderr" >/dev/null
+  done
+fi
+
+# Intake filings can land while a cut is held. Rewind the disposable
 # origin to the pre-bump state the cut started from and replay that race through
 # the wrapper's resume: commits touching only issues/ are merged with the bump
 # commit and the merge is validated; any other change is refused before
@@ -394,7 +450,7 @@ bump_parent="$(git -C "$tmp/repo" rev-parse "$bump_commit^1")"
 git clone -q "$tmp/origin.git" "$tmp/intake"
 git -C "$tmp/intake" config user.name intake-test
 git -C "$tmp/intake" config user.email intake-test@example.invalid
-# Point fixture origin main at a new commit on <parent> that touches <path>.
+# Point the fixture release branch at a new commit on <parent> touching <path>.
 fixture_origin_commit() {
   local parent="$1" path="$2"
   git -C "$tmp/intake" fetch -q origin '+refs/heads/*:refs/remotes/origin/*'
@@ -403,14 +459,14 @@ fixture_origin_commit() {
   printf 'fixture %s\n' "$path" >>"$tmp/intake/$path"
   git -C "$tmp/intake" add "$path"
   git -C "$tmp/intake" commit -qm "fixture: change $path"
-  git -C "$tmp/intake" push -q -f origin HEAD:refs/heads/main
+  git -C "$tmp/intake" push -q -f origin "HEAD:$fixture_ref"
   git -C "$tmp/intake" rev-parse HEAD
 }
 wrapper_resume() {
   set +e
   (
     cd "$tmp/repo"
-    "${run_env[@]}" ./scripts/shipshape-release.sh resume "$run_id"
+    "${run_env[@]}" ./scripts/shipshape-release.sh resume "$run_id" "${branch_args[@]}"
   ) >"$tmp/intake-resume.stdout" 2>"$tmp/intake-resume.stderr"
   intake_status=$?
   set -e
@@ -421,20 +477,20 @@ assert_refused_outside_issues() {
   wrapper_resume
   [[ "$intake_status" -eq 1 ]] &&
     grep -F 'with changes outside issues/; reconcile deliberately' "$tmp/intake-resume.stderr" >/dev/null || {
-    echo "wrapper did not refuse a non-issue commit on origin/main (status=$intake_status)" >&2
+    echo "wrapper did not refuse a non-issue commit on origin/$fixture_branch (status=$intake_status)" >&2
     cat "$tmp/intake-resume.stderr" >&2
     exit 1
   }
   [[ "$(wc -l <"$tmp/local-validation.log")" == "$validations" ]] || {
-    echo "a non-issue commit on origin/main reached local validation" >&2
+    echo "a non-issue commit on origin/$fixture_branch reached local validation" >&2
     exit 1
   }
-  [[ "$(git --git-dir="$tmp/origin.git" rev-parse refs/heads/main)" == "$origin_tip" ]] || {
-    echo "wrapper moved origin/main after refusing a non-issue commit" >&2
+  [[ "$(git --git-dir="$tmp/origin.git" rev-parse "$fixture_ref")" == "$origin_tip" ]] || {
+    echo "wrapper moved origin/$fixture_branch after refusing a non-issue commit" >&2
     exit 1
   }
 }
-assert_validated_main() {
+assert_validated_branch() {
   local expected="$1"
   [[ "$intake_status" -eq 1 ]] &&
     grep -F reached-exact-commit-local-validation "$tmp/intake-resume.stderr" >/dev/null || {
@@ -444,12 +500,12 @@ assert_validated_main() {
   }
   [[ "$(tail -n 1 "$tmp/local-validation.log")" == "$expected" &&
      "$(git -C "$tmp/repo" rev-parse HEAD)" == "$expected" &&
-     "$(git --git-dir="$tmp/origin.git" rev-parse refs/heads/main)" == "$expected" ]] || {
-    echo "local validation, local main and origin main disagree on the release main $expected" >&2
+     "$(git --git-dir="$tmp/origin.git" rev-parse "$fixture_ref")" == "$expected" ]] || {
+    echo "local validation, local and remote release branch disagree on tip $expected" >&2
     exit 1
   }
   [[ -z "$(git -C "$tmp/repo" diff --name-only "$bump_commit" "$expected" -- . ':!issues')" ]] || {
-    echo "validated release main differs from the bump commit outside issues/" >&2
+    echo "validated release branch differs from the bump commit outside issues/" >&2
     exit 1
   }
   [[ "$(git -C "$tmp/repo" rev-parse "$tag^{commit}")" == "$bump_commit" ]] &&
@@ -465,8 +521,8 @@ assert_refused_outside_issues "$code_tip"
 
 intake_tip="$(fixture_origin_commit "$bump_parent" issues/intake-probe/item.md)"
 wrapper_resume
-intake_merge="$(git --git-dir="$tmp/origin.git" rev-parse refs/heads/main)"
-assert_validated_main "$intake_merge"
+intake_merge="$(git --git-dir="$tmp/origin.git" rev-parse "$fixture_ref")"
+assert_validated_branch "$intake_merge"
 [[ "$(git -C "$tmp/repo" rev-parse "$intake_merge^1")" == "$bump_commit" &&
    "$(git -C "$tmp/repo" rev-parse "$intake_merge^2")" == "$intake_tip" ]] || {
   echo "issue-only intake was not merged with the journalled bump commit" >&2
@@ -476,13 +532,13 @@ assert_validated_main "$intake_merge"
 # Intake arriving after the merge was pushed is adopted on top of it.
 later_tip="$(fixture_origin_commit "$intake_merge" issues/intake-probe-2/item.md)"
 wrapper_resume
-assert_validated_main "$later_tip"
+assert_validated_branch "$later_tip"
 
 code_tip="$(fixture_origin_commit "$later_tip" fixture-code-change.txt)"
 assert_refused_outside_issues "$code_tip"
-git --git-dir="$tmp/origin.git" update-ref refs/heads/main "$later_tip" "$code_tip"
+git --git-dir="$tmp/origin.git" update-ref "$fixture_ref" "$later_tip" "$code_tip"
 
-# Exercise the actual 0.12.3 resume JSONL and verify envelope after the safe
+# Exercise Shipshape's resume JSONL and verify envelope after the safe
 # boundary. The release tag is pushed only to the local bare origin. Controlled
 # failed workflow observations stop verify immediately, without registry/network
 # observation, while proving resume's tag transition and verify's new delegated
@@ -526,10 +582,11 @@ remote_tag_commit="$(git -C "$tmp/repo" ls-remote origin "refs/tags/$tag^{}" | a
     shipshape release show "$run_id" --json >"$tmp/show-resumed.json"
   "${run_env[@]}" GH_MODE=delegated-failed FIXTURE_ORIGIN="$tmp/origin.git" \
     EXPECTED_TAG="$tag" EXPECTED_BUMP_COMMIT="$bump_commit" \
-    shipshape release verify "$run_id" --json >"$tmp/verify.json"
+    ./scripts/shipshape-release.sh verify "$run_id" "${branch_args[@]}" >"$tmp/verify.json"
 )
-jq -e --arg tag "$tag" '
-  .schema_version == 1 and .data.state.schema_version == 6 and
+jq -e --arg tag "$tag" --arg named "${branch_args[1]:-}" '
+  .schema_version == 1 and
+  .data.state.schema_version == (if $named == "" then 6 else 7 end) and
   .data.state.tags[$tag].pushed_remote == true and
   ([.data.state.phases[] | select(.phase == "tag") | .outcome] | last) == "ok" and
   .data.state.current_phase == null
@@ -552,6 +609,18 @@ jq -e '
   echo "expected exactly one held and one fixture-local release-tag push attempt" >&2
   exit 1
 }
+
+if [[ "$fixture_branch" != main ]]; then
+  [[ "$(git --git-dir="$tmp/origin.git" rev-parse refs/heads/main)" == "$main_tip" ]] || {
+    echo "named release changed the default branch" >&2; exit 1
+  }
+  jq -e --arg branch "$fixture_branch" --arg tip "$later_tip" --arg commit "$bump_commit" '
+    .data.release_branch | .branch == $branch and .remote_tip == $tip and
+      .release_commit == $commit and .outcome == "matches"
+  ' "$tmp/verify.json" >/dev/null
+  echo "shipshape named-branch protocol passed (held and locally resumed $run_id at $tag; main unchanged)"
+  exit 0
+fi
 
 # Exercise current Shipshape's final phase independently of external destinations. This
 # tag-only fixture starts with origin/main already at the release commit, exactly
@@ -624,4 +693,5 @@ jq -e '
 # and restores the bump from its stored plan. The complete fixture proves held-tag,
 # resume, delegated verification, and default-branch behavior without a public
 # remote release or registry publish.
-echo "shipshape current stable real protocol test passed (held and locally resumed $run_id at $tag; public remotes untouched)"
+echo "shipshape default-branch protocol passed (held and locally resumed $run_id at $tag; public remotes untouched)"
+"${BASH_SOURCE[0]}" --named
