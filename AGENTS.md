@@ -358,10 +358,10 @@ repository uses `cargo package --workspace --no-verify`, because the exact
 `resume <run-id>`, `verify <run-id>`, `check-tool`) is the only way to drive
 it here, and `/shipshape-release` chooses the SemVer bump. The wrapper exists
 because Shipshape's own protocol has no pause between its bump commit and its
-tag push: the wrapper journals a held tag push, advances `main` to the bump
-commit, runs `scripts/validate-local-release.sh` on that exact clean `HEAD`,
-rechecks local and remote `main`, creates the protected authorization ref that
-both workflows verify, and only then resumes. It checks the published stable Shipshape formula, release digest, source tag,
+tag push: the wrapper journals a held tag push, advances the release branch to
+include the bump commit, runs `scripts/validate-local-release.sh` on that exact
+clean `HEAD`, rechecks the local and remote branch, creates the protected
+authorization ref that both workflows verify, and only then resumes. It checks the published stable Shipshape formula, release digest, source tag,
 and executable bytes on every operation; the local gate exercises the current
 release engine against a disposable held-tag protocol fixture. Unverifiable
 artifacts, a stale installed version, or an incompatible protocol fail closed
@@ -382,6 +382,15 @@ owns crates.io reconciliation and the wrapper's `verify` owns cross-leg
 verification; a hand-rolled crates.io probe without a meaningful `User-Agent`
 once raised a false alarm. Local validation on macOS does not prove Linux
 runtime behaviour; the publication workflow's cross-platform build does.
+
+**Maintenance releases.** The default is `main`. For an existing maintenance
+line, use its clean checkout at the exact `origin` tip and supply `--branch
+<name>` on all four wrapper calls, starting with `plan <bump> --branch <name>`.
+Shipshape seals the branch in the plan and records it in the journal. The
+wrapper validates and advances that branch, not `main`; the tag authorization
+is unchanged. Finish by checking that `verify <run-id> --branch <name>` reports
+matching destinations and `release_branch.outcome: matches`. Do not merge the
+maintenance line into `main` just to publish it.
 
 ## State-integrity invariants
 
