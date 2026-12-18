@@ -559,6 +559,10 @@ fn predecessor_key_races_and_unpublished_caller_retry_have_one_owner() {
     let Some(old) = predecessor(&home) else {
         return;
     };
+    // The legacy caller preflight requires private directories even when
+    // its ordinary creator ran with a permissive test-process umask first.
+    create_private_dir_all(&home.join(".creating/runs"));
+    create_private_dir_all(&home.join("runs"));
     ok(staged_gate(&home, &old)
         .args(["--", "/bin/true"])
         .output()
