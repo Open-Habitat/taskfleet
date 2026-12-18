@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Safe wrapper around the current published Shipshape stable protocol.
-# It pauses a bump cut at tag push, advances main to the bump commit, validates
+# It pauses a bump cut at tag push, advances the release branch, validates
 # that exact clean commit locally, then resumes the journalled cut.
 set -euo pipefail
 
@@ -15,15 +15,17 @@ shipshape_commit=""
 run_id=""
 tag=""
 bump_commit=""
-main_commit=""
+branch_commit=""
+release_branch=main
+named_branch=""
 
 usage() {
   cat >&2 <<'EOF'
 usage:
-  scripts/shipshape-release.sh plan <major|minor|patch>
-  scripts/shipshape-release.sh cut <plan-id>
-  scripts/shipshape-release.sh resume <run-id>
-  scripts/shipshape-release.sh verify <run-id>
+  scripts/shipshape-release.sh plan <major|minor|patch> [--branch <name>]
+  scripts/shipshape-release.sh cut <plan-id> [--branch <name>]
+  scripts/shipshape-release.sh resume <run-id> [--branch <name>]
+  scripts/shipshape-release.sh verify <run-id> [--branch <name>]
   scripts/shipshape-release.sh check-tool
 EOF
   exit 1
@@ -213,6 +215,29 @@ show_run() {
   shipshape release show "$1" --json
 }
 
+assert_checked_out_branch() {
+  local current
+  current="$(git symbolic-ref --quiet --short HEAD)" || current="(detached HEAD)"
+  [[ "$current" == "$release_branch" ]] || {
+    echo "release $command must run on $release_branch (found $current)" >&2
+    exit 1
+  }
+}
+
+fetch_release_branch() {
+  git fetch origin "+refs/heads/$release_branch:refs/remotes/origin/$release_branch"
+}
+
+assert_branch_binding() {
+  local evidence="$1" selector="$2"
+  jq -e --arg named "$named_branch" "$selector"' |
+    type == "object" and (.release_branch == (if $named == "" then null else $named end))
+  ' <<<"$evidence" >/dev/null || {
+    echo "release branch does not match the Shipshape plan or journal; use the same --branch as plan (or omit it for the default main)" >&2
+    exit 2
+  }
+}
+
 read_run_coordinates() {
   local show_json="$1"
   bump_commit="$(jq -er '.data.state.bump.commit' <<<"$show_json")"
@@ -291,71 +316,69 @@ range_only_issues() {
   done
 }
 
-# Establish, in main_commit, the main tip this release validates and leaves on
-# origin. Normally that is the bump commit. Intake filings land on origin/main
+# Establish, in branch_commit, the release branch tip this validates and leaves
+# on origin. Normally that is the bump commit. Intake filings land on origin/main
 # routinely while a cut is held. The bump commit cannot be rebased over them:
 # the Shipshape journal, the held local tag, the authorization ref, and
 # Shipshape's advance_branch all bind the release to the journalled bump
-# commit. Main instead becomes a merge of the bump commit and that intake,
-# whose tree differs from the bump commit only under issues/; the merge is
-# what gets validated, the tag stays on the bump commit, and advance_branch
-# accepts a main that already contains it. Any other movement is refused.
-advance_main_to_bump() {
-  local base origin_main bump_parent target tree
+# commit. The branch instead becomes a merge of the bump commit and that
+# intake, whose tree differs from the bump commit only under issues/. The merge
+# gets validated; the tag stays on the bump commit. Any other movement is refused.
+advance_branch_to_bump() {
+  local base origin_tip bump_parent target tree
+  assert_checked_out_branch
   base="$(git rev-parse HEAD)"
-  # Local main is either behind the bump commit or already a release main
-  # built on it by an earlier pass of this run.
+  # The local branch is behind the bump or already built on it by this run.
   git merge-base --is-ancestor "$base" "$bump_commit" ||
     git merge-base --is-ancestor "$bump_commit" "$base" || {
-    echo "bump commit is not a descendant of local main" >&2
+    echo "bump commit is not a descendant of local $release_branch" >&2
     exit 2
   }
-  git fetch origin +refs/heads/main:refs/remotes/origin/main
-  origin_main="$(git rev-parse refs/remotes/origin/main)"
+  fetch_release_branch
+  origin_tip="$(git rev-parse "$origin_branch_ref")"
 
-  # Main already carries the bump commit (pushed earlier in this run), possibly
-  # with intake on top: adopt it without pushing.
-  if [[ "$origin_main" == "$bump_commit" ]] ||
-     { git merge-base --is-ancestor "$bump_commit" "$origin_main" &&
-       range_only_issues "$bump_commit" "$origin_main"; }; then
-    if [[ "$base" != "$origin_main" ]]; then
-      git merge-base --is-ancestor "$base" "$origin_main" || {
-        echo "local main $base is not an ancestor of origin/main $origin_main; reconcile deliberately" >&2
+  # Adopt the bump already on origin, possibly with intake on top.
+  if [[ "$origin_tip" == "$bump_commit" ]] ||
+     { git merge-base --is-ancestor "$bump_commit" "$origin_tip" &&
+       range_only_issues "$bump_commit" "$origin_tip"; }; then
+    if [[ "$base" != "$origin_tip" ]]; then
+      git merge-base --is-ancestor "$base" "$origin_tip" || {
+        echo "local $release_branch $base is not an ancestor of origin/$release_branch $origin_tip; reconcile deliberately" >&2
         exit 1
       }
-      git merge --ff-only "$origin_main"
+      git merge --ff-only "$origin_tip"
     fi
-    main_commit="$origin_main"
+    branch_commit="$origin_tip"
     validate_bump_tree
     return
   fi
 
-  if git merge-base --is-ancestor "$bump_commit" "$origin_main"; then
-    echo "origin/main moved to $origin_main during the release with changes outside issues/; reconcile deliberately" >&2
+  if git merge-base --is-ancestor "$bump_commit" "$origin_tip"; then
+    echo "origin/$release_branch moved to $origin_tip during the release with changes outside issues/; reconcile deliberately" >&2
     exit 1
   fi
   git merge-base --is-ancestor "$base" "$bump_commit" || {
-    echo "local main $base is past bump commit $bump_commit but origin/main $origin_main does not contain it; reconcile deliberately" >&2
+    echo "local $release_branch $base is past bump commit $bump_commit but origin/$release_branch $origin_tip does not contain it; reconcile deliberately" >&2
     exit 2
   }
   bump_parent="$(git rev-parse "$bump_commit^1")"
-  if [[ "$origin_main" == "$bump_parent" ]]; then
+  if [[ "$origin_tip" == "$bump_parent" ]]; then
     target="$bump_commit"
-  elif git merge-base --is-ancestor "$bump_parent" "$origin_main" &&
-       range_only_issues "$bump_parent" "$origin_main"; then
-    tree="$(git merge-tree --write-tree "$bump_commit" "$origin_main")" || {
-      echo "issue-only commits on origin/main conflict with bump commit $bump_commit; reconcile deliberately" >&2
+  elif git merge-base --is-ancestor "$bump_parent" "$origin_tip" &&
+       range_only_issues "$bump_parent" "$origin_tip"; then
+    tree="$(git merge-tree --write-tree "$bump_commit" "$origin_tip")" || {
+      echo "issue-only commits on origin/$release_branch conflict with bump commit $bump_commit; reconcile deliberately" >&2
       exit 1
     }
-    target="$(git commit-tree "$tree" -p "$bump_commit" -p "$origin_main" \
+    target="$(git commit-tree "$tree" -p "$bump_commit" -p "$origin_tip" \
       -m "Merge issue-only intake into release $tag")"
     range_only_issues "$bump_commit" "$target" || {
       echo "intake merge $target changes more than issues/ relative to $bump_commit" >&2
       exit 2
     }
-    echo "origin/main gained issue-only commits during the release; main becomes intake merge $target over bump commit $bump_commit" >&2
+    echo "origin/$release_branch gained issue-only commits during the release; $release_branch becomes intake merge $target over bump commit $bump_commit" >&2
   else
-    echo "origin/main moved to $origin_main during the release with changes outside issues/; reconcile deliberately" >&2
+    echo "origin/$release_branch moved to $origin_tip during the release with changes outside issues/; reconcile deliberately" >&2
     exit 1
   fi
   if [[ "$base" != "$bump_commit" ]]; then
@@ -364,19 +387,19 @@ advance_main_to_bump() {
   validate_bump_tree
   # Explicitly disable follow-tags: the held local release tag must not ride the
   # branch push before local validation. A normal non-force push rejects any
-  # concurrent move. Local main moves past the bump commit only after the push,
+  # concurrent move. Move the local branch past the bump only after the push,
   # so a rejected push leaves a state a later resume can rebuild from.
-  git -c push.followTags=false push origin "$target:refs/heads/main"
+  git -c push.followTags=false push origin "$target:refs/heads/$release_branch"
   if [[ "$target" != "$bump_commit" ]]; then
     git merge --ff-only "$target"
   fi
-  main_commit="$target"
+  branch_commit="$target"
 }
 
 validate_exact_release_commit() {
   local sha="$1"
   [[ "$(git rev-parse HEAD)" == "$sha" ]] || {
-    echo "local HEAD is not the release main commit $sha" >&2
+    echo "local HEAD is not the release branch commit $sha" >&2
     exit 2
   }
   test -z "$(git status --porcelain --untracked-files=all)" || {
@@ -463,8 +486,8 @@ held_checkpoint_path() {
 
 assert_held_journal() {
   local show_json="$1"
-  jq -e --arg tag "$tag" '
-    .data.state.schema_version == 6 and
+  jq -e --arg tag "$tag" --arg named "$named_branch" '
+    .data.state.schema_version == (if $named == "" then 6 else 7 end) and
     .data.state.status == "in_progress" and
     (.data.state | has("current_phase")) and .data.state.current_phase == null and
     ([.data.state.phases[] | {phase, outcome}]) == [
@@ -577,8 +600,8 @@ resume_after_gate() {
   local show_json remote_tag pushed_remote intake_rounds
   assert_run_may_resume "$run_id"
   show_json="$(show_run "$run_id")"
-  branch="$(git symbolic-ref --quiet --short HEAD)" || { echo "release resume must run on a branch" >&2; exit 1; }
-  [[ "$branch" == main ]] || { echo "release resume must run on main (found $branch)" >&2; exit 1; }
+  assert_branch_binding "$show_json" '.data.state'
+  assert_checked_out_branch
   read_run_coordinates "$show_json"
   pushed_remote="$(jq -r --arg tag "$tag" '.data.state.tags[$tag].pushed_remote' <<<"$show_json")"
   [[ "$pushed_remote" == true || "$pushed_remote" == false ]] || {
@@ -595,26 +618,27 @@ resume_after_gate() {
     # stream from holding the cut open indefinitely.
     intake_rounds=3
     while true; do
-      advance_main_to_bump
-      git fetch origin +refs/heads/main:refs/remotes/origin/main
-      [[ "$(git rev-parse HEAD)" == "$main_commit" && "$(git rev-parse refs/remotes/origin/main)" == "$main_commit" ]] || {
-        echo "local and remote main must both equal release main commit $main_commit" >&2
+      advance_branch_to_bump
+      fetch_release_branch
+      [[ "$(git rev-parse HEAD)" == "$branch_commit" && "$(git rev-parse "$origin_branch_ref")" == "$branch_commit" ]] || {
+        echo "local and remote $release_branch must both equal release branch commit $branch_commit" >&2
         exit 1
       }
       validate_bump_tree
-      validate_exact_release_commit "$main_commit"
-      git fetch origin +refs/heads/main:refs/remotes/origin/main
-      [[ "$(git rev-parse HEAD)" == "$main_commit" ]] || {
-        echo "local main advanced after exact-commit local validation; release $run_id remains untagged" >&2
+      validate_exact_release_commit "$branch_commit"
+      fetch_release_branch
+      assert_checked_out_branch
+      [[ "$(git rev-parse HEAD)" == "$branch_commit" ]] || {
+        echo "local $release_branch advanced after exact-commit local validation; release $run_id remains untagged" >&2
         exit 1
       }
-      [[ "$(git rev-parse refs/remotes/origin/main)" != "$main_commit" ]] || break
+      [[ "$(git rev-parse "$origin_branch_ref")" != "$branch_commit" ]] || break
       intake_rounds=$((intake_rounds - 1))
       (( intake_rounds > 0 )) || {
-        echo "remote main kept advancing after exact-commit local validation; release $run_id remains untagged" >&2
+        echo "remote $release_branch kept advancing after exact-commit local validation; release $run_id remains untagged" >&2
         exit 1
       }
-      echo "remote main advanced during exact-commit local validation; re-checking it" >&2
+      echo "remote $release_branch advanced during exact-commit local validation; re-checking it" >&2
     done
     test -z "$(git status --porcelain --untracked-files=all)" || {
       echo "working tree changed after exact-commit local validation" >&2
@@ -669,29 +693,46 @@ require_command jq
 load_release_topology
 
 command="${1:-}"
+coordinate="${2:-}"
+branch_args=()
 case "$command" in
-  plan|resume|verify|check-tool) ;;
-  cut) assert_cut_activated ;;
+  check-tool) [[ $# -eq 1 ]] || usage ;;
+  plan|cut|resume|verify)
+    [[ -n "$coordinate" ]] || usage
+    if [[ $# -eq 4 && "$3" == --branch ]]; then
+      [[ "$4" != -* && "$4" != HEAD ]] && git check-ref-format "refs/heads/$4" >/dev/null || {
+        echo "invalid release branch: $4" >&2
+        exit 2
+      }
+      named_branch="$4"
+      release_branch="$named_branch"
+      branch_args=(--branch "$named_branch")
+    elif [[ $# -ne 2 ]]; then
+      usage
+    fi
+    ;;
   *) usage ;;
 esac
+origin_branch_ref="refs/remotes/origin/$release_branch"
 
-# Reject malformed resume coordinates before network access. The later check also
-# rejects the permanently abandoned ids after the tool preflight.
-if [[ "$command" == resume ]]; then
-  [[ $# -eq 2 ]] || usage
-  [[ "$2" =~ ^[0-9A-HJKMNP-TV-Z]{26}$ ]] || { echo "invalid release run id: $2" >&2; exit 2; }
-fi
+# Reject malformed coordinates before network access. Resume also rejects the
+# permanently abandoned ids after tool preflight.
+case "$command" in
+  plan) validate_level "$coordinate" ;;
+  cut) validate_plan_id "$coordinate"; assert_cut_activated ;;
+  resume|verify)
+    [[ "$coordinate" =~ ^[0-9A-HJKMNP-TV-Z]{26}$ ]] || { echo "invalid release run id: $coordinate" >&2; exit 2; }
+    ;;
+esac
 require_command shipshape
 require_current_homebrew_stable
 
 case "$command" in
   check-tool)
-    [[ $# -eq 1 ]] || usage
     echo "shipshape $shipshape_version matches the published stable artifact and source tag"
     ;;
   plan)
-    [[ $# -eq 2 ]] || usage
-    validate_level "$2"
+    if [[ -n "$named_branch" ]]; then assert_checked_out_branch; fi
     shipshape release list --json | jq -e '
       .data.in_flight_count == 0 and (.data.unreadable | length) == 0
     ' >/dev/null || { echo "an active or unreadable release run must be reconciled before planning" >&2; exit 1; }
@@ -707,17 +748,17 @@ case "$command" in
     # seal the proposed bump. The engine owns the future-version bump plan; these
     # credential-free archives are a separate source-layout/pin proof.
     ./scripts/publish-crates.sh package >/dev/null
-    exec shipshape release plan --bump "$2" --json
+    exec shipshape release plan --bump "$coordinate" "${branch_args[@]}" --json
     ;;
 
   verify)
-    [[ $# -eq 2 ]] || usage
-    exec shipshape release verify "$2" --json
+    show_json="$(show_run "$coordinate")"
+    assert_branch_binding "$show_json" '.data.state'
+    exec shipshape release verify "$coordinate" --json
     ;;
 
   resume)
-    [[ $# -eq 2 ]] || usage
-    run_id="$2"
+    run_id="$coordinate"
     assert_run_may_resume "$run_id"
     require_command gh
     assert_repo_identity
@@ -725,24 +766,20 @@ case "$command" in
     ;;
 
   cut)
-    [[ $# -eq 2 ]] || usage
-    plan_id="$2"
-    validate_plan_id "$plan_id"
+    plan_id="$coordinate"
     require_command gh
     assert_repo_identity
 
-    test -n "$plan_id" || usage
     test -z "$(git status --porcelain)" || { echo "working tree must be clean" >&2; exit 1; }
-    branch="$(git symbolic-ref --quiet --short HEAD)" || { echo "release cut must run on a branch" >&2; exit 1; }
-    [[ "$branch" == main ]] || { echo "release cut must run on main (found $branch)" >&2; exit 1; }
+    assert_checked_out_branch
     [[ "$(git config --bool --get push.followTags || echo false)" != true ]] || {
       echo "push.followTags=true can leak the held release tag; unset it before cutting" >&2
       exit 1
     }
 
-    git fetch origin +refs/heads/main:refs/remotes/origin/main
-    [[ "$(git rev-parse HEAD)" == "$(git rev-parse refs/remotes/origin/main)" ]] || {
-      echo "main must exactly match origin/main before the cut" >&2
+    fetch_release_branch
+    [[ "$(git rev-parse HEAD)" == "$(git rev-parse "$origin_branch_ref")" ]] || {
+      echo "$release_branch must exactly match origin/$release_branch before the cut" >&2
       exit 1
     }
     base_commit="$(git rev-parse HEAD)"
@@ -754,6 +791,10 @@ case "$command" in
     }
 
     git_common="$(cd "$(git rev-parse --git-common-dir)" && pwd -P)"
+    # Only plan accepts --branch. Verify the wrapper's selection before the
+    # hold; Shipshape still authenticates the plan and owns all its semantics.
+    plan_json="$(<"$git_common/ossctl/plans/$plan_id.json")"
+    assert_branch_binding "$plan_json" '.plan'
     hooks="$(mktemp -d "$git_common/shipshape-pretag.XXXXXX")"
     marker="$hooks/tag-push-blocked"
     probe_tag="v0.0.0-shipshape-pretag-probe"
@@ -791,7 +832,7 @@ HOOK
     rm -rf "$hooks/probe.git"
 
     # Test this exact verified engine against an isolated origin before the
-    # production cut can even attempt a tag push. The clean-main gate still
+    # production cut can even attempt a tag push. The clean-branch gate still
     # repeats the fixture on the bump commit before authorizing the held tag.
     "$repo_root/scripts/test-shipshape-release-current-protocol.sh"
     # Shipshape reads the bump level from its authenticated stored plan.
@@ -815,17 +856,18 @@ HOOK
       if length == 1 then .[0].run_id else error("expected one in-flight run for plan") end
     ' <<<"$list_json")"
     show_json="$(show_run "$run_id")"
+    assert_branch_binding "$show_json" '.data.state'
     read_run_coordinates "$show_json"
     assert_hook_marker "$marker"
     assert_remote_tag_absent
     assert_held_journal "$show_json"
     git merge-base --is-ancestor "$base_commit" "$bump_commit" || {
-      echo "journalled bump commit is not descended from sealed main" >&2
+      echo "journalled bump commit is not descended from sealed $release_branch" >&2
       exit 2
     }
     record_held_checkpoint "$marker"
 
-    advance_main_to_bump
+    advance_branch_to_bump
     resume_after_gate
     ;;
 
