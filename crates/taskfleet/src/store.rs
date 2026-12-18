@@ -43,12 +43,6 @@ fn invalid(message: impl std::fmt::Display) -> CliError {
 /// Don't interpret a bad or partly provisioned partition as an unpartitioned
 /// home. A missing executable, unlike a missing policy, still permits reads.
 pub(crate) fn initialize(home: &Path) -> Result<Option<&'static Stores>, CliError> {
-    if home
-        .components()
-        .any(|part| matches!(part, std::path::Component::ParentDir))
-    {
-        return Err(invalid("state home must not contain parent traversal"));
-    }
     let formats = home.join("formats");
     let native = home.join(FORMAT_FOUR);
     // Reserve the partition namespace even when selected as an explicit home.
