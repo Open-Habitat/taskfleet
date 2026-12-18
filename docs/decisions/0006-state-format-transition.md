@@ -1,6 +1,6 @@
 # ADR 0006 — Give incompatible writers different run stores
 
-- **Status:** Proposed; implementation awaits product owner approval
+- **Status:** Accepted 2026-12-18 with a scope constraint (see Owner decision)
 - **Date:** 2026-12-18
 - **Decider:** Taskfleet product owner
 - **Issues:** `state-format-stores`, `state-format-routing`, `state-format-admission`, `state-format-five`
@@ -189,3 +189,8 @@ counts, projection versions, event meaning, Git refs and untouched foreign
 panes, not just exit codes. Include empty homes, failed activation and resume,
 missing writers, lost structured owners and rollback after the first write.
 No edge is supported until those tests pass.
+
+## Owner decision (2026-12-18)
+
+Accepted for its central property: no migration. Existing runs finish where they are; new runs go to a store of their own format. The product owner does not want the upgrade made into a large project. Implement the lightest version that keeps incompatible writers apart and lets installations upgrade without manual steps: reuse existing locks, admission and tests where they already cover a case, and add cross-version proof only for the paths that would otherwise let two formats write the same record. The issue texts below are the full list of concerns, not a mandate to build every matrix they mention; record anything consciously left out as a Decision for later review.
+
