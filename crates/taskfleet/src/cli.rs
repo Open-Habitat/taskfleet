@@ -363,7 +363,18 @@ pub(crate) fn run() -> ExitCode {
     let LoggingInit {
         warnings: logging_warnings,
         guard: _log_guard,
-    } = init_logging(command_writes_state(&cli.command));
+    } = if matches!(
+        cli.command,
+        Command::Run {
+            action: crate::run::RunAction::InitIsolated { .. }
+        }
+    ) {
+        // Unlike other commands, first init must not write even a log through
+        // an existing alias before proving which logical home it will lock.
+        finish_logging(Vec::new(), None, None)
+    } else {
+        init_logging(command_writes_state(&cli.command))
+    };
 
     info!(
         target: "taskfleet::cli",
@@ -485,7 +496,10 @@ fn route_command(command: &Command, bound_worker: bool) -> Result<(), CliError> 
                     | RunSession::Fence { run_id, .. } => run_id,
                 });
             }
-            Run::UpgradeLock { .. } | Run::List { .. } | Run::Wait { .. } => (),
+            Run::InitIsolated { .. }
+            | Run::UpgradeLock { .. }
+            | Run::List { .. }
+            | Run::Wait { .. } => (),
         },
         Command::Node { action } => match action {
             Node::Ask {
@@ -581,6 +595,7 @@ fn command_writes_state(command: &Command) -> bool {
             | crate::run::RunAction::Answer { .. }
             | crate::run::RunAction::Escalate { .. }
             | crate::run::RunAction::Reattach { .. }
+            | crate::run::RunAction::InitIsolated { .. }
             | crate::run::RunAction::UpgradeLock { .. } => true,
             crate::run::RunAction::Session {
                 action: crate::run::SessionAction::Fence { .. },
@@ -744,7 +759,7 @@ fn cmd_version(spec: &OutputSpec, warnings: &[String]) -> Result<(), CliError> {
         },
         state_schema_version: taskfleet_core::STATE_SCHEMA_VERSION,
         supported_state_schemas: taskfleet_core::SUPPORTED_STATE_SCHEMAS,
-        state_transition: crate::store::transition(),
+        state_transition: crate::store::transition(crate::store::active()),
     };
     match spec.format {
         OutputFormat::Json | OutputFormat::Jsonl => {

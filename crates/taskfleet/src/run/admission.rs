@@ -52,6 +52,12 @@ fn acquire(root: &Path, exclusive: bool, wait: u64) -> Result<Gate, CliError> {
         opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
     }
     let file = opts.open(&path).map_err(|e| io_error(&path, e))?;
+    if !file.metadata().map_err(|e| io_error(&path, e))?.is_file() {
+        return Err(CliError::system(
+            "admission_lock_invalid",
+            format!("not a regular lock file: {}", path.display()),
+        ));
+    }
     let deadline = Instant::now() + Duration::from_secs(wait);
     loop {
         let result = if exclusive {
@@ -97,6 +103,10 @@ fn ensure_not_inhibited(root: &Path) -> Result<(), CliError> {
     let path = root.join(INHIBIT);
     match path.symlink_metadata() {
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Ok(_) if matches!(read_inhibit(root), Ok(Some(Inhibition::InitIsolated))) => Err(CliError::system(
+            "upgrade_inhibited",
+            "isolated initialization interrupted; repeat run init-isolated with the same home",
+        )),
         Ok(_) => Err(CliError::system("upgrade_inhibited", format!(
             "worker admission inhibited at {}; inspect activation and descendants, then use run upgrade-lock --recover --confirm-quiescent with a trusted synchronous reconciliation command", path.display()
         ))),
@@ -131,11 +141,14 @@ fn inhibit(root: &Path) -> Result<(), CliError> {
 #[serde(deny_unknown_fields)]
 struct PartitionInhibit {
     version: u32,
-    continuation: store::Continuation,
+    // A native-only upgrade must bind recovery to that same policy. Null is
+    // intentional; a missing field is not a valid native-only marker.
+    #[serde(deserialize_with = "Deserialize::deserialize")]
+    continuation: Option<store::Continuation>,
     launcher_sha256: BTreeMap<String, String>,
 }
 
-fn inhibit_partitioned(root: &Path, record: &PartitionInhibit) -> Result<(), CliError> {
+fn write_durable_inhibit(root: &Path, record: &impl Serialize) -> Result<(), CliError> {
     use std::os::unix::fs::PermissionsExt as _;
     let path = root.join(INHIBIT);
     let mut temp = tempfile::Builder::new()
@@ -149,10 +162,26 @@ fn inhibit_partitioned(root: &Path, record: &PartitionInhibit) -> Result<(), Cli
     sync_root(root)
 }
 
+#[derive(Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+struct InitInhibit {
+    init_isolated: u32,
+}
+
+const INIT_INHIBIT: InitInhibit = InitInhibit { init_isolated: 1 };
+
 #[derive(Eq, PartialEq)]
 enum Inhibition {
     Legacy,
     Partitioned(PartitionInhibit),
+    InitIsolated,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum DurableInhibit {
+    Partitioned(PartitionInhibit),
+    Init(InitInhibit),
 }
 
 fn read_inhibit(root: &Path) -> Result<Option<Inhibition>, CliError> {
@@ -186,11 +215,16 @@ fn read_inhibit(root: &Path) -> Result<Option<Inhibition>, CliError> {
     {
         return Err(invalid());
     }
-    let record: PartitionInhibit = serde_json::from_reader(file).map_err(|_| invalid())?;
-    if record.version != 1 {
-        return Err(invalid());
+    let record: DurableInhibit = serde_json::from_reader(file).map_err(|_| invalid())?;
+    match record {
+        DurableInhibit::Partitioned(record) if record.version == 1 => {
+            Ok(Some(Inhibition::Partitioned(record)))
+        }
+        DurableInhibit::Init(record) if record == INIT_INHIBIT => {
+            Ok(Some(Inhibition::InitIsolated))
+        }
+        _ => Err(invalid()),
     }
-    Ok(Some(Inhibition::Partitioned(record)))
 }
 
 fn clear_inhibit(root: &Path, expected: Inhibition) -> Result<(), CliError> {
@@ -206,6 +240,153 @@ fn clear_inhibit(root: &Path, expected: Inhibition) -> Result<(), CliError> {
     }
     std::fs::remove_file(&path).map_err(|e| io_error(&path, e))?;
     sync_root(root)
+}
+
+fn prepare_init_home(root: &Path) -> Result<(), CliError> {
+    use std::os::unix::fs::DirBuilderExt as _;
+    let noncanonical = || {
+        CliError::user(
+            "invalid_home",
+            "run init-isolated requires the canonical logical home (no symlink aliases or '..')",
+        )
+    };
+    if root
+        .components()
+        .any(|c| c == std::path::Component::ParentDir)
+    {
+        return Err(noncanonical());
+    }
+    // Validate the existing prefix before creating or locking through it.
+    let mut missing = Vec::new();
+    let mut existing = root;
+    loop {
+        match existing.canonicalize() {
+            Ok(canonical) if canonical == existing => break,
+            Ok(_) => return Err(noncanonical()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                missing.push(existing);
+                existing = existing.parent().ok_or_else(noncanonical)?;
+            }
+            Err(e) => return Err(io_error(existing, e)),
+        }
+    }
+    // Persist each new directory entry before making the next one. On retry
+    // the existing prefix may include the last mkdir from a killed invocation.
+    if let Some(parent) = existing.parent() {
+        sync_root(parent)?;
+    }
+    for path in missing.into_iter().rev() {
+        match std::fs::DirBuilder::new().mode(0o700).create(path) {
+            Ok(()) => (),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => (),
+            Err(e) => return Err(io_error(path, e)),
+        }
+        if path.canonicalize().map_err(|e| io_error(path, e))? != path {
+            return Err(noncanonical());
+        }
+        sync_root(
+            path.parent()
+                .expect("missing path has an existing ancestor"),
+        )?;
+    }
+    Ok(())
+}
+
+/// Absence is the proof; do not replay, repair, probe PIDs or infer the
+/// origin of anything found. Only known empty scaffolding is harmless.
+fn prove_empty_legacy(dir: &Path, known_subdirs: &[&str]) -> Result<(), CliError> {
+    let needs_gate = |path: &Path| {
+        CliError::user(
+        "upgrade_empty_home_required",
+        format!("legacy record or unresolved writer evidence at {}; use the staged run upgrade-lock gate with the authenticated legacy predecessor", path.display()),
+    )
+    };
+    let entries = match dir.symlink_metadata() {
+        Ok(meta) if meta.is_dir() => std::fs::read_dir(dir).map_err(|e| io_error(dir, e))?,
+        Ok(_) => return Err(needs_gate(dir)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(io_error(dir, e)),
+    };
+    for entry in entries {
+        let entry = entry.map_err(|e| io_error(dir, e))?;
+        let path = entry.path();
+        if known_subdirs.iter().any(|name| entry.file_name() == *name) {
+            prove_empty_legacy(&path, &[])?;
+        } else {
+            return Err(needs_gate(&path));
+        }
+    }
+    Ok(())
+}
+
+fn prove_no_legacy_runs(root: &Path) -> Result<(), CliError> {
+    prove_empty_legacy(&taskfleet_core::runs_dir(root), &[])?;
+    prove_empty_legacy(&taskfleet_core::staging_dir(root), &["runs", "logs"])
+}
+
+/// Select the destination without launching an installer. A retry owns only
+/// its own inhibit marker, and can never repair a malformed published store.
+pub(super) fn init_isolated(
+    wait_secs: u64,
+    spec: &OutputSpec,
+    warnings: &[String],
+) -> Result<(), CliError> {
+    store::require_linux()?;
+    let root = crate::home::logical_root()?;
+    prepare_init_home(&root)?;
+    let _gate = acquire(&root, true, wait_secs)?;
+    if root.canonicalize().map_err(|e| io_error(&root, e))? != root {
+        return Err(CliError::user(
+            "invalid_home",
+            "logical home changed before admission",
+        ));
+    }
+    let active = store::load(&root)?;
+    let previous = read_inhibit(&root)?;
+    let recovered = previous == Some(Inhibition::InitIsolated);
+    if !recovered {
+        ensure_not_inhibited(&root)?;
+    }
+    let already_initialized = active.is_some() && !recovered;
+    let policy = if let Some(stores) = active {
+        if recovered && !stores.unqualified() {
+            return Err(CliError::system(
+                "upgrade_recovery_policy_mismatch",
+                "initialization marker does not match the selected retained writer policy",
+            ));
+        }
+        stores
+    } else {
+        prove_no_legacy_runs(&root)?;
+        prove_empty_legacy(&root.join("idempotency"), &["materializers"])?;
+        prove_empty_legacy(&upgrade_survey::abandoned_dir(&root), &[])?;
+        if !recovered {
+            write_durable_inhibit(&root, &INIT_INHIBIT)?;
+        }
+        let stores = Stores::empty_home(&root);
+        stores.provision()?;
+        stores
+    };
+    policy.verify_policy()?;
+    policy.sync_policy()?;
+    if !already_initialized {
+        clear_inhibit(&root, Inhibition::InitIsolated)?;
+    }
+    if spec.format == OutputFormat::Text {
+        println!("isolated schema 4 is active (formats/4/records)");
+        output::emit_text_warnings(warnings);
+        Ok(())
+    } else {
+        output::emit_envelope(
+            &serde_json::json!({
+                "already_initialized": already_initialized,
+                "recovered": recovered,
+                "state_transition": store::transition(Some(&policy)),
+            }),
+            spec,
+            warnings,
+        )
+    }
 }
 
 /// Operator inputs to [`upgrade`]; each override flag is a separate, explicit
@@ -402,10 +583,11 @@ struct CheckedStore<'a> {
 
 fn check_stores<'a>(
     root: &'a Path,
-    partitioned: bool,
+    policy: Option<&'a Stores>,
     active: Option<&'a Stores>,
     args: &UpgradeArgs,
 ) -> Result<Vec<CheckedStore<'a>>, CliError> {
+    let partitioned = policy.is_some();
     if partitioned
         && args
             .target_state_schema
@@ -416,7 +598,15 @@ fn check_stores<'a>(
             format!("partitioned gate requires a target native schema of {STATE_SCHEMA_VERSION}"),
         ));
     }
-    let roots = std::iter::once((root, partitioned.then_some(LEGACY_SCHEMA)))
+    let native_only = policy.is_some_and(Stores::unqualified);
+    if native_only {
+        // A same-policy activation can manage the native store without
+        // enrolling a legacy binary, but cannot take custody of legacy work.
+        prove_no_legacy_runs(root)?;
+    }
+    let roots = (!native_only)
+        .then_some((root, partitioned.then_some(LEGACY_SCHEMA)))
+        .into_iter()
         .chain(active.map(|stores| (stores.root(Owner::Native), Some(STATE_SCHEMA_VERSION))));
     let mut ids = BTreeSet::new();
     let mut checked = Vec::new();
@@ -488,24 +678,32 @@ pub(super) fn upgrade(
         .as_ref()
         .map(|(path, digest)| Stores::prepare(&root, path.clone(), digest.clone()))
         .transpose()?;
-    let continuation = active.or(prepared.as_ref());
+    let policy = prepared.as_ref().or(active);
     let mut launcher_digests = match previous_inhibit {
+        Some(Inhibition::InitIsolated) => {
+            return Err(CliError::user(
+                "upgrade_recovery_policy_mismatch",
+                "interrupted empty-home initialization; repeat run init-isolated",
+            ));
+        }
         Some(Inhibition::Partitioned(record)) => {
-            if !continuation.is_some_and(|stores| stores.continuation() == &record.continuation) {
-                return Err(CliError::system("upgrade_recovery_policy_mismatch", "recovery requires the original retained predecessor path and digest; repeat the first activation's predecessor flags if the policy was not published"));
+            if policy.map(Stores::continuation) != Some(record.continuation.as_ref()) {
+                return Err(CliError::system("upgrade_recovery_policy_mismatch", "recovery requires the original writer policy; repeat the first activation's predecessor flags if a retained writer was supplied but not published"));
             }
             record.launcher_sha256
         }
         _ => BTreeMap::new(),
     };
-    let mut surveys = check_stores(&root, continuation.is_some(), active, &args)?;
+    let mut surveys = check_stores(&root, policy, active, &args)?;
     let checked = surveys.iter().map(|s| s.survey.checked_runs).sum();
     let accepted_live_runs: Vec<_> = surveys
         .iter()
         .flat_map(|s| s.survey.live.iter().cloned())
         .collect();
-    if let Some(stores) = continuation {
-        stores.legacy_command()?;
+    if let Some(stores) = policy {
+        if !stores.unqualified() {
+            stores.legacy_command()?;
+        }
         let paths = accepted_live_runs
             .iter()
             .flat_map(|r| &r.executables)
@@ -535,13 +733,13 @@ pub(super) fn upgrade(
         .iter()
         .flat_map(|s| s.survey.waiting_residents.iter().cloned())
         .collect();
-    let inhibition = if let Some(stores) = continuation {
+    let inhibition = if let Some(stores) = policy {
         let record = PartitionInhibit {
             version: 1,
-            continuation: stores.continuation().clone(),
+            continuation: stores.continuation().cloned(),
             launcher_sha256: launcher_digests.clone(),
         };
-        inhibit_partitioned(&root, &record)?;
+        write_durable_inhibit(&root, &record)?;
         Inhibition::Partitioned(record)
     } else {
         if !recover {
@@ -581,7 +779,7 @@ pub(super) fn upgrade(
                 activation_program: &args.argv[0],
                 state_schema_version: STATE_SCHEMA_VERSION,
                 target_state_schema: args.target_state_schema,
-                state_transition: continuation.map(|_| store::transition()),
+                state_transition: policy.map(|_| store::transition(None)),
                 launcher_sha256: &launcher_digests,
                 accepted_live_runs: &accepted_live_runs,
                 abandoned_creations: &abandoned,
@@ -625,10 +823,13 @@ pub(super) fn upgrade(
             error.with_details(serde_json::Value::Object(details))
         }
     };
-    if let (None, Some(stores)) = (active, &prepared) {
-        stores
-            .provision()
-            .map_err(|e| fail(e, "provision_failed"))?;
+    if let Some(stores) = &prepared {
+        match active {
+            None => stores.provision(),
+            Some(prior) if prior.unqualified() => stores.enroll(),
+            Some(_) => Ok(()),
+        }
+        .map_err(|e| fail(e, "provision_failed"))?;
     }
     let program = &args.argv;
     let mut cmd = Command::new(&program[0]);
@@ -693,10 +894,16 @@ pub(super) fn upgrade(
             "failed",
         ));
     }
-    if let Some(stores) = continuation {
+    if let Some(stores) = policy {
         stores
             .verify_policy()
-            .and_then(|()| stores.legacy_command().map(|_| ()))
+            .and_then(|()| stores.sync_policy())
+            .and_then(|()| {
+                if !stores.unqualified() {
+                    stores.legacy_command()?;
+                }
+                Ok(())
+            })
             .map_err(|e| fail(e, "continuation_unavailable"))?;
         for (path, digest) in &launcher_digests {
             if launcher_digest(path).map_err(|e| fail(e, "continuation_unavailable"))? != *digest {
@@ -746,7 +953,7 @@ pub(super) fn upgrade(
         waiting_residents,
         receipt,
         predecessor_executables,
-        state_transition: continuation.map(|_| store::transition()),
+        state_transition: policy.map(|stores| store::transition(Some(stores))),
     };
     match spec.format {
         OutputFormat::Text => {

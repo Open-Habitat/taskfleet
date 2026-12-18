@@ -157,6 +157,14 @@ expression: value
         "has_subcommands": false
       },
       {
+        "command": "taskfleet run init-isolated",
+        "about": "Select isolated schema 4 for an empty logical home on Linux, without a legacy writer",
+        "aliases": [],
+        "hidden": false,
+        "deprecated": false,
+        "has_subcommands": false
+      },
+      {
         "command": "taskfleet run interrupt",
         "about": "Interrupt a resident worker's current round (ADR 0003): stop its process the way Esc stops your own turn, keeping worktree, branch, uncommitted changes, and native session. Records the round as interrupted first (`run wait` settles with `round_interrupted: true`), then signals the recorded worker only after re-verifying its start identity (Claude SIGINT, Pi SIGTERM; SIGTERM again on a repeat) and waits for its told exit. The next `run message` resumes the same session. A worker that already reported its round or exited is left alone. Example: taskfleet run interrupt proto-login --json",
         "aliases": [],

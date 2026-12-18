@@ -20,12 +20,55 @@ Keep activation synchronous; no detached installers or post-exit writes.
 
 ## Activating isolated schema 4 on Linux
 
-`version --json` exposes `data.state_transition`: contract version, activation
-policy (`isolated-4`), its new-run destination, writer for each store, and the
-qualified predecessor releases, layout and platforms. This describes what the
-staged binary **can activate**, not the selected home's current layout.
-`data.state_schema_version` is still the executable's native write schema;
-`data.supported_state_schemas` is read support, not write permission.
+`version --json` exposes `data.state_transition`: contract version, supported
+activation policy (`isolated-4`), its new-run destination, writer for each
+store, and the qualified predecessor releases, layout and platforms. These
+fields are capabilities. `data.state_transition.active_policy` instead describes
+this logical home's selected isolated policy, or is `null` before selection.
+Its `legacy_writer` is `unqualified` or `retained-predecessor` (enrolled, not
+necessarily reachable). `data.state_schema_version` is still the executable's
+native write schema; `data.supported_state_schemas` is read support, not write
+permission.
+
+### First install or empty home
+
+Run the authenticated router as the home owner with the canonical logical home:
+
+```sh
+TASKFLEET_HOME="$canonical_home" "$staged_router" run init-isolated --json
+```
+
+This mode is qualified on the platforms in
+`data.state_transition.empty_home_init_platforms` (Linux). It takes the same
+exclusive admission lock as `upgrade-lock`. An absent home is fine, but a
+legacy run, staging entry, key reservation or lease, archival evidence, or
+unrelated inhibit marker stops initialization. Inspect the evidence and use
+the staged gate for a legacy home; do not remove files to make it look empty.
+The command runs no activation program and needs no legacy executable. It
+publishes the new layout as one durable decision. On success, check
+`data.state_transition.active_policy` before selecting the router for the home.
+A `version` read reports the selected layout, not whether admission is still inhibited;
+use successful initialization, not the version read alone, to confirm readiness.
+
+Repeat the same command after interruption. It rechecks emptiness if the layout
+was not published, or finishes its own interrupted publication without changing
+the selected policy. `data.recovered` and `data.already_initialized`
+distinguish recovery from a repeat after success. An invalid layout in `formats/`
+blocks admission rather than falling back to `runs/`; do not clear its marker
+or repair it by rerunning the staged gate.
+
+A personal legacy binary started later may still create in `runs/`. The router
+keeps those runs visible (`run list` and `run show` warn about the unqualified
+writer) but refuses their mutations and keyed retries with
+`legacy_writer_unqualified`. Native creates still use `formats/4/records/`.
+Enroll an authenticated 0.28.x continuation using the staged gate below before
+managing legacy work through the router; enrollment does not move either store.
+With no legacy records or staging evidence, a later same-policy `upgrade-lock`
+can survey and activate the native store without enrolling any legacy writer.
+Recover it with the usual `--recover --confirm-quiescent`, still without
+predecessor flags.
+
+### Staged upgrade with a retained predecessor
 
 The pre-contract mapping is exact: authenticated 0.28.0 and 0.28.1 artifacts
 write schema 3 in `runs/` and use `.creating/` for staging. The released 0.29.0
@@ -49,7 +92,9 @@ TASKFLEET_HOME="$canonical_home" "$staged_router" run upgrade-lock --json \
 ```
 
 The gate checks the retained executable against the supplied digest and exact
-predecessor policy. The installer remains responsible for authenticating all
+predecessor policy. Use the same command to enroll a legacy writer after
+empty-home initialization; in that case the gate surveys both stores and
+updates only the legacy writer decision. The installer remains responsible for authenticating all
 artifacts, including any additional executable paths embedded in live
 launchers. The gate checks those paths for executable bytes before and after
 activation; it cannot protect an already-running callback if the activation

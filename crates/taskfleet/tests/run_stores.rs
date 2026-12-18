@@ -84,6 +84,217 @@ fn schema(path: &Path) -> Value {
     serde_json::from_slice::<Value>(&fs::read(path).unwrap()).unwrap()["schema_version"].clone()
 }
 
+#[cfg(target_os = "linux")]
+fn init(home: &Path) -> Command {
+    // Do not seed even a runtime stub: initialization also owns creating a
+    // previously nonexistent logical home.
+    let mut command = Command::new(NATIVE);
+    command
+        .env("TASKFLEET_HOME", home)
+        .args(["run", "init-isolated", "--json"]);
+    command
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn empty_home_initializes_once_and_creates_only_in_isolated_store() {
+    let dir = TestHome::new();
+    let home = dir
+        .path()
+        .canonicalize()
+        .unwrap()
+        .join("new-parent/new-home");
+    assert!(!home.exists());
+    let result = ok(init(&home).output().unwrap());
+    assert_eq!(result["already_initialized"], false);
+    assert_eq!(result["recovered"], false);
+    let active = &result["state_transition"]["active_policy"];
+    assert_eq!(active["policy"], "isolated-4");
+    assert_eq!(active["new_run_store"], "formats/4/records");
+    assert_eq!(active["legacy_writer"], "unqualified");
+    assert!(!home.join(STORE).join("continuation.json").exists());
+    assert!(!home.join(".worker-admission-inhibited").exists());
+
+    let created = ok(create(NATIVE, &home, "native").output().unwrap());
+    assert_eq!(
+        schema(
+            &home
+                .join(STORE)
+                .join("records")
+                .join(id(&created))
+                .join("manifest.json")
+        ),
+        4
+    );
+    assert!(!home.join("runs").exists());
+    let version = ok(cmd(NATIVE, &home).arg("version").output().unwrap());
+    assert_eq!(&version["state_transition"]["active_policy"], active);
+    let repeat = ok(init(&home).output().unwrap());
+    assert_eq!(repeat["already_initialized"], true);
+    assert_eq!(repeat["recovered"], false);
+    assert_eq!(&repeat["state_transition"]["active_policy"], active);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn empty_home_policy_supports_same_policy_upgrade_and_recovery_without_a_predecessor() {
+    let dir = TestHome::new();
+    let home = dir.path().canonicalize().unwrap();
+    ok(init(&home).output().unwrap());
+    ok(create(NATIVE, &home, "native").output().unwrap());
+    let upgrade = |recover: bool, program: &str| {
+        let mut cmd = cmd(NATIVE, &home);
+        cmd.args([
+            "run",
+            "upgrade-lock",
+            "--allow-live-runs",
+            "--target-state-schema",
+            "4",
+        ]);
+        if recover {
+            cmd.args(["--recover", "--confirm-quiescent"]);
+        }
+        cmd.args(["--", program]).output().unwrap()
+    };
+    error(upgrade(false, "/bin/false"), "upgrade_command_failed");
+    let marker = home.join(".worker-admission-inhibited");
+    let record = fs::read(&marker).unwrap();
+    let mut invalid: Value = serde_json::from_slice(&record).unwrap();
+    invalid.as_object_mut().unwrap().remove("continuation");
+    write_private_file(&marker, serde_json::to_vec(&invalid).unwrap());
+    error(upgrade(true, "/bin/true"), "upgrade_state_unverifiable");
+    write_private_file(&marker, record);
+    let recovered = ok(upgrade(true, "/bin/true"));
+    assert_eq!(recovered["recovered"], true);
+    assert_eq!(
+        recovered["state_transition"]["active_policy"]["legacy_writer"],
+        "unqualified"
+    );
+    assert_eq!(recovered["accepted_live_runs"].as_array().unwrap().len(), 1);
+    assert!(!marker.exists());
+    assert!(!home.join(STORE).join("continuation.json").exists());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn empty_home_initialization_refuses_legacy_records_and_unresolved_evidence() {
+    let dir = TestHome::new();
+    let root = dir.path().canonicalize().unwrap();
+    let legacy = root.join("legacy");
+    let run = ok(create(NATIVE, &legacy, "legacy").output().unwrap());
+    let path = legacy.join("runs").join(id(&run)).join("events.jsonl");
+    let events = fs::read(&path).unwrap();
+    let denied = init(&legacy).output().unwrap();
+    assert!(String::from_utf8_lossy(&denied.stderr).contains("staged run upgrade-lock"));
+    error(denied, "upgrade_empty_home_required");
+    assert_eq!(fs::read(path).unwrap(), events);
+    assert!(!legacy.join(STORE).exists());
+    assert!(!legacy.join(".worker-admission-inhibited").exists());
+
+    for (i, evidence) in [
+        ".creating/round-unknown.reported",
+        ".creating/runs/01arz3ndektsv4rrffq69g5fav/.lock",
+        "idempotency/reservation",
+        "idempotency/materializers/01arz3ndektsv4rrffq69g5fav.lease",
+        "abandoned-creations/unknown/abandoned.json",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let home = root.join(format!("evidence-{i}"));
+        let evidence = home.join(evidence);
+        fs::create_dir_all(evidence.parent().unwrap()).unwrap();
+        fs::write(&evidence, b"evidence").unwrap();
+        error(init(&home).output().unwrap(), "upgrade_empty_home_required");
+        assert_eq!(fs::read(evidence).unwrap(), b"evidence");
+        assert!(!home.join(STORE).exists());
+        assert!(!home.join(".worker-admission-inhibited").exists());
+    }
+
+    let home = root.join("locked");
+    fs::create_dir(&home).unwrap();
+    let alias = root.join("alias");
+    std::os::unix::fs::symlink(&home, &alias).unwrap();
+    error(init(&alias).output().unwrap(), "invalid_home");
+    assert_eq!(fs::read_dir(&home).unwrap().count(), 0);
+    let lock = taskfleet_core::RunLock::acquire(&home.join(".worker-admission.lock")).unwrap();
+    error(
+        init(&home).args(["--wait-secs", "0"]).output().unwrap(),
+        "admission_busy",
+    );
+    assert!(!home.join(STORE).exists());
+    drop(lock);
+    ok(init(&home).output().unwrap());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn empty_home_initialization_recovers_only_its_own_complete_policy() {
+    let dir = TestHome::new();
+    let home = dir.path().canonicalize().unwrap();
+    let marker = home.join(".worker-admission-inhibited");
+    // Crash before publication: the selected store doesn't exist. Neither
+    // create nor the external activation gate can clear this marker.
+    let pending = home.join(".formats-pending-fixture/4");
+    create_private_dir_all(&pending);
+    write_private_file(&marker, br#"{"init_isolated":1}"#);
+    error(
+        create(NATIVE, &home, "interrupted").output().unwrap(),
+        "upgrade_inhibited",
+    );
+    error(
+        cmd(NATIVE, &home)
+            .args([
+                "run",
+                "upgrade-lock",
+                "--recover",
+                "--confirm-quiescent",
+                "--",
+                "/bin/true",
+            ])
+            .output()
+            .unwrap(),
+        "upgrade_recovery_policy_mismatch",
+    );
+    let result = ok(init(&home).output().unwrap());
+    assert_eq!(result["recovered"], true);
+    assert!(!home.join("runs").exists());
+    assert!(!marker.exists());
+    assert!(pending.is_dir());
+
+    // Crash after rename: reuse exactly the policy that was published.
+    let policy = home.join(STORE).join("policy.json");
+    let original = fs::read(&policy).unwrap();
+    write_private_file(&marker, br#"{"init_isolated":1}"#);
+    let result = ok(init(&home).output().unwrap());
+    assert_eq!(result["recovered"], true);
+    assert_eq!(fs::read(&policy).unwrap(), original);
+    assert!(!marker.exists());
+
+    // Unrelated inhibition or partial publication is never self-healed.
+    write_private_file(&marker, b"");
+    error(init(&home).output().unwrap(), "upgrade_inhibited");
+    assert!(marker.exists());
+    write_private_file(&marker, br#"{"init_isolated":1}"#);
+    for corrupted in [
+        None,
+        Some(br#"{"legacy":"unqualified","unexpected":true}"#.as_slice()),
+    ] {
+        if let Some(bytes) = corrupted {
+            write_private_file(&policy, bytes);
+        } else {
+            fs::remove_file(&policy).unwrap();
+        }
+        error(init(&home).output().unwrap(), "run_store_unavailable");
+        error(
+            create(NATIVE, &home, "partial").output().unwrap(),
+            "run_store_unavailable",
+        );
+        assert!(marker.exists());
+        assert!(!home.join("runs").exists());
+    }
+}
+
 #[test]
 fn partitioned_commands_refuse_aliases_and_duplicate_owners() {
     let home = TestHome::new();
@@ -182,6 +393,90 @@ fn staged_gate(home: &Path, old: &Path) -> Command {
         .arg("--predecessor-sha256")
         .arg(format!("{:x}", Sha256::digest(fs::read(old).unwrap())));
     gate
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn later_predecessor_work_stays_separate_until_explicit_enrollment() {
+    let dir = TestHome::new();
+    let home = dir.path().canonicalize().unwrap();
+    let Some(old) = predecessor(&home) else {
+        return;
+    };
+    ok(init(&home).output().unwrap());
+    let isolated = ok(create(NATIVE, &home, "native").output().unwrap());
+    let legacy = ok(create(&old, &home, "legacy").output().unwrap());
+    let legacy_id = id(&legacy);
+    let legacy_path = home.join("runs").join(legacy_id);
+    assert_eq!(schema(&legacy_path.join("manifest.json")), 3);
+    let events = fs::read(legacy_path.join("events.jsonl")).unwrap();
+    let listed = cmd(NATIVE, &home).args(["run", "list"]).output().unwrap();
+    assert!(listed.status.success(), "{listed:?}");
+    let listed: Value = serde_json::from_slice(&listed.stdout).unwrap();
+    assert_eq!(listed["data"]["runs"].as_array().unwrap().len(), 2);
+    assert!(listed["warnings"].as_array().unwrap().iter().any(|w| {
+        w.as_str()
+            .is_some_and(|s| s.contains(legacy_id) && s.contains("unqualified"))
+    }));
+    error(
+        cmd(NATIVE, &home)
+            .args(["run", "cancel", legacy_id])
+            .output()
+            .unwrap(),
+        "legacy_writer_unqualified",
+    );
+    error(
+        create(NATIVE, &home, "legacy").output().unwrap(),
+        "legacy_writer_unqualified",
+    );
+    assert_eq!(fs::read(legacy_path.join("events.jsonl")).unwrap(), events);
+    assert!(!home.join(STORE).join("records").join(legacy_id).exists());
+    assert_eq!(
+        ok(init(&home).output().unwrap())["already_initialized"],
+        true
+    );
+    error(
+        cmd(NATIVE, &home)
+            .args(["run", "upgrade-lock", "--", "/bin/true"])
+            .output()
+            .unwrap(),
+        "upgrade_empty_home_required",
+    );
+    assert!(!home.join(".worker-admission-inhibited").exists());
+
+    let activation = ok(staged_gate(&home, &old)
+        .args([
+            "--allow-live-runs",
+            "--target-state-schema",
+            "4",
+            "--",
+            "/bin/true",
+        ])
+        .output()
+        .unwrap());
+    assert_eq!(
+        activation["state_transition"]["active_policy"]["legacy_writer"],
+        "retained-predecessor"
+    );
+    assert_eq!(
+        id(&ok(create(NATIVE, &home, "legacy").output().unwrap())),
+        legacy_id
+    );
+    ok(cmd(NATIVE, &home)
+        .args(["run", "cancel", legacy_id])
+        .output()
+        .unwrap());
+    assert_eq!(schema(&legacy_path.join("manifest.json")), 3);
+    assert_eq!(
+        schema(
+            &home
+                .join(STORE)
+                .join("records")
+                .join(id(&isolated))
+                .join("manifest.json")
+        ),
+        4
+    );
 }
 
 #[test]

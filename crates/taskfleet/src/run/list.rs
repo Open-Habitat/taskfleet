@@ -389,6 +389,7 @@ pub fn run(args: Args<'_>) -> Result<(), CliError> {
                 m.run_id
             ));
         }
+        crate::store::Stores::warn_unqualified(root, &paths.run_id, &mut output_warnings);
         out.push(summary.with_telemetry_counts(telemetry_counts, telemetry_warning.is_none()));
     }
 

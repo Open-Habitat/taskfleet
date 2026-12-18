@@ -1,5 +1,6 @@
 ---
 source: crates/taskfleet/tests/envelope_snapshots.rs
+assertion_line: 243
 expression: value
 ---
 {
@@ -114,6 +115,10 @@ expression: value
       "contract_version": 1,
       "policy": "isolated-4",
       "new_run_store": "formats/4/records",
+      "empty_home_init_platforms": [
+        "linux"
+      ],
+      "active_policy": null,
       "continuations": [
         {
           "records": "runs",

@@ -268,6 +268,12 @@ pub enum RunAction {
         #[arg(long, hide = true)]
         skip_materialize: bool,
     },
+    /// Select isolated schema 4 for an empty logical home on Linux, without a legacy writer.
+    InitIsolated {
+        /// Maximum seconds to wait for in-flight admissions (0–600).
+        #[arg(long, value_parser = clap::value_parser!(u64).range(0..=600), default_value_t = 10)]
+        wait_secs: u64,
+    },
     /// Exclude new worker admissions and run a trusted fleet activation only when quiescent.
     ///
     /// A named resident waiting between rounds does not block. A single-store
@@ -837,6 +843,9 @@ pub fn dispatch(action: RunAction, spec: &OutputSpec, warnings: &[String]) -> Re
             spec,
             warnings,
         }),
+        RunAction::InitIsolated { wait_secs } => {
+            admission::init_isolated(wait_secs, spec, warnings)
+        }
         RunAction::UpgradeLock {
             wait_secs,
             command_timeout_secs,

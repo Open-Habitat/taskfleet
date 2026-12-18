@@ -338,6 +338,7 @@ pub fn run(run_id: &str, spec: &OutputSpec, warnings: &[String]) -> Result<(), C
     // can enrich output but cannot become an input to those decisions.
     let (telemetry, telemetry_warning) = crate::run::telemetry::read_views(&paths, &manifest);
     let mut output_warnings = warnings.to_vec();
+    crate::store::Stores::warn_unqualified(&root, &paths.run_id, &mut output_warnings);
     if let Some(error) = telemetry_warning.as_deref() {
         output_warnings.push(format!(
             "telemetry unavailable for run {}: {error}; run status unchanged",

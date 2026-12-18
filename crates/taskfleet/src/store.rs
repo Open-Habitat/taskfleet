@@ -32,6 +32,8 @@ pub(crate) struct Transition {
     contract_version: u32,
     policy: &'static str,
     new_run_store: &'static str,
+    empty_home_init_platforms: &'static [&'static str],
+    active_policy: Option<ActivePolicy>,
     continuations: [ContinuationPolicy; 2],
     qualified_predecessors: &'static [&'static str],
     qualified_predecessor_layout: &'static str,
@@ -45,11 +47,43 @@ struct ContinuationPolicy {
     writer: &'static str,
 }
 
-pub(crate) const fn transition() -> Transition {
+#[derive(Debug, Serialize)]
+struct ActivePolicy {
+    policy: &'static str,
+    new_run_store: &'static str,
+    legacy_writer: &'static str,
+}
+
+const POLICY: &str = "isolated-4";
+const RECORDS: &str = "formats/4/records";
+const QUALIFIED_PLATFORMS: &[&str] = &["linux"];
+const CONTINUATION_FILE: &str = "continuation.json";
+const POLICY_FILE: &str = "policy.json";
+
+// A fresh home has a positive policy decision, not a missing or placeholder
+// continuation. Enrollment atomically replaces this decision only after proof.
+#[derive(Deserialize, Serialize)]
+#[serde(tag = "legacy", rename_all = "snake_case", deny_unknown_fields)]
+enum HomePolicy {
+    Unqualified {},
+    Enrolled { continuation: Continuation },
+}
+
+pub(crate) fn transition(active: Option<&Stores>) -> Transition {
     Transition {
         contract_version: 1,
-        policy: "isolated-4",
-        new_run_store: "formats/4/records",
+        policy: POLICY,
+        new_run_store: RECORDS,
+        empty_home_init_platforms: QUALIFIED_PLATFORMS,
+        active_policy: active.map(|stores| ActivePolicy {
+            policy: POLICY,
+            new_run_store: RECORDS,
+            legacy_writer: if stores.unqualified() {
+                "unqualified"
+            } else {
+                "retained-predecessor"
+            },
+        }),
         continuations: [
             ContinuationPolicy {
                 records: "runs",
@@ -57,21 +91,21 @@ pub(crate) const fn transition() -> Transition {
                 writer: "retained-predecessor",
             },
             ContinuationPolicy {
-                records: "formats/4/records",
+                records: RECORDS,
                 write_schema: taskfleet_core::STATE_SCHEMA_VERSION,
                 writer: "native",
             },
         ],
         qualified_predecessors: LEGACY_VERSIONS,
         qualified_predecessor_layout: "unpartitioned-3",
-        qualified_platforms: &["linux"],
+        qualified_platforms: QUALIFIED_PLATFORMS,
     }
 }
 
 pub(crate) struct Stores {
     home: PathBuf,
     native: PathBuf,
-    continuation: Continuation,
+    continuation: Option<Continuation>,
 }
 
 static STORES: OnceLock<Stores> = OnceLock::new();
@@ -95,7 +129,7 @@ pub(crate) fn initialize(home: &Path) -> Result<Option<&'static Stores>, CliErro
     }
 }
 
-fn load(home: &Path) -> Result<Option<Stores>, CliError> {
+pub(crate) fn load(home: &Path) -> Result<Option<Stores>, CliError> {
     let formats = home.join("formats");
     let native = home.join(FORMAT_FOUR);
     // Reserve the partition namespace even when selected as an explicit home.
@@ -131,29 +165,24 @@ fn load(home: &Path) -> Result<Option<Stores>, CliError> {
     ] {
         directory(&path, private)?;
     }
-    let policy = native.join("continuation.json");
-    let file = std::fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(&policy)
-        .map_err(|e| invalid(format!("open {}: {e}", policy.display())))?;
-    let meta = file.metadata().map_err(invalid)?;
-    if !meta.is_file()
-        || meta.uid() != unsafe { libc::geteuid() }
-        || meta.mode() & 0o7777 != 0o600
-        || meta.nlink() != 1
-        || meta.len() > 8192
-    {
-        return Err(invalid(format!(
-            "invalid continuation record {}",
-            policy.display()
-        )));
-    }
-    let continuation: Continuation = serde_json::from_reader(file).map_err(invalid)?;
-    if !continuation.legacy_writer.is_absolute()
-        || continuation.sha256.len() != 64
-        || !continuation.sha256.bytes().all(|b| b.is_ascii_hexdigit())
-    {
+    let decision = read_policy::<HomePolicy>(&native.join(POLICY_FILE))?;
+    let retained = read_policy::<Continuation>(&native.join(CONTINUATION_FILE))?;
+    let continuation = match (decision, retained) {
+        (Some(HomePolicy::Unqualified {}), None) => None,
+        (Some(HomePolicy::Enrolled { continuation }), None) | (None, Some(continuation)) => {
+            Some(continuation)
+        }
+        _ => {
+            return Err(invalid(
+                "isolated store must have exactly one valid policy record",
+            ))
+        }
+    };
+    if continuation.as_ref().is_some_and(|c| {
+        !c.legacy_writer.is_absolute()
+            || c.sha256.len() != 64
+            || !c.sha256.bytes().all(|b| b.is_ascii_hexdigit())
+    }) {
         return Err(invalid("invalid continuation writer path or digest"));
     }
     Ok(Some(Stores {
@@ -161,6 +190,30 @@ fn load(home: &Path) -> Result<Option<Stores>, CliError> {
         native,
         continuation,
     }))
+}
+
+fn read_policy<T: serde::de::DeserializeOwned>(path: &Path) -> Result<Option<T>, CliError> {
+    let file = match std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+    {
+        Ok(file) => file,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(invalid(format!("open {}: {e}", path.display()))),
+    };
+    let meta = file.metadata().map_err(invalid)?;
+    if !meta.is_file()
+        || meta.uid() != unsafe { libc::geteuid() }
+        || meta.mode() & 0o7777 != 0o600
+        || meta.nlink() != 1
+        || meta.len() > 8192
+    {
+        return Err(invalid(format!("invalid policy record {}", path.display())));
+    }
+    serde_json::from_reader(file)
+        .map(Some)
+        .map_err(|e| invalid(format!("invalid policy record {}: {e}", path.display())))
 }
 
 fn validate_legacy_layout(home: &Path) -> Result<(), CliError> {
@@ -175,20 +228,22 @@ fn validate_legacy_layout(home: &Path) -> Result<(), CliError> {
     Ok(())
 }
 
+pub(crate) fn require_linux() -> Result<(), CliError> {
+    if !cfg!(target_os = "linux") {
+        return Err(CliError::user(
+            "unsupported_upgrade_platform",
+            "isolated schema-4 activation is qualified on Linux only",
+        ));
+    }
+    Ok(())
+}
+
 impl Stores {
     /// Validate the installer-authenticated predecessor before surveying or
     /// provisioning. The object can be used without binding this process to
     /// the new store (the latter does not exist until `provision`).
     pub(crate) fn prepare(home: &Path, writer: PathBuf, sha256: String) -> Result<Self, CliError> {
-        if !transition()
-            .qualified_platforms
-            .contains(&std::env::consts::OS)
-        {
-            return Err(CliError::user(
-                "unsupported_upgrade_platform",
-                "isolated schema-4 activation is qualified on Linux only",
-            ));
-        }
+        require_linux()?;
         if home.canonicalize().map_err(invalid)? != home {
             return Err(invalid("partitioned home must use its canonical path"));
         }
@@ -205,12 +260,15 @@ impl Stores {
         let stores = Self {
             home: home.to_owned(),
             native: home.join(FORMAT_FOUR),
-            continuation: Continuation {
+            continuation: Some(Continuation {
                 legacy_writer: writer,
                 sha256: sha256.to_ascii_lowercase(),
-            },
+            }),
         };
-        if active().is_some_and(|active| active.continuation != stores.continuation) {
+        if active()
+            .filter(|active| !active.unqualified())
+            .is_some_and(|active| active.continuation != stores.continuation)
+        {
             return Err(invalid(
                 "transition predecessor differs from the committed continuation record",
             ));
@@ -233,8 +291,35 @@ impl Stores {
         Ok(stores)
     }
 
-    pub(crate) fn continuation(&self) -> &Continuation {
-        &self.continuation
+    pub(crate) fn empty_home(home: &Path) -> Self {
+        Self {
+            home: home.to_owned(),
+            native: home.join(FORMAT_FOUR),
+            continuation: None,
+        }
+    }
+
+    pub(crate) fn continuation(&self) -> Option<&Continuation> {
+        self.continuation.as_ref()
+    }
+
+    pub(crate) fn unqualified(&self) -> bool {
+        self.continuation.is_none()
+    }
+
+    pub(crate) fn warn_unqualified(root: &Path, run_id: &RunId, warnings: &mut Vec<String>) {
+        if active().is_some_and(|s| s.unqualified() && s.home == root) {
+            warnings.push(format!(
+                "legacy run {run_id} has an unqualified writer; enroll it via the staged run upgrade-lock gate before managing this run",
+            ));
+        }
+    }
+
+    pub(crate) fn legacy_unqualified() -> CliError {
+        CliError::user(
+            "legacy_writer_unqualified",
+            "no qualified writer for runs/; enroll the authenticated legacy writer with run upgrade-lock --legacy-predecessor <path> --predecessor-sha256 <digest>",
+        )
     }
 
     pub(crate) fn verify_policy(&self) -> Result<(), CliError> {
@@ -259,27 +344,51 @@ impl Stores {
             .mode(0o700)
             .create(&native)
             .map_err(invalid)?;
-        let mut policy = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(native.join("continuation.json"))
-            .map_err(invalid)?;
-        serde_json::to_writer(&mut policy, &self.continuation).map_err(invalid)?;
-        policy.sync_all().map_err(invalid)?;
-        for path in [&native, temp.path()] {
-            std::fs::File::open(path)
-                .and_then(|d| d.sync_all())
-                .map_err(invalid)?;
+        match &self.continuation {
+            Some(continuation) => write_policy(&native.join(CONTINUATION_FILE), continuation)?,
+            None => write_policy(&native.join(POLICY_FILE), &HomePolicy::Unqualified {})?,
         }
+        sync_dir(temp.path())?;
         std::fs::rename(temp.path(), self.home.join("formats")).map_err(invalid)?;
-        std::fs::File::open(&self.home)
-            .and_then(|d| d.sync_all())
-            .map_err(invalid)
+        sync_dir(&self.home)
+    }
+
+    /// The staged gate has accepted both stores and durably recorded the
+    /// authenticated continuation. Change only the legacy routing decision.
+    pub(crate) fn enroll(&self) -> Result<(), CliError> {
+        let continuation = self.continuation.clone().expect("prepared continuation");
+        write_policy(
+            &self.native.join(POLICY_FILE),
+            &HomePolicy::Enrolled { continuation },
+        )
+    }
+
+    pub(crate) fn sync_policy(&self) -> Result<(), CliError> {
+        sync_dir(&self.native)?;
+        sync_dir(&self.home)
     }
 }
 
-fn directory(path: &Path, private: bool) -> Result<bool, CliError> {
+fn sync_dir(path: &Path) -> Result<(), CliError> {
+    std::fs::File::open(path)
+        .and_then(|dir| dir.sync_all())
+        .map_err(invalid)
+}
+
+fn write_policy(path: &Path, record: &impl Serialize) -> Result<(), CliError> {
+    let parent = path.parent().expect("store policy has a parent");
+    let mut temp = tempfile::Builder::new()
+        .prefix(".policy-pending-")
+        .permissions(std::fs::Permissions::from_mode(0o600))
+        .tempfile_in(parent)
+        .map_err(invalid)?;
+    serde_json::to_writer(&mut temp, record).map_err(invalid)?;
+    temp.as_file().sync_all().map_err(invalid)?;
+    temp.persist(path).map_err(|e| invalid(e.error))?;
+    sync_dir(parent)
+}
+
+pub(crate) fn directory(path: &Path, private: bool) -> Result<bool, CliError> {
     match std::fs::symlink_metadata(path) {
         Ok(m)
             if m.is_dir()
@@ -411,7 +520,8 @@ impl Stores {
     }
 
     pub(crate) fn legacy_command(&self) -> Result<Command, CliError> {
-        let writer = &self.continuation.legacy_writer;
+        let continuation = self.continuation().ok_or_else(Self::legacy_unqualified)?;
+        let writer = &continuation.legacy_writer;
         let e = |detail: &str| {
             CliError::system(
                 "legacy_writer_unavailable",
@@ -422,7 +532,7 @@ impl Stores {
             )
         };
         let digest = executable_digest(writer).map_err(|err| e(&err.to_string()))?;
-        if digest != self.continuation.sha256 {
+        if digest != continuation.sha256 {
             return Err(e("digest does not match the admission record"));
         }
         let mut command = Command::new(writer);
@@ -466,7 +576,7 @@ pub(crate) fn roots(default: &Path) -> Vec<&Path> {
 /// unpartitioned layout before a concurrent activation obtained the lock.
 /// Never admit that stale choice after activation releases the lock.
 pub(crate) fn check_admission_binding(home: &Path) -> Result<(), CliError> {
-    if active().is_some() != directory(&home.join("formats"), true)? {
+    if active().map(Stores::continuation) != load(home)?.as_ref().map(Stores::continuation) {
         return Err(CliError::user(
             "run_store_changed",
             "run store changed before admission; retry the same command",

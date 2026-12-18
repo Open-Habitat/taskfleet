@@ -10,6 +10,7 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ### Added
 
 - On Linux, installers can activate isolated schema-4 storage from 0.28.0 or 0.28.1 without migrating runs. The staged admission gate checks and retains the legacy writer before changing the selector. Existing and late legacy runs stay in their original store; new runs from the router use a separate store.
+- On Linux, `taskfleet run init-isolated` lets an installer select isolated schema-4 storage for an empty home without shipping a legacy executable. Legacy runs created later stay visible, but the router refuses to manage them until an authenticated predecessor is enrolled.
 <!-- oss-changelog:unreleased-end -->
 
 ## [0.29.0] - 2026-12-17
