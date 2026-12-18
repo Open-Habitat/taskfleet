@@ -310,7 +310,9 @@ pub fn maybe_fire_round_reported(
             return false;
         }
     }
-    let mut command = std::process::Command::new("sh");
+    let Some(mut command) = hook_command() else {
+        return false;
+    };
     command
         .arg("-c")
         .arg(cmd)
@@ -353,6 +355,34 @@ pub fn maybe_fire_round_reported(
     true
 }
 
+fn hook_command() -> Option<std::process::Command> {
+    let mut command = std::process::Command::new("sh");
+    if let Some(stores) = crate::store::active() {
+        let root = stores.root(crate::store::Owner::Native);
+        let result = crate::self_exec::executable()
+            .map_err(|e| e.to_string())
+            .and_then(|exe| crate::run::spawn::bound_cli_dir(root, &exe).map_err(|e| e.message))
+            .and_then(|bin| {
+                let inherited = std::env::var_os("PATH").unwrap_or_default();
+                std::env::join_paths(std::iter::once(bin).chain(std::env::split_paths(&inherited)))
+                    .map_err(|e| e.to_string())
+            });
+        match result {
+            Ok(path) => {
+                command.env("PATH", path).env(
+                    crate::home::HOME_ENV,
+                    stores.root(crate::store::Owner::Legacy),
+                );
+            }
+            Err(error) => {
+                warn!(target: "taskfleet::supervise", %error, "cannot bind notify hook to run writer; hook not started");
+                return None;
+            }
+        }
+    }
+    Some(command)
+}
+
 fn spawn_awaiting_hook(
     cmd: &str,
     run_id: &str,
@@ -361,7 +391,9 @@ fn spawn_awaiting_hook(
     kind: &str,
     title: &str,
 ) -> bool {
-    let mut command = std::process::Command::new("sh");
+    let Some(mut command) = hook_command() else {
+        return false;
+    };
     command
         .arg("-c")
         .arg(cmd)
@@ -407,7 +439,9 @@ fn spawn_awaiting_hook(
 /// be closed out from under a still-running detached hook (→ `EBADF`/`SIGPIPE`
 /// mid-write), and a hook that wants output routes it itself (`>> file 2>&1`).
 fn spawn_hook(cmd: &str, run_id: &str, status: &str, summary: &str, kind: &str, title: &str) {
-    let mut command = std::process::Command::new("sh");
+    let Some(mut command) = hook_command() else {
+        return;
+    };
     command
         .arg("-c")
         .arg(cmd)

@@ -223,6 +223,7 @@ pub fn detached_supervise_command(
         cmd.arg("supervise")
             .arg(run_id)
             .current_dir(run_working_dir(log_path)?)
+            .env(crate::home::HOME_ENV, crate::home::logical_root()?)
             // A detached daemon must not keep the launching terminal's stdin: an
             // inherited TTY fd 0 can deliver SIGTTIN or let a stray read consume
             // terminal input. setsid drops the controlling-terminal relationship

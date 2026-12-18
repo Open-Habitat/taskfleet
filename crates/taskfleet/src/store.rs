@@ -237,10 +237,16 @@ impl Stores {
     /// at this path, not replace the path with a new selector or symlink.
     pub(crate) fn legacy_exec(&self) -> CliError {
         match self.legacy_command() {
-            Ok(mut command) => invalid(format!(
-                "exec legacy writer: {}",
-                command.args(std::env::args_os().skip(1)).exec()
-            )),
+            Ok(mut command) => {
+                crate::cli::flush_logs();
+                CliError::system(
+                    "legacy_writer_unavailable",
+                    format!(
+                        "exec legacy writer: {}",
+                        command.args(std::env::args_os().skip(1)).exec()
+                    ),
+                )
+            }
             Err(error) => error,
         }
     }

@@ -1,6 +1,6 @@
 //! The release gate exercises the router in disposable homes. The two
 //! predecessor tests additionally run the actual 0.28.1 executable when
-//! TASKFLEET_TEST_PREDECESSOR names a retained, release-verified artifact.
+//! `TASKFLEET_TEST_PREDECESSOR` names the predecessor release artifact.
 mod common;
 
 use std::fs;
@@ -56,7 +56,7 @@ fn install_policy(home: &Path, old: Option<&Path>) {
     );
     write_private_file(
         &root.join("continuation.json"),
-        &serde_json::to_vec(&json!({"legacy_writer": writer, "sha256": sha256})).unwrap(),
+        serde_json::to_vec(&json!({"legacy_writer": writer, "sha256": sha256})).unwrap(),
     );
 }
 
