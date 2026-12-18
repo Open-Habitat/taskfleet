@@ -29,7 +29,8 @@
 //! binary swap (mapped image; it execs no Taskfleet executable while the
 //! resident waits) but would then adjudicate the next round, started by the
 //! new CLI, with the old reducer. The single-store gate stops it (SIGTERM,
-//! graceful); the partitioned gate keeps the continuation writer. Both hold
+//! graceful); a partitioned gate does the same for its native residents and
+//! leaves legacy ones to their retained continuation writer. Both hold
 //! the resident operation lock from survey through activation; `run message`
 //! holds admission SH, so a round cannot start meanwhile. Published residents'
 //! staging control files are not unfinished creation state.
@@ -402,7 +403,9 @@ fn survey_runs(
                         let supervisor = facts.record.clone().filter(|(pid, start)| {
                             crate::supervise::pid_file::pid_live_with_identity(*pid, start)
                         });
-                        let executables = if store_schema.is_some() && supervisor.is_some() {
+                        let executables = if store_schema == Some(crate::store::LEGACY_SCHEMA)
+                            && supervisor.is_some()
+                        {
                             launcher_executables(&entry.path())?
                         } else {
                             BTreeSet::new()
@@ -711,10 +714,11 @@ fn probe_staging(
     }
     let paths = RunPaths::new(dir, id.to_string())
         .map_err(|e| unverifiable(format!("invalid staging run {id}: {e}")))?;
-    if let (Some(expected), Some(manifest)) =
-        (store_schema, read_manifest_opt(&paths).map_err(from_core)?)
-    {
-        check_store_schema(Some(expected), manifest.schema_version, dir)?;
+    if store_schema.is_some() {
+        let manifest = read_manifest_opt(&paths).map_err(from_core)?;
+        if let Some(manifest) = manifest {
+            check_store_schema(store_schema, manifest.schema_version, dir)?;
+        }
     }
     let pid_path = paths.supervisor_pid();
     if evidence_entry(&pid_path, |kind| kind.is_file())? {

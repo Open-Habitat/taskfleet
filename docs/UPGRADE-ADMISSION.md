@@ -58,7 +58,8 @@ history is readable) and, when already provisioned, the isolated store with
 schema 4 rules. Neither live nor waiting runs cross writer families:
 `--allow-live-runs --target-state-schema 4` explicitly accepts live runs only
 at their **own** store's write schema, not by accepting schema 3 as the new
-native target. Waiting supervisors keep their owning executables. The gate
+native target. Waiting legacy supervisors keep their owning executables;
+native waiting supervisors stop and restart on their next round. The gate
 refuses duplicate ownership, incompatible projections, and undecidable
 staging before running activation. It publishes the private continuation
 record under the inhibit marker, before invoking the selector change. There
@@ -81,7 +82,10 @@ but blocks legacy mutation and further staged activation. Do not point
 Treat a failed activation as inhibited, not rolled back. Recover with the
 staged router and the same authenticated plan (repeat the predecessor flags
 for an interrupted first activation). Restore missing or changed executable
-paths to the original authenticated bytes; do not remove the policy or marker.
+paths to the original authenticated bytes; recovery checks the digests
+recorded before activation, not fresh baselines. Do not remove the policy or
+marker. The partitioned marker deliberately refuses recovery by a 0.28.x
+binary, which cannot survey the isolated store.
 Verified unchanged or compatible same-policy replacements do not require a
 new format transition. To roll back the feature after provisioning, retain a
 compatible router, its continuation executable, and every live launcher;

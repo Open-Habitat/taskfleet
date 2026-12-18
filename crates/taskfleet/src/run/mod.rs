@@ -271,8 +271,9 @@ pub enum RunAction {
     /// Exclude new worker admissions and run a trusted fleet activation only when quiescent.
     ///
     /// A named resident waiting between rounds does not block. A single-store
-    /// gate stops its supervisor; an isolated-store gate retains its writer.
-    /// Neither changes the worktree or the native session.
+    /// gate stops its supervisor. A partitioned gate stops native waiting
+    /// supervisors and leaves legacy ones to their retained writer. Neither
+    /// changes the worktree or the native session.
     UpgradeLock {
         /// Maximum seconds to wait for in-flight creations (0–600).
         #[arg(long, value_parser = clap::value_parser!(u64).range(0..=600), default_value_t = 10)]

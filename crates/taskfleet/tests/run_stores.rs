@@ -372,6 +372,23 @@ fn predecessor_staging_requires_proof_and_failed_activation_recovers_in_place() 
         "upgrade_command_failed",
     );
     assert!(marker.is_file() && home.join(STORE).is_dir() && !staged.exists());
+    let old_activation = home.join("old-gate-ran");
+    error(
+        cmd(&old, &home)
+            .args([
+                "run",
+                "upgrade-lock",
+                "--recover",
+                "--confirm-quiescent",
+                "--",
+                "/usr/bin/touch",
+            ])
+            .arg(&old_activation)
+            .output()
+            .unwrap(),
+        "upgrade_state_unverifiable",
+    );
+    assert!(marker.is_file() && !old_activation.exists());
     let archived = home.join("abandoned-creations").join(run);
     assert_eq!(fs::read(archived.join("run/events.jsonl")).unwrap(), events);
     assert_eq!(schema(&archived.join("run/manifest.json")), 3);
@@ -472,6 +489,30 @@ fn activation_stays_inhibited_when_a_live_launcher_loses_its_writer() {
         create(&old, &home, "before-recovery").output().unwrap(),
         "upgrade_inhibited",
     );
+    let recover = || {
+        let mut recovery = staged_gate(&home, &old);
+        recovery.args([
+            "--recover",
+            "--confirm-quiescent",
+            "--allow-live-runs",
+            "--target-state-schema",
+            "4",
+            "--",
+        ]);
+        recovery
+    };
+    error(
+        recover().arg("/bin/true").output().unwrap(),
+        "upgrade_predecessor_unavailable",
+    );
+    assert!(home.join(".worker-admission-inhibited").is_file());
+    ok(recover()
+        .arg("/bin/cp")
+        .arg(&old)
+        .arg(&launcher_writer)
+        .output()
+        .unwrap());
+    assert!(!home.join(".worker-admission-inhibited").exists());
 }
 
 #[test]

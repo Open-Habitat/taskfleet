@@ -17,9 +17,9 @@ use taskfleet_core::{RunId, RunPaths, FORMAT_FOUR};
 use crate::error::CliError;
 use crate::run::{parse_run_id, RunSelector};
 
-#[derive(Deserialize, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(deny_unknown_fields)]
-struct Continuation {
+pub(crate) struct Continuation {
     legacy_writer: PathBuf,
     sha256: String,
 }
@@ -167,8 +167,8 @@ fn validate_legacy_layout(home: &Path) -> Result<(), CliError> {
     let staging = taskfleet_core::staging_dir(home);
     for path in [
         taskfleet_core::runs_dir(home),
+        staging.clone(),
         taskfleet_core::runs_dir(&staging),
-        staging,
     ] {
         directory(&path, false)?;
     }
@@ -231,6 +231,10 @@ impl Stores {
             return Err(CliError::user("unsupported_upgrade_predecessor", format!("expected a qualified 0.28.x predecessor with write schema {LEGACY_SCHEMA}; got {}", version["version"])));
         }
         Ok(stores)
+    }
+
+    pub(crate) fn continuation(&self) -> &Continuation {
+        &self.continuation
     }
 
     pub(crate) fn verify_policy(&self) -> Result<(), CliError> {

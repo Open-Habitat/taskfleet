@@ -8455,7 +8455,7 @@ expression: value
           {
             "command": "taskfleet run upgrade-lock",
             "about": "Exclude new worker admissions and run a trusted fleet activation only when quiescent",
-            "long_about": "Exclude new worker admissions and run a trusted fleet activation only when quiescent.\n\nA named resident waiting between rounds does not block. A single-store gate stops its supervisor; an isolated-store gate retains its writer. Neither changes the worktree or the native session.",
+            "long_about": "Exclude new worker admissions and run a trusted fleet activation only when quiescent.\n\nA named resident waiting between rounds does not block. A single-store gate stops its supervisor. A partitioned gate stops native waiting supervisors and leaves legacy ones to their retained writer. Neither changes the worktree or the native session.",
             "aliases": [],
             "hidden": false,
             "deprecated": false,

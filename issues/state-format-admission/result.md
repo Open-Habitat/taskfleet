@@ -1,6 +1,6 @@
 # Result: staged admission for isolated schema 4
 
-A Linux installer can activate the isolated schema-4 policy with the staged router and an authenticated, retained 0.28.0 or 0.28.1 executable. The gate locks the logical home, surveys each existing store against its own writer, then publishes the private continuation record under durable inhibition before changing the selector. No run is converted or copied. Old binaries still create in `runs/` after activation; the router creates in `formats/4/records/` and routes old mutations to the verified retained writer. A failed activation leaves both the layout decision and the inhibit marker intact for reconciliation.
+A Linux installer can activate the isolated schema-4 policy with the staged router and an authenticated, retained 0.28.0 or 0.28.1 executable. The gate locks the logical home, surveys each existing store against its own writer, then publishes the private continuation record under durable inhibition before changing the selector. No run is converted or copied. Old binaries still create in `runs/` after activation; the router creates in `formats/4/records/` and routes old mutations to the verified retained writer. A failed activation leaves both the layout decision and the inhibit marker intact for reconciliation. The partition marker binds the original continuation and launcher digests. It still inhibits 0.28.x but refuses that binary's recovery command, since that command cannot see the isolated store.
 
 ## Unfinished creation
 

@@ -16,7 +16,7 @@ use std::process::Command;
 use std::time::{Duration, Instant};
 
 use fs4::{FileExt, TryLockError};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use taskfleet_core::STATE_SCHEMA_VERSION;
 
 use crate::error::CliError;
@@ -124,12 +124,58 @@ fn inhibit(root: &Path) -> Result<(), CliError> {
     sync_root(root)
 }
 
-fn clear_inhibit(root: &Path) -> Result<(), CliError> {
+/// The two 0.28 gates still honor a nonempty marker but cannot recover it.
+/// Preserve the writer decision and launch paths across attempts so recovery
+/// cannot bless replacement bytes by taking a new baseline.
+#[derive(Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+struct PartitionInhibit {
+    version: u32,
+    continuation: store::Continuation,
+    launcher_sha256: BTreeMap<String, String>,
+}
+
+#[derive(Eq, PartialEq)]
+enum Inhibition {
+    Legacy,
+    Partitioned(PartitionInhibit),
+}
+
+fn read_inhibit(root: &Path) -> Result<Option<Inhibition>, CliError> {
+    use std::os::unix::fs::OpenOptionsExt as _;
     let path = root.join(INHIBIT);
-    // Only remove our own regular file. A replaced marker is never authority
-    // to admit workers, even after a successful activation.
-    let meta = path.symlink_metadata().map_err(|e| io_error(&path, e))?;
-    if !meta.file_type().is_file() || meta.len() != 0 {
+    let invalid = || {
+        CliError::system(
+            "upgrade_state_unverifiable",
+            format!("invalid inhibit marker at {}", path.display()),
+        )
+    };
+    let file = match OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(&path)
+    {
+        Ok(file) => file,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(_) => return Err(invalid()),
+    };
+    let meta = file.metadata().map_err(|_| invalid())?;
+    if !meta.is_file() {
+        return Err(invalid());
+    }
+    if meta.len() == 0 {
+        return Ok(Some(Inhibition::Legacy));
+    }
+    let record: PartitionInhibit = serde_json::from_reader(file).map_err(|_| invalid())?;
+    if record.version != 1 {
+        return Err(invalid());
+    }
+    Ok(Some(Inhibition::Partitioned(record)))
+}
+
+fn clear_inhibit(root: &Path, expected: Inhibition) -> Result<(), CliError> {
+    let path = root.join(INHIBIT);
+    if read_inhibit(root)? != Some(expected) {
         return Err(CliError::system(
             "upgrade_state_unverifiable",
             format!(
@@ -399,35 +445,20 @@ pub(super) fn upgrade(
     let gate = acquire(&root, true, args.wait_secs)?;
     crate::store::check_admission_binding(&root)?;
     let recover = args.recover;
-    if recover {
+    let previous_inhibit = if recover {
         if !args.confirm_quiescent {
             return Err(CliError::system("upgrade_recovery_unconfirmed", "recovery requires --confirm-quiescent after verifying all previous activation writers have stopped"));
         }
-        if root
-            .join(INHIBIT)
-            .symlink_metadata()
-            .is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
-        {
-            return Err(CliError::system(
+        Some(read_inhibit(&root)?.ok_or_else(|| {
+            CliError::system(
                 "upgrade_recovery_unneeded",
                 "no inhibited upgrade to recover",
-            ));
-        }
-        // A malformed or symlink marker still blocks admission; do not run
-        // arbitrary code or clear it until its provenance is inspected.
-        let marker = root.join(INHIBIT);
-        let meta = marker
-            .symlink_metadata()
-            .map_err(|e| io_error(&marker, e))?;
-        if !meta.file_type().is_file() || meta.len() != 0 {
-            return Err(CliError::system(
-                "upgrade_state_unverifiable",
-                format!("invalid inhibit marker at {}", marker.display()),
-            ));
-        }
+            )
+        })?)
     } else {
         ensure_not_inhibited(&root)?;
-    }
+        None
+    };
     let active = store::active();
     if let Some(stores) = active {
         stores.verify_policy()?;
@@ -438,13 +469,21 @@ pub(super) fn upgrade(
         .map(|(path, digest)| Stores::prepare(&root, path.clone(), digest.clone()))
         .transpose()?;
     let continuation = active.or(prepared.as_ref());
+    let mut launcher_digests = match previous_inhibit {
+        Some(Inhibition::Partitioned(record)) => {
+            if !continuation.is_some_and(|stores| stores.continuation() == &record.continuation) {
+                return Err(CliError::system("upgrade_recovery_policy_mismatch", "recovery requires the original retained predecessor path and digest; repeat the first activation's predecessor flags if the policy was not published"));
+            }
+            record.launcher_sha256
+        }
+        _ => BTreeMap::new(),
+    };
     let mut surveys = check_stores(&root, continuation.is_some(), active, &args)?;
     let checked = surveys.iter().map(|s| s.survey.checked_runs).sum();
     let accepted_live_runs: Vec<_> = surveys
         .iter()
         .flat_map(|s| s.survey.live.iter().cloned())
         .collect();
-    let mut launcher_digests = BTreeMap::new();
     if let Some(stores) = continuation {
         stores.legacy_command()?;
         let paths = accepted_live_runs
@@ -457,23 +496,41 @@ pub(super) fn upgrade(
                     .flat_map(|r| &r.executables)
             }));
         for path in paths.collect::<BTreeSet<_>>() {
-            launcher_digests.insert(path.clone(), launcher_digest(path)?);
+            if !launcher_digests.contains_key(path) {
+                launcher_digests.insert(path.clone(), launcher_digest(path)?);
+            }
         }
-        // Their continuation writer is retained, so waiting supervisors do
-        // not need to be stopped merely because the selector changes.
-    } else {
-        upgrade_survey::stop_waiting_supervisors(
-            &mut surveys[0].survey.waiting_residents,
-            args.wait_secs,
-        )?;
+    }
+    for store in &mut surveys {
+        // The legacy continuation is not being replaced. The native writer
+        // may change, so restart its waiting supervisors on their next round.
+        if store.schema != Some(LEGACY_SCHEMA) {
+            upgrade_survey::stop_waiting_supervisors(
+                &mut store.survey.waiting_residents,
+                args.wait_secs,
+            )?;
+        }
     }
     let waiting_residents: Vec<_> = surveys
         .iter()
         .flat_map(|s| s.survey.waiting_residents.iter().cloned())
         .collect();
-    if !recover {
-        inhibit(&root)?;
-    }
+    let inhibition = if let Some(stores) = continuation {
+        let record = PartitionInhibit {
+            version: 1,
+            continuation: stores.continuation().clone(),
+            launcher_sha256: launcher_digests.clone(),
+        };
+        taskfleet_core::atomic::write_json_atomic(&root.join(INHIBIT), &record)
+            .map_err(from_core)?;
+        sync_root(&root)?;
+        Inhibition::Partitioned(record)
+    } else {
+        if !recover {
+            inhibit(&root)?;
+        }
+        Inhibition::Legacy
+    };
     // Admission is now excluded (marker or prior marker plus EX). Move the
     // proven-abandoned creations aside and record every override before the
     // activation can change the installation.
@@ -629,7 +686,7 @@ pub(super) fn upgrade(
             }
         }
     }
-    clear_inhibit(&root).map_err(|e| fail(e, "marker_unclearable"))?;
+    clear_inhibit(&root, inhibition).map_err(|e| fail(e, "marker_unclearable"))?;
     let mut warnings = warnings.to_vec();
     if overridden && receipt_for("completed").is_err() {
         warnings.push(format!(
