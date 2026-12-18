@@ -3,6 +3,7 @@
 mod common;
 
 use std::fs;
+use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
@@ -372,6 +373,10 @@ fn predecessor_staging_requires_proof_and_failed_activation_recovers_in_place() 
         "upgrade_command_failed",
     );
     assert!(marker.is_file() && home.join(STORE).is_dir() && !staged.exists());
+    assert_eq!(
+        fs::metadata(&marker).unwrap().permissions().mode() & 0o7777,
+        0o600
+    );
     let old_activation = home.join("old-gate-ran");
     error(
         cmd(&old, &home)

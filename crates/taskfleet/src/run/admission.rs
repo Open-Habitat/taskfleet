@@ -135,6 +135,20 @@ struct PartitionInhibit {
     launcher_sha256: BTreeMap<String, String>,
 }
 
+fn inhibit_partitioned(root: &Path, record: &PartitionInhibit) -> Result<(), CliError> {
+    use std::os::unix::fs::PermissionsExt as _;
+    let path = root.join(INHIBIT);
+    let mut temp = tempfile::Builder::new()
+        .prefix(".worker-admission-pending-")
+        .permissions(std::fs::Permissions::from_mode(0o600))
+        .tempfile_in(root)
+        .map_err(|e| io_error(&path, e))?;
+    serde_json::to_writer(&mut temp, record).map_err(|e| io_error(&path, io::Error::other(e)))?;
+    temp.as_file().sync_all().map_err(|e| io_error(&path, e))?;
+    temp.persist(&path).map_err(|e| io_error(&path, e.error))?;
+    sync_root(root)
+}
+
 #[derive(Eq, PartialEq)]
 enum Inhibition {
     Legacy,
@@ -142,7 +156,7 @@ enum Inhibition {
 }
 
 fn read_inhibit(root: &Path) -> Result<Option<Inhibition>, CliError> {
-    use std::os::unix::fs::OpenOptionsExt as _;
+    use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
     let path = root.join(INHIBIT);
     let invalid = || {
         CliError::system(
@@ -165,6 +179,12 @@ fn read_inhibit(root: &Path) -> Result<Option<Inhibition>, CliError> {
     }
     if meta.len() == 0 {
         return Ok(Some(Inhibition::Legacy));
+    }
+    if meta.uid() != unsafe { libc::geteuid() }
+        || meta.mode() & 0o7777 != 0o600
+        || meta.nlink() != 1
+    {
+        return Err(invalid());
     }
     let record: PartitionInhibit = serde_json::from_reader(file).map_err(|_| invalid())?;
     if record.version != 1 {
@@ -521,9 +541,7 @@ pub(super) fn upgrade(
             continuation: stores.continuation().clone(),
             launcher_sha256: launcher_digests.clone(),
         };
-        taskfleet_core::atomic::write_json_atomic(&root.join(INHIBIT), &record)
-            .map_err(from_core)?;
-        sync_root(&root)?;
+        inhibit_partitioned(&root, &record)?;
         Inhibition::Partitioned(record)
     } else {
         if !recover {
