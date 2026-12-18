@@ -217,17 +217,28 @@ const FORMAT_FOUR_STAGE: &str = "formats/4/.stage";
 
 /// Published or staging run collection, according to its physical root.
 pub fn runs_dir(root: &Path) -> PathBuf {
-    let isolated = root.ends_with(FORMAT_FOUR) || root.ends_with(FORMAT_FOUR_STAGE);
-    root.join(if isolated { "records" } else { "runs" })
+    root.join(if isolated_layout(root) {
+        "records"
+    } else {
+        "runs"
+    })
+}
+
+fn isolated_layout(root: &Path) -> bool {
+    root.ends_with(FORMAT_FOUR) || root.ends_with(FORMAT_FOUR_STAGE)
+}
+
+pub(crate) fn staging_basename(root: &Path) -> &'static str {
+    if isolated_layout(root) {
+        ".stage"
+    } else {
+        ".creating"
+    }
 }
 
 /// Unpublished runs and attempt-bound control files for this physical root.
 pub fn staging_dir(root: &Path) -> PathBuf {
-    root.join(if root.ends_with(FORMAT_FOUR) {
-        ".stage"
-    } else {
-        ".creating"
-    })
+    root.join(staging_basename(root))
 }
 
 #[cfg(test)]
