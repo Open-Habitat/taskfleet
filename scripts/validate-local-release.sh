@@ -82,6 +82,9 @@ chmod 0400 "$test_tmp/.creating"
 run env TMPDIR="$test_tmp" TASKFLEET_PI_TRUST_DEFAULT=no-approve \
   INSTA_UPDATE=no INSTA_FORCE_PASS=0 \
   cargo test --locked --release -p taskfleet --test envelope_snapshots
+if [[ -z "${TASKFLEET_TEST_PREDECESSOR:-}" ]]; then
+  echo "note: cross-version store checks require TASKFLEET_TEST_PREDECESSOR pointing to the 0.28.1 binary; not exercised in this run"
+fi
 run env TMPDIR="$test_tmp" cargo nextest run --locked --release --workspace
 [[ -f "$test_tmp/.creating" && ! -L "$test_tmp/.creating" && ! -s "$test_tmp/.creating" ]] || {
   echo "a test replaced the shared \$TMPDIR/.creating tripwire; give it a private state root" >&2

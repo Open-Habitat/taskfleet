@@ -534,7 +534,13 @@ fn route_command(command: &Command, bound_worker: bool) -> Result<(), CliError> 
     }
     if let Some(arg) = selector {
         owner = if write {
-            stores.exact(&crate::run::parse_run_id(arg)?)?
+            let id = crate::run::parse_run_id(arg).map_err(|error| {
+                error.with_expected(serde_json::json!({
+                    "selector": "full_run_id",
+                    "lookup": "taskfleet run show <name-or-prefix> --json"
+                }))
+            })?;
+            stores.exact(&id)?
         } else {
             stores.selector(arg, names)?.0
         };

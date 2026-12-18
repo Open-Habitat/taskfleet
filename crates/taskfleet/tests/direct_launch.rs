@@ -343,7 +343,15 @@ fn isolated_launch_and_cleanup_use_the_bound_store() {
     );
     let output = success(
         f.create("partitioned")
-            .args(["--worker-launch", "direct", "--harness", "pi", "--headless"])
+            .args([
+                "--worker-launch",
+                "direct",
+                "--harness",
+                "pi",
+                "--headless",
+                "--notify",
+                "taskfleet version --json > \"$TASKFLEET_HOME/notified\"",
+            ])
             .output()
             .unwrap(),
     );
@@ -369,7 +377,28 @@ fn isolated_launch_and_cleanup_use_the_bound_store() {
         f.run(&["run", "show", id, "--json"])["data"]["manifest"]["run_id"],
         id
     );
+    let bin = store.join("bin");
+    let saved_bin = store.join("bin-saved");
+    std::fs::rename(&bin, &saved_bin).unwrap();
+    std::fs::write(&bin, "temporarily unavailable").unwrap();
     f.run(&["run", "cancel", id, "--json"]);
+    wait_until("notify reports its unavailable CLI binding", || {
+        std::fs::read_to_string(f.root.path().join("logs/taskfleet.log.jsonl"))
+            .is_ok_and(|text| text.contains("cannot bind notify hook to run writer"))
+    });
+    assert!(!std::fs::read_to_string(run.join("events.jsonl"))
+        .unwrap()
+        .contains("run.notified"));
+    std::fs::remove_file(&bin).unwrap();
+    std::fs::rename(saved_bin, bin).unwrap();
+    wait_until("notify retries using the pinned CLI", || {
+        std::fs::read(f.root.path().join("notified"))
+            .is_ok_and(|bytes| serde_json::from_slice::<Value>(&bytes).is_ok())
+    });
+    assert_eq!(
+        read(f.root.path().join("notified"))["data"]["state_schema_version"],
+        4
+    );
     wait_until("isolated control cleanup", || {
         !store
             .join(".stage")

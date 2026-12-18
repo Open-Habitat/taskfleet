@@ -140,7 +140,9 @@ pub fn maybe_fire(
     }
 
     // Fire FIRST, record SECOND (at-least-once ordering).
-    spawn_hook(cmd, run_id, status_str, &summary, kind, &title);
+    if !spawn_hook(cmd, run_id, status_str, &summary, kind, &title) {
+        return false;
+    }
     if let Err(e) = append_and_apply_unlocked(
         &lock,
         paths,
@@ -438,9 +440,16 @@ fn spawn_awaiting_hook(
 /// itself. Stdout/stderr go to `/dev/null`: the supervisor's own stderr fd can
 /// be closed out from under a still-running detached hook (→ `EBADF`/`SIGPIPE`
 /// mid-write), and a hook that wants output routes it itself (`>> file 2>&1`).
-fn spawn_hook(cmd: &str, run_id: &str, status: &str, summary: &str, kind: &str, title: &str) {
+fn spawn_hook(
+    cmd: &str,
+    run_id: &str,
+    status: &str,
+    summary: &str,
+    kind: &str,
+    title: &str,
+) -> bool {
     let Some(mut command) = hook_command() else {
-        return;
+        return false;
     };
     command
         .arg("-c")
@@ -467,25 +476,23 @@ fn spawn_hook(cmd: &str, run_id: &str, status: &str, summary: &str, kind: &str, 
                 status = %status,
                 "fired run completion notify hook"
             );
+            true
         }
         Err(e) => {
-            // The marker is already durably recorded, so we will NOT retry —
-            // at-most-once holds. Surface the spawn failure loudly.
             warn!(
                 target: "taskfleet::supervise",
                 run_id = %run_id,
                 error = %e,
-                "run completion notify hook failed to spawn (not retried; marker already recorded)"
+                "run completion notify hook failed to spawn; will retry"
             );
+            false
         }
     }
 }
 
 /// Sanitize a string for use as a process environment value: drop NUL bytes
-/// (which `Command::env` rejects — a NUL in an agent-authored summary would
-/// otherwise fail `spawn` *after* the durable marker, silently dropping the
-/// notification) and bound the length so an oversized value can't trip
-/// `E2BIG`. Truncation is on a char boundary with an ellipsis marker.
+/// (`Command::env` otherwise fails to spawn) and bound the length so an
+/// oversized value can't trip `E2BIG`. Truncation is on a char boundary with an ellipsis marker.
 fn env_safe(s: &str, max_chars: usize) -> String {
     let filtered: String = s.chars().filter(|&c| c != '\0').collect();
     if filtered.chars().count() > max_chars {

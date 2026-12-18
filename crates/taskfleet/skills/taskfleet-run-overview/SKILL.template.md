@@ -212,7 +212,7 @@ each has a different remedy:
   seen, with `silent_secs`, worker pid, and a `resume_hint`. Look first with
   `run attach <run-id>`; if it is hung, steer it with
   `run message <run-id> <text>`, end a resident's round with
-  `run interrupt <name>`, or lay it to rest with `run cancel` (unmerged work is
+  `run interrupt <run-id>`, or lay it to rest with `run cancel` (unmerged work is
   preserved). It only informs: nothing is killed or failed, it clears by itself
   as soon as the transcript is written again, it never appears beside the
   shapes above, `startup_blocked`, or `turn_error`, and Claude workers have no
@@ -352,8 +352,8 @@ never trips `--fail-on-error`; answer it (or escalate it) and wait again. An
 escalated or expired question does not settle the wait. A named resident run also settles, at once, when its worker
 reports a round: `round_reported: true` and the round summary in
 `resident.last_round`. That is not an error and never trips
-`--fail-on-error`; land the round (`run land <name>`) and send the next
-message (`run message <name>`), or finish it with `run merge`. A round the
+`--fail-on-error`; land the round (`run land <run-id>`) and send the next
+message (`run message <run-id>`), or finish it with `run merge`. A round the
 parent stopped with `run interrupt` settles the same way with
 `round_interrupted: true` as well (`resident.last_round.interrupted`): the
 worker did not finish it, so send the next message before landing. A settled run can therefore still be `pending` or `running`; that
