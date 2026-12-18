@@ -18,24 +18,78 @@ its parent exits. The lock is not process-tree containment. A nonzero exit
 also leaves admission inhibited, even if the installation looks unchanged.
 Keep activation synchronous; no detached installers or post-exit writes.
 
-## Partitioned run stores (not yet qualified for activation)
+## Activating isolated schema 4 on Linux
 
-The 0.29.x router understands a partitioned home, but this implementation does
-not provision one or change an installation's deployment policy. Do not use
-this build as a shared-home upgrade from 0.28.x. An already-partitioned home
-refuses the single-store `upgrade-lock`: surveying just one side cannot
-qualify an install or a rollback. A malformed or partially provisioned
-partition never falls back to writing schema 4 under `runs/`.
+`version --json` exposes `data.state_transition`: contract version, activation
+policy (`isolated-4`), its new-run destination, writer for each store, and the
+qualified predecessor releases, layout and platforms. This describes what the
+staged binary **can activate**, not the selected home's current layout.
+`data.state_schema_version` is still the executable's native write schema;
+`data.supported_state_schemas` is read support, not write permission.
 
-The public home stays the same. Legacy records remain in `runs/`; isolated
-schema-4 records live in `formats/4/records/`. Read clients must use the CLI
-rather than glob a physical directory. `run list` and `run wait` combine the
-stores; routed controls use full run IDs. If a legacy writer is unavailable,
-reads are still possible, but legacy mutations refuse instead of replaying
-with the schema-4 reducer. The admission step must authenticate and retain
-the original executables; path selection on its own is not upgrade admission.
+The pre-contract mapping is exact: authenticated 0.28.0 and 0.28.1 artifacts
+write schema 3 in `runs/` and use `.creating/` for staging. The released 0.29.0
+also uses those paths but writes schema 4; do not install it as an intermediate
+or let it use the same home as 0.28.x. Do not infer the origin from the newest
+file, from PATH, or from the version string of unauthenticated bytes. Unknown
+origins, mixed writers, and platforms not listed in the contract are not
+qualified for this transition. Existing unpartitioned schema-4 installations
+keep their single-store policy.
 
-## Residents waiting between rounds
+For the first activation the installer must authenticate both artifacts and
+bind the plan to their absolute versioned paths and digests before touching
+the selector. Run the **staged successor**, as the home owner, with the
+canonical logical home and the original predecessor executable kept at its
+canonical absolute path:
+
+```sh
+TASKFLEET_HOME="$canonical_home" "$staged_router" run upgrade-lock --json \
+  --legacy-predecessor "$retained_predecessor" --predecessor-sha256 "$verified_sha256" \
+  -- "$synchronous_activation" [args...]
+```
+
+The gate checks the retained executable against the supplied digest and exact
+predecessor policy. The installer remains responsible for authenticating all
+artifacts, including any additional executable paths embedded in live
+launchers. The gate checks those paths for executable bytes before and after
+activation; it cannot protect an already-running callback if the activation
+program replaces those bytes even temporarily. It surveys legacy runs with schema 3 rules (settled 1–3
+history is readable) and, when already provisioned, the isolated store with
+schema 4 rules. Neither live nor waiting runs cross writer families:
+`--allow-live-runs --target-state-schema 4` explicitly accepts live runs only
+at their **own** store's write schema, not by accepting schema 3 as the new
+native target. Waiting supervisors keep their owning executables. The gate
+refuses duplicate ownership, incompatible projections, and undecidable
+staging before running activation. It publishes the private continuation
+record under the inhibit marker, before invoking the selector change. There
+is no run migration, replay to a new format, or move of legacy data to the
+isolated store. The existing single-store flags and checks are unchanged
+when there is no partition or partition request.
+
+Pin all client invocations to the verified router, even if a personal CLI is
+earlier on PATH. Do not select the successor for this home before the staged
+gate commits the layout. Replace fixed-path reads with `run list`, `run show`,
+`run wait` and `event tail`; use full IDs for routed controls. The predecessor
+may still start and create under `runs/`; it cannot see isolated records in
+`formats/4/records/`, and a fresh router invocation still sees both. Keep all
+launcher paths at their original authenticated bytes; in particular, the
+retained predecessor is required as long as legacy can be used, even if the
+store is momentarily empty. A missing retained writer does not hide history,
+but blocks legacy mutation and further staged activation. Do not point
+`TASKFLEET_HOME` at a physical store or symlink stores together.
+
+Treat a failed activation as inhibited, not rolled back. Recover with the
+staged router and the same authenticated plan (repeat the predecessor flags
+for an interrupted first activation). Restore missing or changed executable
+paths to the original authenticated bytes; do not remove the policy or marker.
+Verified unchanged or compatible same-policy replacements do not require a
+new format transition. To roll back the feature after provisioning, retain a
+compatible router, its continuation executable, and every live launcher;
+select the terminal/Workmux launch policy for new workers if necessary. A
+0.28.x-only bundle cannot manage isolated runs. Do not move them to `runs/`
+or use the old single-store gate to authorize rollback.
+
+## Residents waiting between rounds in a single-store upgrade
 
 A named resident (`run create --resident`) whose worker has reported its round
 with `node round-report` and exited (`round_state: waiting` or `dormant` on
@@ -87,6 +141,10 @@ an operator accept exactly one kind of non-quiescence each. New admissions stay
 excluded throughout in every case: the gate is held exclusively and the
 inhibit marker is persisted before anything is moved or activated. A refused
 override changes nothing, not even the marker.
+
+For a partitioned home, the gate applies the overrides below per physical
+store as described above; receipts and inhibition remain in the logical
+home. Native staged creations archive under `formats/4/abandoned/<id>/`.
 
 **`--allow-live-runs --target-state-schema <N>`** activates while runs are live,
 awaiting input, or mid-merge. Their supervisors and workers keep running the

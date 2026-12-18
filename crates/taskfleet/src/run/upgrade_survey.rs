@@ -16,8 +16,9 @@
 //! will read what the new CLI writes. That format is versioned by
 //! [`taskfleet_core::STATE_SCHEMA_VERSION`], so the rule is: live runs are
 //! accepted only when the operator declares the target release's state
-//! schema, it equals this binary's, and every manifest and node of every
-//! accepted run is written at that schema. Anything else refuses with
+//! schema and it equals this binary's. Each accepted manifest and node must
+//! match its continuation writer: schema 3 for retained legacy, otherwise
+//! the native schema. Anything else refuses with
 //! `upgrade_state_schema_incompatible`, flag or not. A run whose supervisor
 //! pid record is unreadable cannot be classified and still refuses.
 //!
@@ -27,21 +28,20 @@
 //! live run here. Its only process is its supervisor, which would survive the
 //! binary swap (mapped image; it execs no Taskfleet executable while the
 //! resident waits) but would then adjudicate the next round, started by the
-//! new CLI, with the old reducer. So the gate stops it (SIGTERM, graceful)
-//! after every refusal is ruled out and before the inhibit marker, holding the
-//! resident operation lock from the survey until the activation ends; `run
-//! message`'s resume holds admission SH, so no round can start meanwhile, and
-//! restarts a supervisor from the new release. Its `.creating` control files
-//! belong to a published run and are never creation state.
+//! new CLI, with the old reducer. The single-store gate stops it (SIGTERM,
+//! graceful); the partitioned gate keeps the continuation writer. Both hold
+//! the resident operation lock from survey through activation; `run message`
+//! holds admission SH, so a round cannot start meanwhile. Published residents'
+//! staging control files are not unfinished creation state.
 //!
 //! **Stale creations (`--abandon-stale-creations`).** An unpublished
-//! `.creating/runs/<id>` counts as abandoned only when nothing that could still
+//! staging record counts as abandoned only when nothing that could still
 //! write it is alive: admission EX (no creator), its staging `.lock` free, its
 //! keyed materializer lease (if any) released, no live recorded supervisor,
 //! agent or handshake pid, and no Pi message socket that still accepts
 //! connections. Any probe that cannot decide refuses. An abandoned creation is
-//! renamed, not deleted, to `<root>/abandoned-creations/<id>/` together with
-//! its `.creating` control files (`message-<id>*`, `round-<id>-*`) and an
+//! renamed, not deleted, into its own store's archive together with
+//! its staging control files (`message-<id>*`, `round-<id>-*`) and an
 //! `abandoned.json` record. A control file whose run is published is that
 //! run's, never a creation: a live run refuses through the run survey, and a
 //! terminal run's leftovers are inert.
@@ -58,6 +58,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{File, OpenOptions};
 use std::io;
+use std::os::unix::fs::FileTypeExt as _;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -68,10 +69,19 @@ use taskfleet_core::{read_manifest_opt, read_node_opt, NodeId, RunId, RunLock, R
 use crate::error::CliError;
 use crate::run::from_core;
 use crate::run::resident::ResidentLock;
+use crate::supervise::pid_file::{classify_pid_record, PidRecord};
 use crate::supervise::watchdog::RecordedStart;
 
 /// Directory under the state root that receives abandoned creations.
-pub(super) const ABANDONED_DIR: &str = "abandoned-creations";
+const ABANDONED_DIR: &str = "abandoned-creations";
+
+pub(super) fn abandoned_dir(root: &Path) -> PathBuf {
+    root.join(if crate::store::isolated(root) {
+        "abandoned"
+    } else {
+        ABANDONED_DIR
+    })
+}
 
 /// Directory under the state root that receives override receipts.
 pub(super) const RECEIPT_DIR: &str = "upgrade-receipts";
@@ -84,6 +94,7 @@ const SUPERVISOR_STOP_SECS: u64 = 30;
 /// What the exclusive survey found.
 pub(super) struct Survey {
     pub checked_runs: usize,
+    pub published: BTreeSet<String>,
     /// Published runs that a live upgrade would run alongside.
     pub live: Vec<LiveRun>,
     /// Resident runs between rounds, which never block an upgrade.
@@ -130,6 +141,8 @@ pub(super) struct WaitingResident {
     #[serde(skip)]
     pub supervisor: Option<(u32, RecordedStart)>,
     #[serde(skip)]
+    pub executables: BTreeSet<String>,
+    #[serde(skip)]
     pub paths: RunPaths,
 }
 
@@ -162,13 +175,18 @@ fn control_file_run_id(name: &str) -> Option<String> {
     crate::run::control_files::run_of(name).map(str::to_owned)
 }
 
-pub(super) fn survey(root: &Path, wait_secs: u64) -> Result<Survey, CliError> {
+pub(super) fn survey(
+    root: &Path,
+    wait_secs: u64,
+    store_schema: Option<u32>,
+) -> Result<Survey, CliError> {
     let deadline = Instant::now() + Duration::from_secs(wait_secs);
     let (checked_runs, live, waiting_residents, resident_locks, unverifiable_runs, published) =
-        survey_runs(root, deadline)?;
+        survey_runs(root, deadline, store_schema)?;
     let creations = survey_staging(root, &published)?;
     Ok(Survey {
         checked_runs,
+        published,
         live,
         waiting_residents,
         _resident_locks: resident_locks,
@@ -285,8 +303,11 @@ fn read_run(paths: &RunPaths, id: &str, deadline: Instant) -> Result<RunFacts, C
                     .and_then(taskfleet_core::ResidentState::open_round)
                     .is_some_and(|round| round.attempt == node.retry_attempts));
     let pid_path = paths.supervisor_pid();
-    let record = crate::supervise::pid_file::read_pid_record(&pid_path);
-    let pid_file_exists = pid_path.exists();
+    let (pid_file_exists, record) = match classify_pid_record(&pid_path) {
+        PidRecord::Absent => (false, None),
+        PidRecord::Unreadable => (true, None),
+        PidRecord::Present { pid, start } => (true, Some((pid, start))),
+    };
     drop(lock);
     Ok(RunFacts {
         terminal,
@@ -299,8 +320,25 @@ fn read_run(paths: &RunPaths, id: &str, deadline: Instant) -> Result<RunFacts, C
     })
 }
 
-fn survey_runs(root: &Path, deadline: Instant) -> Result<RunSurvey, CliError> {
-    let runs = root.join("runs");
+fn check_store_schema(expected: Option<u32>, actual: u32, dir: &Path) -> Result<(), CliError> {
+    if expected.is_some_and(|expected| {
+        if expected == crate::store::LEGACY_SCHEMA {
+            actual > expected
+        } else {
+            actual != expected
+        }
+    }) {
+        return Err(CliError::system("upgrade_state_schema_incompatible", format!("schema {actual} does not belong to the store at {}; reconcile the origin before upgrading", dir.display())));
+    }
+    Ok(())
+}
+
+fn survey_runs(
+    root: &Path,
+    deadline: Instant,
+    store_schema: Option<u32>,
+) -> Result<RunSurvey, CliError> {
+    let runs = taskfleet_core::runs_dir(root);
     let entries = match std::fs::read_dir(&runs) {
         Ok(entries) => entries,
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
@@ -338,6 +376,9 @@ fn survey_runs(root: &Path, deadline: Instant) -> Result<RunSurvey, CliError> {
             .map_err(|e| unverifiable(format!("invalid run entry {id}: {e}")))?;
         published.insert(id.clone());
         let mut facts = read_run(&paths, &id, deadline)?;
+        for schema in &facts.state_schemas {
+            check_store_schema(store_schema, *schema, &entry.path())?;
+        }
         checked += 1;
         if facts.pid_file_exists && facts.record.is_none() {
             unverifiable_runs.push(id);
@@ -361,12 +402,18 @@ fn survey_runs(root: &Path, deadline: Instant) -> Result<RunSurvey, CliError> {
                         let supervisor = facts.record.clone().filter(|(pid, start)| {
                             crate::supervise::pid_file::pid_live_with_identity(*pid, start)
                         });
+                        let executables = if store_schema.is_some() && supervisor.is_some() {
+                            launcher_executables(&entry.path())?
+                        } else {
+                            BTreeSet::new()
+                        };
                         waiting.push(WaitingResident {
                             run_id: id,
                             state_schemas: facts.state_schemas,
                             supervisor_pid: supervisor.as_ref().map(|(pid, _)| *pid),
                             supervisor_stopped: false,
                             supervisor,
+                            executables,
                             paths,
                         });
                         resident_locks.push(lock);
@@ -543,7 +590,9 @@ fn survey_staging(
     root: &Path,
     published: &BTreeSet<String>,
 ) -> Result<BTreeMap<String, Creation>, CliError> {
-    let staging = root.join(".creating");
+    let staging = taskfleet_core::staging_dir(root);
+    let runs = taskfleet_core::runs_dir(&staging);
+    let collection = runs.file_name().expect("collection basename");
     let entries = match std::fs::read_dir(&staging) {
         Ok(entries) => entries,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(BTreeMap::new()),
@@ -566,12 +615,12 @@ fn survey_staging(
         };
         match name.as_str() {
             // The private Pi session store outlives publication by design.
-            "pi-sessions" => {}
+            "pi-sessions" if file_type.is_dir() => {}
             // ensure_root(.creating) makes an empty logs/ directory.
             "logs"
                 if file_type.is_dir()
                     && std::fs::read_dir(&path).is_ok_and(|mut d| d.next().is_none()) => {}
-            "runs" if file_type.is_dir() => {
+            _ if name.as_str() == collection && file_type.is_dir() => {
                 for run in std::fs::read_dir(&path).map_err(|e| io_error(&path, e))? {
                     let run = run.map_err(|e| io_error(&path, e))?;
                     let run_path = run.path();
@@ -605,14 +654,37 @@ fn survey_staging(
 fn creation_live(id: &str, why: String) -> CliError {
     CliError::system(
         "upgrade_creation_live",
-        format!("creation {id} is not provably abandoned: {why}; admission was not changed"),
+        format!("creation {id} is not provably abandoned: {why}"),
     )
     .with_details(serde_json::json!({ "creation_ids": [id] }))
 }
 
+fn evidence_entry(
+    path: &Path,
+    valid: impl FnOnce(std::fs::FileType) -> bool,
+) -> Result<bool, CliError> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if valid(meta.file_type()) => Ok(true),
+        Ok(_) => Err(unverifiable(format!(
+            "unexpected evidence entry {}",
+            path.display()
+        ))),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(unverifiable(format!(
+            "inspect evidence {}: {e}",
+            path.display()
+        ))),
+    }
+}
+
 /// Probe everything recorded inside one staging tree that could still write
 /// it: its run lock, supervisor pid, recorded agents, and handshaked workers.
-fn probe_staging(dir: &Path, id: &str, evidence: &mut Vec<String>) -> Result<(), CliError> {
+fn probe_staging(
+    dir: &Path,
+    id: &str,
+    evidence: &mut Vec<String>,
+    store_schema: Option<u32>,
+) -> Result<(), CliError> {
     let meta = dir.symlink_metadata().map_err(|e| io_error(dir, e))?;
     if !meta.is_dir() {
         return Err(unverifiable(format!(
@@ -621,7 +693,7 @@ fn probe_staging(dir: &Path, id: &str, evidence: &mut Vec<String>) -> Result<(),
         )));
     }
     let lock = dir.join(".lock");
-    if lock.symlink_metadata().is_ok() {
+    if evidence_entry(&lock, |kind| kind.is_file())? {
         let mut opts = OpenOptions::new();
         opts.read(true).write(true);
         taskfleet_core::nofollow(&mut opts);
@@ -639,8 +711,13 @@ fn probe_staging(dir: &Path, id: &str, evidence: &mut Vec<String>) -> Result<(),
     }
     let paths = RunPaths::new(dir, id.to_string())
         .map_err(|e| unverifiable(format!("invalid staging run {id}: {e}")))?;
+    if let (Some(expected), Some(manifest)) =
+        (store_schema, read_manifest_opt(&paths).map_err(from_core)?)
+    {
+        check_store_schema(Some(expected), manifest.schema_version, dir)?;
+    }
     let pid_path = paths.supervisor_pid();
-    if pid_path.symlink_metadata().is_ok() {
+    if evidence_entry(&pid_path, |kind| kind.is_file())? {
         match crate::supervise::pid_file::read_pid_record(&pid_path) {
             Some((pid, start))
                 if crate::supervise::pid_file::pid_live_with_identity(pid, &start) =>
@@ -657,7 +734,7 @@ fn probe_staging(dir: &Path, id: &str, evidence: &mut Vec<String>) -> Result<(),
         }
     }
     let nodes = paths.nodes_dir();
-    if nodes.symlink_metadata().is_ok() {
+    if evidence_entry(&nodes, |kind| kind.is_dir())? {
         for entry in std::fs::read_dir(&nodes).map_err(|e| io_error(&nodes, e))? {
             let entry = entry.map_err(|e| io_error(&nodes, e))?;
             let name = entry.file_name().to_string_lossy().to_string();
@@ -670,6 +747,7 @@ fn probe_staging(dir: &Path, id: &str, evidence: &mut Vec<String>) -> Result<(),
             let node = read_node_opt(&paths, &node_id)
                 .map_err(from_core)?
                 .ok_or_else(|| unverifiable(format!("vanished node {node_id} in {id}")))?;
+            check_store_schema(store_schema, node.schema_version, dir)?;
             let live = node
                 .agent_pid
                 .and_then(|pid| u32::try_from(pid).ok())
@@ -695,6 +773,12 @@ fn probe_staging(dir: &Path, id: &str, evidence: &mut Vec<String>) -> Result<(),
             continue;
         }
         let path = entry.path();
+        if !evidence_entry(&path, |kind| kind.is_file())? {
+            return Err(unverifiable(format!(
+                "vanished worker handshake {}",
+                path.display()
+            )));
+        }
         let handshake: crate::worker_handshake::WorkerHandshake = std::fs::read(&path)
             .ok()
             .and_then(|bytes| serde_json::from_slice(&bytes).ok())
@@ -777,16 +861,17 @@ pub(super) fn prove_abandoned(
     root: &Path,
     id: &str,
     creation: &Creation,
+    store_schema: Option<u32>,
 ) -> Result<Vec<String>, CliError> {
     let mut evidence = vec!["admission_exclusive_held".to_string()];
     if let Some(dir) = &creation.staging_dir {
-        probe_staging(dir, id, &mut evidence)?;
+        probe_staging(dir, id, &mut evidence, store_schema)?;
     }
     let lease = root
         .join("idempotency")
         .join("materializers")
         .join(format!("{id}.lease"));
-    if lease.symlink_metadata().is_ok() {
+    if evidence_entry(&lease, |kind| kind.is_file())? {
         match crate::idempotency::materializer_liveness(&lease.to_string_lossy()) {
             crate::idempotency::LeaseLiveness::Dead => {
                 evidence.push("materializer_lease_released".into());
@@ -805,6 +890,12 @@ pub(super) fn prove_abandoned(
     for file in &creation.control_files {
         if !file.to_string_lossy().ends_with(".sock") {
             continue;
+        }
+        if !evidence_entry(file, |kind| kind.is_socket())? {
+            return Err(unverifiable(format!(
+                "vanished Pi message socket {}",
+                file.display()
+            )));
         }
         match socket_has_listener(file) {
             Ok(true) => {
@@ -833,14 +924,27 @@ pub(super) fn prove_abandoned(
 /// Destination for an abandoned creation. Refuses to reuse one, so an earlier
 /// abandonment is never overwritten.
 pub(super) fn abandon_destination(root: &Path, id: &str) -> Result<PathBuf, CliError> {
-    let dest = root.join(ABANDONED_DIR).join(id);
-    if dest.symlink_metadata().is_ok() {
-        return Err(unverifiable(format!(
+    let archive = abandoned_dir(root);
+    match archive.symlink_metadata() {
+        Ok(meta) if !meta.is_dir() => {
+            return Err(unverifiable(format!(
+                "{} is not a real directory",
+                archive.display()
+            )))
+        }
+        Ok(_) => (),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+        Err(e) => return Err(io_error(&archive, e)),
+    }
+    let dest = archive.join(id);
+    match dest.symlink_metadata() {
+        Ok(_) => Err(unverifiable(format!(
             "{} already exists; inspect the earlier abandonment of {id}",
             dest.display()
-        )));
+        ))),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(dest),
+        Err(e) => Err(io_error(&dest, e)),
     }
-    Ok(dest)
 }
 
 pub(super) fn private_dir(path: &Path) -> Result<(), CliError> {
@@ -877,8 +981,9 @@ pub(super) fn move_aside(
     creation: &Creation,
     evidence: Vec<String>,
     receipt_id: &str,
+    store_schema: Option<u32>,
 ) -> Result<Abandoned, CliError> {
-    private_dir(&root.join(ABANDONED_DIR))?;
+    private_dir(&abandoned_dir(root))?;
     let dest = abandon_destination(root, id)?;
     private_dir(&dest)?;
     let mut renames = Vec::new();
@@ -913,7 +1018,7 @@ pub(super) fn move_aside(
             // and this rename is now inside the moved tree; any later one
             // fails closed because its bound staging path no longer exists.
             // Re-probe so neither window hides a live worker.
-            if let Err(error) = probe_staging(to, id, &mut Vec::new()) {
+            if let Err(error) = probe_staging(to, id, &mut Vec::new(), store_schema) {
                 let restored = std::fs::rename(to, from).is_ok();
                 return Err(error.with_details(serde_json::json!({
                     "creation_ids": [id],

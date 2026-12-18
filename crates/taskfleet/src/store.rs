@@ -1,6 +1,6 @@
 //! ADR 0006 routing. The logical home owns config, admission and key locks;
-//! the selected physical root owns run state. Only the admission successor
-//! may provision the private continuation record; no CLI option activates it.
+//! the selected physical root owns run state. The staged admission gate
+//! publishes the continuation record under the logical admission lock.
 
 use std::io;
 use std::os::unix::fs::OpenOptionsExt as _;
@@ -10,18 +10,62 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::OnceLock;
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use taskfleet_core::{RunId, RunPaths, FORMAT_FOUR};
 
 use crate::error::CliError;
 use crate::run::{parse_run_id, RunSelector};
 
-#[derive(Deserialize)]
+#[derive(Deserialize, PartialEq, Eq, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Continuation {
     legacy_writer: PathBuf,
     sha256: String,
+}
+
+const LEGACY_VERSIONS: &[&str] = &["0.28.0", "0.28.1"];
+pub(crate) const LEGACY_SCHEMA: u32 = 3;
+
+#[derive(Debug, Serialize)]
+pub(crate) struct Transition {
+    contract_version: u32,
+    policy: &'static str,
+    new_run_store: &'static str,
+    continuations: [ContinuationPolicy; 2],
+    qualified_predecessors: &'static [&'static str],
+    qualified_predecessor_layout: &'static str,
+    qualified_platforms: &'static [&'static str],
+}
+
+#[derive(Debug, Serialize)]
+struct ContinuationPolicy {
+    records: &'static str,
+    write_schema: u32,
+    writer: &'static str,
+}
+
+pub(crate) const fn transition() -> Transition {
+    Transition {
+        contract_version: 1,
+        policy: "isolated-4",
+        new_run_store: "formats/4/records",
+        continuations: [
+            ContinuationPolicy {
+                records: "runs",
+                write_schema: LEGACY_SCHEMA,
+                writer: "retained-predecessor",
+            },
+            ContinuationPolicy {
+                records: "formats/4/records",
+                write_schema: taskfleet_core::STATE_SCHEMA_VERSION,
+                writer: "native",
+            },
+        ],
+        qualified_predecessors: LEGACY_VERSIONS,
+        qualified_predecessor_layout: "unpartitioned-3",
+        qualified_platforms: &["linux"],
+    }
 }
 
 pub(crate) struct Stores {
@@ -43,6 +87,15 @@ fn invalid(message: impl std::fmt::Display) -> CliError {
 /// Don't interpret a bad or partly provisioned partition as an unpartitioned
 /// home. A missing executable, unlike a missing policy, still permits reads.
 pub(crate) fn initialize(home: &Path) -> Result<Option<&'static Stores>, CliError> {
+    if let Some(stores) = load(home)? {
+        let _ = STORES.set(stores);
+        Ok(active())
+    } else {
+        Ok(None)
+    }
+}
+
+fn load(home: &Path) -> Result<Option<Stores>, CliError> {
     let formats = home.join("formats");
     let native = home.join(FORMAT_FOUR);
     // Reserve the partition namespace even when selected as an explicit home.
@@ -66,13 +119,8 @@ pub(crate) fn initialize(home: &Path) -> Result<Option<&'static Stores>, CliErro
     if !directory(&native, true)? {
         return Err(invalid("formats exists without a schema-4 store"));
     }
+    validate_legacy_layout(home)?;
     for (path, private) in [
-        (taskfleet_core::runs_dir(home), false),
-        (taskfleet_core::staging_dir(home), false),
-        (
-            taskfleet_core::runs_dir(&taskfleet_core::staging_dir(home)),
-            false,
-        ),
         (taskfleet_core::runs_dir(&native), true),
         (taskfleet_core::staging_dir(&native), true),
         (
@@ -108,12 +156,123 @@ pub(crate) fn initialize(home: &Path) -> Result<Option<&'static Stores>, CliErro
     {
         return Err(invalid("invalid continuation writer path or digest"));
     }
-    let _ = STORES.set(Stores {
+    Ok(Some(Stores {
         home: home.to_owned(),
         native,
         continuation,
-    });
-    Ok(active())
+    }))
+}
+
+fn validate_legacy_layout(home: &Path) -> Result<(), CliError> {
+    let staging = taskfleet_core::staging_dir(home);
+    for path in [
+        taskfleet_core::runs_dir(home),
+        taskfleet_core::runs_dir(&staging),
+        staging,
+    ] {
+        directory(&path, false)?;
+    }
+    Ok(())
+}
+
+impl Stores {
+    /// Validate the installer-authenticated predecessor before surveying or
+    /// provisioning. The object can be used without binding this process to
+    /// the new store (the latter does not exist until `provision`).
+    pub(crate) fn prepare(home: &Path, writer: PathBuf, sha256: String) -> Result<Self, CliError> {
+        if !transition()
+            .qualified_platforms
+            .contains(&std::env::consts::OS)
+        {
+            return Err(CliError::user(
+                "unsupported_upgrade_platform",
+                "isolated schema-4 activation is qualified on Linux only",
+            ));
+        }
+        if home.canonicalize().map_err(invalid)? != home {
+            return Err(invalid("partitioned home must use its canonical path"));
+        }
+        if !writer.is_absolute()
+            || sha256.len() != 64
+            || !sha256.bytes().all(|b| b.is_ascii_hexdigit())
+        {
+            return Err(CliError::user(
+                "invalid_upgrade_predecessor",
+                "expected a canonical executable path and SHA-256 digest",
+            ));
+        }
+        validate_legacy_layout(home)?;
+        let stores = Self {
+            home: home.to_owned(),
+            native: home.join(FORMAT_FOUR),
+            continuation: Continuation {
+                legacy_writer: writer,
+                sha256: sha256.to_ascii_lowercase(),
+            },
+        };
+        if active().is_some_and(|active| active.continuation != stores.continuation) {
+            return Err(invalid(
+                "transition predecessor differs from the committed continuation record",
+            ));
+        }
+        let output = stores
+            .legacy_command()?
+            .args(["version", "--json"])
+            .output()
+            .map_err(invalid)?;
+        let payload: serde_json::Value = serde_json::from_slice(&output.stdout).map_err(invalid)?;
+        let version = &payload["data"];
+        if !output.status.success()
+            || !version["version"]
+                .as_str()
+                .is_some_and(|v| LEGACY_VERSIONS.contains(&v))
+            || version["state_schema_version"].as_u64() != Some(u64::from(LEGACY_SCHEMA))
+        {
+            return Err(CliError::user("unsupported_upgrade_predecessor", format!("expected a qualified 0.28.x predecessor with write schema {LEGACY_SCHEMA}; got {}", version["version"])));
+        }
+        Ok(stores)
+    }
+
+    pub(crate) fn verify_policy(&self) -> Result<(), CliError> {
+        if !load(&self.home)?.is_some_and(|stores| stores.continuation == self.continuation) {
+            return Err(invalid("committed continuation policy is missing or changed; reconcile under admission inhibition"));
+        }
+        Ok(())
+    }
+
+    /// Publish the complete layout in one rename. A crash before it leaves
+    /// legacy layout in effect; after it, recovery keeps the same writers.
+    /// The caller holds admission EX and the durable inhibit marker.
+    pub(crate) fn provision(&self) -> Result<(), CliError> {
+        use std::os::unix::fs::DirBuilderExt as _;
+        let temp = tempfile::Builder::new()
+            .prefix(".formats-pending-")
+            .permissions(std::fs::Permissions::from_mode(0o700))
+            .tempdir_in(&self.home)
+            .map_err(invalid)?;
+        let native = temp.path().join("4");
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&native)
+            .map_err(invalid)?;
+        let mut policy = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(native.join("continuation.json"))
+            .map_err(invalid)?;
+        serde_json::to_writer(&mut policy, &self.continuation).map_err(invalid)?;
+        policy.sync_all().map_err(invalid)?;
+        for path in [&native, temp.path()] {
+            std::fs::File::open(path)
+                .and_then(|d| d.sync_all())
+                .map_err(invalid)?;
+        }
+        std::fs::rename(temp.path(), self.home.join("formats")).map_err(invalid)?;
+        std::fs::File::open(&self.home)
+            .and_then(|d| d.sync_all())
+            .map_err(invalid)
+    }
 }
 
 fn directory(path: &Path, private: bool) -> Result<bool, CliError> {
@@ -258,27 +417,31 @@ impl Stores {
                 ),
             )
         };
-        if writer.canonicalize().ok().as_ref() != Some(writer) {
-            return Err(e("not a canonical executable path"));
-        }
-        let mut file = std::fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-            .open(writer)
-            .map_err(|err| e(&err.to_string()))?;
-        let meta = file.metadata().map_err(|err| e(&err.to_string()))?;
-        if !meta.is_file() || meta.permissions().mode() & 0o111 == 0 {
-            return Err(e("not a regular executable"));
-        }
-        let mut digest = Sha256::new();
-        io::copy(&mut file, &mut digest).map_err(|err| e(&err.to_string()))?;
-        if format!("{:x}", digest.finalize()) != self.continuation.sha256 {
+        let digest = executable_digest(writer).map_err(|err| e(&err.to_string()))?;
+        if digest != self.continuation.sha256 {
             return Err(e("digest does not match the admission record"));
         }
         let mut command = Command::new(writer);
         command.env(crate::home::HOME_ENV, &self.home);
         Ok(command)
     }
+}
+
+pub(crate) fn executable_digest(path: &Path) -> io::Result<String> {
+    if path.canonicalize()? != path {
+        return Err(io::Error::other("not a canonical executable path"));
+    }
+    let mut file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() || meta.permissions().mode() & 0o111 == 0 {
+        return Err(io::Error::other("not a regular executable"));
+    }
+    let mut digest = Sha256::new();
+    io::copy(&mut file, &mut digest)?;
+    Ok(format!("{:x}", digest.finalize()))
 }
 
 pub(crate) fn exact_path(run: &str) -> Result<Option<(Owner, RunPaths)>, CliError> {

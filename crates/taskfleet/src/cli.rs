@@ -485,13 +485,7 @@ fn route_command(command: &Command, bound_worker: bool) -> Result<(), CliError> 
                     | RunSession::Fence { run_id, .. } => run_id,
                 });
             }
-            Run::UpgradeLock { .. } => {
-                return Err(CliError::user(
-                    "partitioned_upgrade_unqualified",
-                    "the single-store upgrade gate cannot activate a partitioned home",
-                ))
-            }
-            Run::List { .. } | Run::Wait { .. } => (),
+            Run::UpgradeLock { .. } | Run::List { .. } | Run::Wait { .. } => (),
         },
         Command::Node { action } => match action {
             Node::Ask {
@@ -722,6 +716,7 @@ struct VersionPayload {
     supported_schemas_by_name: SupportedSchemas,
     state_schema_version: u32,
     supported_state_schemas: &'static [u32],
+    state_transition: crate::store::Transition,
 }
 
 #[derive(Debug, Serialize)]
@@ -749,6 +744,7 @@ fn cmd_version(spec: &OutputSpec, warnings: &[String]) -> Result<(), CliError> {
         },
         state_schema_version: taskfleet_core::STATE_SCHEMA_VERSION,
         supported_state_schemas: taskfleet_core::SUPPORTED_STATE_SCHEMAS,
+        state_transition: crate::store::transition(),
     };
     match spec.format {
         OutputFormat::Json | OutputFormat::Jsonl => {

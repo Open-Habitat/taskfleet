@@ -714,12 +714,7 @@ pub fn run(mut args: Args<'_>) -> Result<(), CliError> {
                         let id = parse_run_id(id)?;
                         let staged =
                             taskfleet_core::run_dir(&taskfleet_core::staging_dir(&root), &id);
-                        let abandoned = root
-                            .join(if crate::store::isolated(&root) {
-                                "abandoned"
-                            } else {
-                                super::upgrade_survey::ABANDONED_DIR
-                            })
+                        let abandoned = super::upgrade_survey::abandoned_dir(&root)
                             .join(id.as_str())
                             .join("run");
                         for dir in [staged, abandoned] {

@@ -2,13 +2,13 @@
 created: 2026-12-18
 updated: 2026-12-18
 type: task
-status: untriaged
+status: testing
 priority: normal
 provenance: chat
 source_ref: taskfleet:01ma4hkmbhd55e9fsghgkrd8fb/decision:state-format-admission
 originating_run: 01ma4hkmbhd55e9fsghgkrd8fb
 originating_run_kind: technical-decision
-preparation: pending
+preparation: ready
 ---
 
 # Qualify the isolated schema-4 transition for installers

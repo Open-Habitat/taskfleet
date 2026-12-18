@@ -1,6 +1,5 @@
 ---
 source: crates/taskfleet/tests/help_json.rs
-assertion_line: 82
 expression: value
 ---
 {
@@ -8456,7 +8455,7 @@ expression: value
           {
             "command": "taskfleet run upgrade-lock",
             "about": "Exclude new worker admissions and run a trusted fleet activation only when quiescent",
-            "long_about": "Exclude new worker admissions and run a trusted fleet activation only when quiescent.\n\nA named resident waiting between rounds (round reported, worker exited) does not block: its old supervisor is stopped before the activation, its worktree and `.creating` files are kept, and the next `run message` resumes it with the new release. A resident mid-round still blocks.",
+            "long_about": "Exclude new worker admissions and run a trusted fleet activation only when quiescent.\n\nA named resident waiting between rounds does not block. A single-store gate stops its supervisor; an isolated-store gate retains its writer. Neither changes the worktree or the native session.",
             "aliases": [],
             "hidden": false,
             "deprecated": false,
@@ -8466,7 +8465,7 @@ expression: value
                 "long": "abandon-stale-creations",
                 "long_aliases": [],
                 "short_aliases": [],
-                "help": "Move unpublished `.creating` creations whose creator is provably gone (staging lock free, materializer lease released, no live recorded pid or Pi socket) to `abandoned-creations/<id>/` instead of refusing. A creation that may still be written refuses `upgrade_creation_live`",
+                "help": "Move unpublished staged creations whose creator is provably gone (staging lock free, materializer lease released, no live recorded pid or Pi socket) to the owning store's archive instead of refusing. A creation that may still be written refuses `upgrade_creation_live`",
                 "value_names": [],
                 "takes_value": false,
                 "multiple": false,
@@ -8495,7 +8494,7 @@ expression: value
                 "long": "allow-live-runs",
                 "long_aliases": [],
                 "short_aliases": [],
-                "help": "Accept live, awaiting-input, or merge-pending runs. Their old supervisors and workers keep running across the activation, so this is refused unless --target-state-schema equals this binary's state schema and every accepted run is on disk at that schema. Each accepted run id is reported and recorded in an override receipt",
+                "help": "Accept live, awaiting-input, or merge-pending runs. Their old supervisors and workers keep running across the activation, so this is refused unless --target-state-schema equals this binary's state schema and every accepted run matches its store's continuation writer. Each accepted run is recorded in an override receipt",
                 "value_names": [],
                 "takes_value": false,
                 "multiple": false,
@@ -8641,6 +8640,37 @@ expression: value
                 }
               },
               {
+                "name": "legacy_predecessor",
+                "long": "legacy-predecessor",
+                "long_aliases": [],
+                "short_aliases": [],
+                "help": "Canonical retained 0.28.0/0.28.1 executable for first isolated-schema-4 activation on Linux",
+                "value_names": [
+                  "LEGACY_PREDECESSOR"
+                ],
+                "takes_value": true,
+                "multiple": false,
+                "required": false,
+                "is_global": false,
+                "hidden": false,
+                "deprecated": false,
+                "defaults": [],
+                "accepted_values": [],
+                "accepts_file_paths": true,
+                "conflicts_with": [],
+                "requires": [
+                  "predecessor_sha256"
+                ],
+                "required_unless_present": [],
+                "arity": {
+                  "min": 1,
+                  "max": 1,
+                  "repeated": false,
+                  "multi_value": false,
+                  "require_equals": false
+                }
+              },
+              {
                 "name": "output",
                 "long": "output",
                 "long_aliases": [],
@@ -8666,6 +8696,37 @@ expression: value
                 "accepts_file_paths": true,
                 "conflicts_with": [],
                 "requires": [],
+                "required_unless_present": [],
+                "arity": {
+                  "min": 1,
+                  "max": 1,
+                  "repeated": false,
+                  "multi_value": false,
+                  "require_equals": false
+                }
+              },
+              {
+                "name": "predecessor_sha256",
+                "long": "predecessor-sha256",
+                "long_aliases": [],
+                "short_aliases": [],
+                "help": "Authenticated artifact SHA-256 for --legacy-predecessor",
+                "value_names": [
+                  "PREDECESSOR_SHA256"
+                ],
+                "takes_value": true,
+                "multiple": false,
+                "required": false,
+                "is_global": false,
+                "hidden": false,
+                "deprecated": false,
+                "defaults": [],
+                "accepted_values": [],
+                "accepts_file_paths": false,
+                "conflicts_with": [],
+                "requires": [
+                  "legacy_predecessor"
+                ],
                 "required_unless_present": [],
                 "arity": {
                   "min": 1,

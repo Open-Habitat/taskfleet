@@ -9,9 +9,7 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
-### Changed
-
-### Fixed
+- On Linux, installers can activate isolated schema-4 storage from 0.28.0 or 0.28.1 without migrating runs. The staged admission gate checks and retains the legacy writer before changing the selector. Existing and late legacy runs stay in their original store; new runs from the router use a separate store.
 <!-- oss-changelog:unreleased-end -->
 
 ## [0.29.0] - 2026-12-17

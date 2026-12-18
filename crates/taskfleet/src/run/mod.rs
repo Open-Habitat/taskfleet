@@ -270,10 +270,9 @@ pub enum RunAction {
     },
     /// Exclude new worker admissions and run a trusted fleet activation only when quiescent.
     ///
-    /// A named resident waiting between rounds (round reported, worker exited)
-    /// does not block: its old supervisor is stopped before the activation, its
-    /// worktree and `.creating` files are kept, and the next `run message`
-    /// resumes it with the new release. A resident mid-round still blocks.
+    /// A named resident waiting between rounds does not block. A single-store
+    /// gate stops its supervisor; an isolated-store gate retains its writer.
+    /// Neither changes the worktree or the native session.
     UpgradeLock {
         /// Maximum seconds to wait for in-flight creations (0–600).
         #[arg(long, value_parser = clap::value_parser!(u64).range(0..=600), default_value_t = 10)]
@@ -296,17 +295,23 @@ pub enum RunAction {
         /// Accept live, awaiting-input, or merge-pending runs. Their old
         /// supervisors and workers keep running across the activation, so this
         /// is refused unless --target-state-schema equals this binary's state
-        /// schema and every accepted run is on disk at that schema. Each
-        /// accepted run id is reported and recorded in an override receipt.
+        /// schema and every accepted run matches its store's continuation
+        /// writer. Each accepted run is recorded in an override receipt.
         #[arg(long, requires = "target_state_schema")]
         allow_live_runs: bool,
         /// State schema of the release being activated: `data.state_schema_version`
         /// from the staged binary's `taskfleet version --json`.
         #[arg(long, requires = "allow_live_runs", value_parser = clap::value_parser!(u32).range(1..))]
         target_state_schema: Option<u32>,
-        /// Move unpublished `.creating` creations whose creator is provably gone
+        /// Canonical retained 0.28.0/0.28.1 executable for first isolated-schema-4 activation on Linux.
+        #[arg(long, requires = "predecessor_sha256")]
+        legacy_predecessor: Option<std::path::PathBuf>,
+        /// Authenticated artifact SHA-256 for --legacy-predecessor.
+        #[arg(long, requires = "legacy_predecessor")]
+        predecessor_sha256: Option<String>,
+        /// Move unpublished staged creations whose creator is provably gone
         /// (staging lock free, materializer lease released, no live recorded
-        /// pid or Pi socket) to `abandoned-creations/<id>/` instead of refusing.
+        /// pid or Pi socket) to the owning store's archive instead of refusing.
         /// A creation that may still be written refuses `upgrade_creation_live`.
         #[arg(long)]
         abandon_stale_creations: bool,
@@ -839,6 +844,8 @@ pub fn dispatch(action: RunAction, spec: &OutputSpec, warnings: &[String]) -> Re
             confirm_quiescent,
             allow_live_runs,
             target_state_schema,
+            legacy_predecessor,
+            predecessor_sha256,
             abandon_stale_creations,
         } => admission::upgrade(
             admission::UpgradeArgs {
@@ -849,6 +856,7 @@ pub fn dispatch(action: RunAction, spec: &OutputSpec, warnings: &[String]) -> Re
                 confirm_quiescent,
                 allow_live_runs,
                 target_state_schema,
+                predecessor: legacy_predecessor.zip(predecessor_sha256),
                 abandon_stale_creations,
             },
             spec,

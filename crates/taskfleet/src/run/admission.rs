@@ -7,10 +7,11 @@
 //! admissions by merely releasing the flock. Only a trusted synchronous
 //! activation success, or explicit operator recovery, removes the marker.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{File, OpenOptions};
 use std::io;
 use std::os::fd::AsRawFd;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
 
@@ -22,6 +23,7 @@ use crate::error::CliError;
 use crate::output::{self, OutputFormat, OutputSpec};
 use crate::run::from_core;
 use crate::run::upgrade_survey::{self, Abandoned, LiveRun, Survey, WaitingResident, RECEIPT_DIR};
+use crate::store::{self, Owner, Stores, LEGACY_SCHEMA};
 
 const FILE: &str = ".worker-admission.lock";
 const DEFAULT_WAIT: u64 = 10;
@@ -152,6 +154,7 @@ pub(super) struct UpgradeArgs {
     pub confirm_quiescent: bool,
     pub allow_live_runs: bool,
     pub target_state_schema: Option<u32>,
+    pub predecessor: Option<(PathBuf, String)>,
     pub abandon_stale_creations: bool,
 }
 
@@ -176,6 +179,8 @@ struct UpgradeResult {
     /// `run-worker`, Claude hooks). The activation must leave each in place
     /// or replace it in place while those runs live.
     predecessor_executables: Vec<PredecessorExecutable>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    state_transition: Option<store::Transition>,
 }
 
 #[derive(Clone, Serialize)]
@@ -194,6 +199,10 @@ struct Receipt<'a> {
     activation_program: &'a str,
     state_schema_version: u32,
     target_state_schema: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    state_transition: Option<store::Transition>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    launcher_sha256: &'a BTreeMap<String, String>,
     accepted_live_runs: &'a [LiveRun],
     abandoned_creations: &'a [Abandoned],
     outcome: &'a str,
@@ -213,6 +222,7 @@ fn accept(
     root: &Path,
     survey: &Survey,
     args: &UpgradeArgs,
+    store_schema: Option<u32>,
 ) -> Result<Vec<(String, Vec<String>)>, CliError> {
     let creation_ids: Vec<&String> = survey.creations.keys().collect();
     if !creation_ids.is_empty() && !args.abandon_stale_creations {
@@ -221,7 +231,7 @@ fn accept(
             .staging_dir
             .clone()
             .or_else(|| creation.control_files.first().cloned())
-            .unwrap_or_else(|| root.join(".creating"));
+            .unwrap_or_else(|| taskfleet_core::staging_dir(root));
         return Err(CliError::system(
             "upgrade_state_unverifiable",
             format!(
@@ -270,7 +280,9 @@ fn accept(
     // A waiting resident never blocks, so it needs no flag. When the operator
     // does declare the target state schema, it is held to it like a live run:
     // the declaration says the new release continues runs at that schema.
-    if let Some(target) = args.target_state_schema {
+    if args.target_state_schema.is_some() || store_schema.is_some() {
+        let target =
+            store_schema.unwrap_or_else(|| args.target_state_schema.expect("target declared"));
         let blockers: Vec<&String> = blockers
             .iter()
             .copied()
@@ -289,11 +301,12 @@ fn accept(
             .filter(|(_, schemas)| schemas.iter().any(|v| *v != target))
             .map(|(id, _)| id)
             .collect();
-        if target != STATE_SCHEMA_VERSION || !mismatched.is_empty() {
+        if (store_schema.is_none() && target != STATE_SCHEMA_VERSION) || !mismatched.is_empty() {
             return Err(CliError::system(
                 "upgrade_state_schema_incompatible",
                 format!(
-                    "live runs may only cross an upgrade within one state schema: target {target}, this binary {STATE_SCHEMA_VERSION}, mismatched runs [{}]; settle the live runs first",
+                    "live runs may only cross an upgrade with a matching writer: target {target} for {}, mismatched runs [{}]; settle the live runs first",
+                    root.display(),
                     mismatched.iter().map(|s| s.as_str()).collect::<Vec<_>>().join(", ")
                 ),
             )
@@ -307,11 +320,71 @@ fn accept(
     }
     let mut proven = Vec::new();
     for (id, creation) in &survey.creations {
-        let evidence = upgrade_survey::prove_abandoned(root, id, creation)?;
+        let evidence = upgrade_survey::prove_abandoned(root, id, creation, store_schema)?;
         upgrade_survey::abandon_destination(root, id)?;
         proven.push((id.clone(), evidence));
     }
     Ok(proven)
+}
+
+struct CheckedStore<'a> {
+    root: &'a Path,
+    schema: Option<u32>,
+    survey: Survey,
+    proven: Vec<(String, Vec<String>)>,
+}
+
+fn check_stores<'a>(
+    root: &'a Path,
+    partitioned: bool,
+    active: Option<&'a Stores>,
+    args: &UpgradeArgs,
+) -> Result<Vec<CheckedStore<'a>>, CliError> {
+    if partitioned
+        && args
+            .target_state_schema
+            .is_some_and(|target| target != STATE_SCHEMA_VERSION)
+    {
+        return Err(CliError::system(
+            "upgrade_state_schema_incompatible",
+            format!("partitioned gate requires a target native schema of {STATE_SCHEMA_VERSION}"),
+        ));
+    }
+    let roots = std::iter::once((root, partitioned.then_some(LEGACY_SCHEMA)))
+        .chain(active.map(|stores| (stores.root(Owner::Native), Some(STATE_SCHEMA_VERSION))));
+    let mut ids = BTreeSet::new();
+    let mut checked = Vec::new();
+    for (root, schema) in roots {
+        let survey = upgrade_survey::survey(root, args.wait_secs, schema)?;
+        let occupied = survey
+            .published
+            .iter()
+            .chain(survey.creations.keys())
+            .collect::<BTreeSet<_>>();
+        for id in occupied {
+            if !ids.insert(id.clone()) {
+                return Err(CliError::system(
+                    "ambiguous_run_store",
+                    format!("run {id} has evidence in both stores"),
+                ));
+            }
+        }
+        let proven = accept(root, &survey, args, schema)?;
+        checked.push(CheckedStore {
+            root,
+            schema,
+            survey,
+            proven,
+        });
+    }
+    Ok(checked)
+}
+
+fn launcher_digest(path: &str) -> Result<String, CliError> {
+    store::executable_digest(Path::new(path)).map_err(|error| CliError::system(
+        "upgrade_predecessor_unavailable",
+        format!("live launchers require {path}: {error}; restore the owning executable before admitting workers"),
+    ))
 }
 
 /// Hold an exclusive gate over a trusted fleet activation argv. No shell is
@@ -322,7 +395,7 @@ pub(super) fn upgrade(
     spec: &OutputSpec,
     warnings: &[String],
 ) -> Result<(), CliError> {
-    let root = crate::home::root_dir()?;
+    let root = crate::home::logical_root()?;
     let gate = acquire(&root, true, args.wait_secs)?;
     crate::store::check_admission_binding(&root)?;
     let recover = args.recover;
@@ -355,14 +428,49 @@ pub(super) fn upgrade(
     } else {
         ensure_not_inhibited(&root)?;
     }
-    let mut survey = upgrade_survey::survey(&root, args.wait_secs)?;
-    let proven = accept(&root, &survey, &args)?;
-    // Every refusal is ruled out. Stop the old supervisors of waiting
-    // residents so no process of the old release outlives the activation on
-    // their behalf; a failure here still leaves admission unchanged.
-    upgrade_survey::stop_waiting_supervisors(&mut survey.waiting_residents, args.wait_secs)?;
-    let checked = survey.checked_runs;
-    let accepted_live_runs = survey.live.clone();
+    let active = store::active();
+    if let Some(stores) = active {
+        stores.verify_policy()?;
+    }
+    let prepared = args
+        .predecessor
+        .as_ref()
+        .map(|(path, digest)| Stores::prepare(&root, path.clone(), digest.clone()))
+        .transpose()?;
+    let continuation = active.or(prepared.as_ref());
+    let mut surveys = check_stores(&root, continuation.is_some(), active, &args)?;
+    let checked = surveys.iter().map(|s| s.survey.checked_runs).sum();
+    let accepted_live_runs: Vec<_> = surveys
+        .iter()
+        .flat_map(|s| s.survey.live.iter().cloned())
+        .collect();
+    let mut launcher_digests = BTreeMap::new();
+    if let Some(stores) = continuation {
+        stores.legacy_command()?;
+        let paths = accepted_live_runs
+            .iter()
+            .flat_map(|r| &r.executables)
+            .chain(surveys.iter().flat_map(|s| {
+                s.survey
+                    .waiting_residents
+                    .iter()
+                    .flat_map(|r| &r.executables)
+            }));
+        for path in paths.collect::<BTreeSet<_>>() {
+            launcher_digests.insert(path.clone(), launcher_digest(path)?);
+        }
+        // Their continuation writer is retained, so waiting supervisors do
+        // not need to be stopped merely because the selector changes.
+    } else {
+        upgrade_survey::stop_waiting_supervisors(
+            &mut surveys[0].survey.waiting_residents,
+            args.wait_secs,
+        )?;
+    }
+    let waiting_residents: Vec<_> = surveys
+        .iter()
+        .flat_map(|s| s.survey.waiting_residents.iter().cloned())
+        .collect();
     if !recover {
         inhibit(&root)?;
     }
@@ -371,15 +479,17 @@ pub(super) fn upgrade(
     // activation can change the installation.
     let receipt_id = ulid::Ulid::new().to_string().to_lowercase();
     let mut abandoned = Vec::new();
-    for (id, evidence) in proven {
-        let creation = &survey.creations[&id];
-        abandoned.push(upgrade_survey::move_aside(
-            &root,
-            &id,
-            creation,
-            evidence,
-            &receipt_id,
-        )?);
+    for store in &mut surveys {
+        for (id, evidence) in std::mem::take(&mut store.proven) {
+            abandoned.push(upgrade_survey::move_aside(
+                store.root,
+                &id,
+                &store.survey.creations[&id],
+                evidence,
+                &receipt_id,
+                store.schema,
+            )?);
+        }
     }
     let overridden = !accepted_live_runs.is_empty() || !abandoned.is_empty();
     let receipt_for = |outcome: &str| -> Result<Option<String>, CliError> {
@@ -396,6 +506,8 @@ pub(super) fn upgrade(
                 activation_program: &args.argv[0],
                 state_schema_version: STATE_SCHEMA_VERSION,
                 target_state_schema: args.target_state_schema,
+                state_transition: continuation.map(|_| store::transition()),
+                launcher_sha256: &launcher_digests,
                 accepted_live_runs: &accepted_live_runs,
                 abandoned_creations: &abandoned,
                 outcome,
@@ -411,8 +523,7 @@ pub(super) fn upgrade(
             "abandoned_creations": abandoned.iter().map(|a| &a.creation_id).collect::<Vec<_>>(),
         })
     };
-    let stopped: Vec<&String> = survey
-        .waiting_residents
+    let stopped: Vec<&String> = waiting_residents
         .iter()
         .filter(|r| r.supervisor_stopped)
         .map(|r| &r.run_id)
@@ -439,6 +550,11 @@ pub(super) fn upgrade(
             error.with_details(serde_json::Value::Object(details))
         }
     };
+    if let (None, Some(stores)) = (active, &prepared) {
+        stores
+            .provision()
+            .map_err(|e| fail(e, "provision_failed"))?;
+    }
     let program = &args.argv;
     let mut cmd = Command::new(&program[0]);
     cmd.args(&program[1..]);
@@ -502,6 +618,17 @@ pub(super) fn upgrade(
             "failed",
         ));
     }
+    if let Some(stores) = continuation {
+        stores
+            .verify_policy()
+            .and_then(|()| stores.legacy_command().map(|_| ()))
+            .map_err(|e| fail(e, "continuation_unavailable"))?;
+        for (path, digest) in &launcher_digests {
+            if launcher_digest(path).map_err(|e| fail(e, "continuation_unavailable"))? != *digest {
+                return Err(fail(CliError::system("upgrade_predecessor_unavailable", format!("activation changed the executable used by live launchers: {path}; restore the original artifact")), "continuation_unavailable"));
+            }
+        }
+    }
     clear_inhibit(&root).map_err(|e| fail(e, "marker_unclearable"))?;
     let mut warnings = warnings.to_vec();
     if overridden && receipt_for("completed").is_err() {
@@ -541,9 +668,10 @@ pub(super) fn upgrade(
         state_schema_version: STATE_SCHEMA_VERSION,
         accepted_live_runs,
         abandoned_creations: abandoned,
-        waiting_residents: survey.waiting_residents.clone(),
+        waiting_residents,
         receipt,
         predecessor_executables,
+        state_transition: continuation.map(|_| store::transition()),
     };
     match spec.format {
         OutputFormat::Text => {

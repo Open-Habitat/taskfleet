@@ -1,6 +1,5 @@
-//! The release gate exercises the router in disposable homes. The two
-//! predecessor tests additionally run the actual 0.28.1 executable when
-//! `TASKFLEET_TEST_PREDECESSOR` names the predecessor release artifact.
+//! The release gate exercises the router in disposable homes. To qualify a
+//! predecessor edge, set `TASKFLEET_TEST_PREDECESSOR` to the real 0.28 artifact.
 mod common;
 
 use std::fs;
@@ -44,7 +43,7 @@ fn error(out: Output, code: &str) {
 fn install_policy(home: &Path, old: Option<&Path>) {
     let root = home.join(STORE);
     create_private_dir_all(&root);
-    // Emulate the future admission step, including the missing writer case.
+    // Inject a policy for routing/error fixtures that don't exercise activation.
     let (writer, sha256) = old.map_or_else(
         || (home.join("missing-writer"), "0".repeat(64)),
         |path| {
@@ -167,9 +166,21 @@ fn predecessor(home: &Path) -> Option<PathBuf> {
         .canonicalize()
         .unwrap();
     let version = ok(cmd(&old, home).arg("version").output().unwrap());
-    assert_eq!(version["version"], "0.28.1");
+    assert!(matches!(
+        version["version"].as_str(),
+        Some("0.28.0" | "0.28.1")
+    ));
     assert_eq!(version["state_schema_version"], 3);
     Some(old)
+}
+
+fn staged_gate(home: &Path, old: &Path) -> Command {
+    let mut gate = cmd(NATIVE, home);
+    gate.args(["run", "upgrade-lock", "--legacy-predecessor"])
+        .arg(old)
+        .arg("--predecessor-sha256")
+        .arg(format!("{:x}", Sha256::digest(fs::read(old).unwrap())));
+    gate
 }
 
 #[test]
@@ -180,7 +191,39 @@ fn predecessor_routes_legacy_mutations_but_cannot_write_native_run_or_reclaim_ke
         return;
     };
     let legacy = ok(create(&old, &home, "legacy").output().unwrap());
-    install_policy(&home, Some(&old));
+    error(
+        staged_gate(&home, &old)
+            .args([
+                "--allow-live-runs",
+                "--target-state-schema",
+                "3",
+                "--",
+                "/bin/true",
+            ])
+            .output()
+            .unwrap(),
+        "upgrade_state_schema_incompatible",
+    );
+    assert!(!home.join(STORE).exists());
+    assert!(!home.join(".worker-admission-inhibited").exists());
+    let activation = ok(staged_gate(&home, &old)
+        .args([
+            "--allow-live-runs",
+            "--target-state-schema",
+            "4",
+            "--",
+            "/bin/true",
+        ])
+        .output()
+        .unwrap());
+    assert_eq!(
+        activation["accepted_live_runs"][0]["state_schemas"],
+        json!([3])
+    );
+    assert_eq!(
+        activation["state_transition"]["new_run_store"],
+        "formats/4/records"
+    );
     let replay = ok(create(NATIVE, &home, "legacy").output().unwrap());
     assert_eq!(id(&replay), id(&legacy));
     assert_eq!(replay["idempotent_replay"], true);
@@ -201,6 +244,20 @@ fn predecessor_routes_legacy_mutations_but_cannot_write_native_run_or_reclaim_ke
         create(&old, &home, "isolated").output().unwrap(),
         "idempotency_record_unsupported",
     );
+    let upgraded = ok(cmd(NATIVE, &home)
+        .args([
+            "run",
+            "upgrade-lock",
+            "--allow-live-runs",
+            "--target-state-schema",
+            "4",
+            "--",
+            "/bin/true",
+        ])
+        .output()
+        .unwrap());
+    assert_eq!(upgraded["accepted_live_runs"].as_array().unwrap().len(), 2);
+    assert_eq!(upgraded["checked_runs"], 2);
     let list = ok(cmd(NATIVE, &home).args(["run", "list"]).output().unwrap());
     assert_eq!(list["runs"].as_array().unwrap().len(), 2);
     // A replacement PATH version cannot claim either record.
@@ -232,6 +289,14 @@ fn predecessor_routes_legacy_mutations_but_cannot_write_native_run_or_reclaim_ke
         .output()
         .unwrap());
     assert_eq!(wait["runs"].as_array().unwrap().len(), 2);
+    // Start the retained personal CLI again after the bundled selector is
+    // already active. A fresh router process finds those late writes too.
+    let late = ok(create(&old, &home, "late").output().unwrap());
+    let late = ok(cmd(NATIVE, &home)
+        .args(["run", "show", id(&late)])
+        .output()
+        .unwrap());
+    assert_eq!(late["manifest"]["schema_version"], 3);
 
     install_policy(&home, None);
     error(
@@ -246,8 +311,199 @@ fn predecessor_routes_legacy_mutations_but_cannot_write_native_run_or_reclaim_ke
             .as_array()
             .unwrap()
             .len(),
-        2
+        3
     );
+}
+
+#[test]
+fn predecessor_staging_requires_proof_and_failed_activation_recovers_in_place() {
+    let dir = TestHome::new();
+    let home = dir.path().canonicalize().unwrap();
+    let Some(old) = predecessor(&home) else {
+        return;
+    };
+    let created = ok(create(&old, &home, "interrupted").output().unwrap());
+    let run = id(&created);
+    // Reconstruct the last pre-publication state with the actual predecessor's
+    // projection/event bytes and key, not a schema-4 fixture restamped to 3.
+    let staged = home.join(".creating/runs").join(run);
+    fs::create_dir_all(staged.parent().unwrap()).unwrap();
+    fs::rename(home.join("runs").join(run), &staged).unwrap();
+    let events = fs::read(staged.join("events.jsonl")).unwrap();
+    let reservation = fs::read_dir(home.join("idempotency"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| path.is_file() && path.extension().is_none())
+        .expect("0.28.x created a keyed reservation");
+    let reserved = fs::read(&reservation).unwrap();
+    let marker = home.join(".worker-admission-inhibited");
+    for exe in [&old, Path::new(NATIVE)] {
+        let mut gate = if exe == old {
+            cmd(exe, &home)
+        } else {
+            staged_gate(&home, &old)
+        };
+        if exe == old {
+            gate.args(["run", "upgrade-lock"]);
+        }
+        error(
+            gate.args(["--", "/bin/true"]).output().unwrap(),
+            "upgrade_state_unverifiable",
+        );
+    }
+    let pid = staged.join("supervisor.pid");
+    fs::write(&pid, b"unreadable\n").unwrap();
+    error(
+        staged_gate(&home, &old)
+            .args(["--abandon-stale-creations", "--", "/bin/true"])
+            .output()
+            .unwrap(),
+        "upgrade_state_unverifiable",
+    );
+    assert_eq!(fs::read(staged.join("events.jsonl")).unwrap(), events);
+    assert!(!marker.exists() && !home.join(STORE).exists());
+    fs::remove_file(pid).unwrap();
+
+    error(
+        staged_gate(&home, &old)
+            .args(["--abandon-stale-creations", "--", "/bin/false"])
+            .output()
+            .unwrap(),
+        "upgrade_command_failed",
+    );
+    assert!(marker.is_file() && home.join(STORE).is_dir() && !staged.exists());
+    let archived = home.join("abandoned-creations").join(run);
+    assert_eq!(fs::read(archived.join("run/events.jsonl")).unwrap(), events);
+    assert_eq!(schema(&archived.join("run/manifest.json")), 3);
+    assert_eq!(fs::read(reservation).unwrap(), reserved);
+    let receipts: Vec<_> = fs::read_dir(home.join("upgrade-receipts"))
+        .unwrap()
+        .collect();
+    assert_eq!(receipts.len(), 1);
+    let receipt: Value = serde_json::from_slice(
+        &fs::read(receipts.into_iter().next().unwrap().unwrap().path()).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(receipt["outcome"], "failed");
+    assert_eq!(receipt["abandoned_creations"][0]["creation_id"], run);
+    error(
+        create(&old, &home, "inhibited-old").output().unwrap(),
+        "upgrade_inhibited",
+    );
+    error(
+        create(NATIVE, &home, "inhibited-new").output().unwrap(),
+        "upgrade_inhibited",
+    );
+    ok(staged_gate(&home, &old)
+        .args(["--recover", "--confirm-quiescent", "--", "/bin/true"])
+        .output()
+        .unwrap());
+    assert!(!marker.exists());
+    let native = ok(create(NATIVE, &home, "new-after-recovery")
+        .output()
+        .unwrap());
+    let native_staged = home.join(STORE).join(".stage/records").join(id(&native));
+    fs::rename(
+        home.join(STORE).join("records").join(id(&native)),
+        &native_staged,
+    )
+    .unwrap();
+    let data = ok(cmd(NATIVE, &home)
+        .args([
+            "run",
+            "upgrade-lock",
+            "--abandon-stale-creations",
+            "--",
+            "/bin/true",
+        ])
+        .output()
+        .unwrap());
+    assert_eq!(data["abandoned_creations"][0]["creation_id"], id(&native));
+    assert_eq!(
+        schema(
+            &home
+                .join(STORE)
+                .join("abandoned")
+                .join(id(&native))
+                .join("run/manifest.json")
+        ),
+        4
+    );
+}
+
+#[test]
+fn activation_stays_inhibited_when_a_live_launcher_loses_its_writer() {
+    let dir = TestHome::new();
+    let home = dir.path().canonicalize().unwrap();
+    let Some(old) = predecessor(&home) else {
+        return;
+    };
+    let legacy = ok(create(&old, &home, "live-launcher").output().unwrap());
+    let launcher_writer = home.join("launcher-writer");
+    fs::copy(&old, &launcher_writer).unwrap();
+    fs::write(
+        home.join("runs")
+            .join(id(&legacy))
+            .join("candidate-launch-0.sh"),
+        format!(
+            "'{}' 'worker-handshake' '--path' 'fixture'\n",
+            launcher_writer.display()
+        ),
+    )
+    .unwrap();
+    error(
+        staged_gate(&home, &old)
+            .args([
+                "--allow-live-runs",
+                "--target-state-schema",
+                "4",
+                "--",
+                "/bin/cp",
+                NATIVE,
+            ])
+            .arg(&launcher_writer)
+            .output()
+            .unwrap(),
+        "upgrade_predecessor_unavailable",
+    );
+    assert!(home.join(".worker-admission-inhibited").is_file());
+    assert!(home.join(STORE).is_dir());
+    error(
+        create(&old, &home, "before-recovery").output().unwrap(),
+        "upgrade_inhibited",
+    );
+}
+
+#[test]
+fn activation_refuses_unpartitioned_four_even_when_terminal() {
+    let dir = TestHome::new();
+    let home = dir.path().canonicalize().unwrap();
+    let Some(old) = predecessor(&home) else {
+        return;
+    };
+    error(
+        cmd(NATIVE, &home)
+            .args(["run", "upgrade-lock", "--legacy-predecessor"])
+            .arg(home.join("missing-predecessor"))
+            .args(["--predecessor-sha256", &"0".repeat(64), "--", "/bin/true"])
+            .output()
+            .unwrap(),
+        "legacy_writer_unavailable",
+    );
+    let native = ok(create(NATIVE, &home, "unpartitioned").output().unwrap());
+    ok(cmd(NATIVE, &home)
+        .args(["run", "cancel", id(&native)])
+        .output()
+        .unwrap());
+    error(
+        staged_gate(&home, &old)
+            .args(["--", "/bin/true"])
+            .output()
+            .unwrap(),
+        "upgrade_state_schema_incompatible",
+    );
+    assert!(!home.join(STORE).exists());
+    assert!(!home.join(".worker-admission-inhibited").exists());
 }
 
 #[test]
@@ -257,7 +513,10 @@ fn predecessor_key_races_and_unpublished_caller_retry_have_one_owner() {
     let Some(old) = predecessor(&home) else {
         return;
     };
-    install_policy(&home, Some(&old));
+    ok(staged_gate(&home, &old)
+        .args(["--", "/bin/true"])
+        .output()
+        .unwrap());
     let workspace = common::private_tempdir();
     let workspace_path = workspace.path().canonicalize().unwrap();
     let repo = workspace_path.join("repo");
