@@ -201,6 +201,15 @@ pub(crate) fn resolve_name(
     cwd: &Path,
     caller: Option<&CreatorSession>,
 ) -> Result<RunId, CliError> {
+    resolve_name_in(&[root], name, cwd, caller)
+}
+
+pub(crate) fn resolve_name_in(
+    roots: &[&Path],
+    name: &str,
+    cwd: &Path,
+    caller: Option<&CreatorSession>,
+) -> Result<RunId, CliError> {
     let repo = repository_of(cwd)?.ok_or_else(|| {
         CliError::user(
             "resident_name_needs_repository",
@@ -211,7 +220,10 @@ pub(crate) fn resolve_name(
         )
         .with_invalid_value(name)
     })?;
-    let all = live_runs_named(root, name, &repo)?;
+    let mut all = Vec::new();
+    for root in roots {
+        all.extend(live_runs_named(root, name, &repo)?);
+    }
     let (mut own, others): (Vec<NamedRun>, Vec<NamedRun>) =
         all.into_iter().partition(|r| r.creator.as_ref() == caller);
     let scope = scope_label(caller);

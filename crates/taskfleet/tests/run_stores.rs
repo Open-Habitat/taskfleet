@@ -130,6 +130,38 @@ fn partitioned_commands_refuse_aliases_and_duplicate_owners() {
     );
 }
 
+#[test]
+fn create_rechecks_layout_after_admission_wait() {
+    let dir = TestHome::new();
+    let home = dir.path().canonicalize().unwrap();
+    let lock = taskfleet_core::RunLock::acquire(&home.join(".worker-admission.lock")).unwrap();
+    let mut child = create(NATIVE, &home, "activation-race")
+        .env("TASKFLEET_LOG", "info")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    // This log is emitted after routing, before the admission lock is taken.
+    let log = home.join("logs/taskfleet.log.jsonl");
+    while !fs::read_to_string(&log).is_ok_and(|text| text.contains("command dispatched")) {
+        if std::time::Instant::now() >= deadline {
+            let _ = child.kill();
+            panic!(
+                "create did not reach admission: {:?}",
+                child.wait_with_output().unwrap()
+            );
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    install_policy(&home, None);
+    drop(lock);
+    error(child.wait_with_output().unwrap(), "run_store_changed");
+    assert!(!home.join("runs").exists());
+    let out = ok(create(NATIVE, &home, "activation-race").output().unwrap());
+    assert!(home.join(STORE).join("records").join(id(&out)).is_dir());
+}
+
 fn predecessor(home: &Path) -> Option<PathBuf> {
     let old = PathBuf::from(std::env::var_os("TASKFLEET_TEST_PREDECESSOR")?)
         .canonicalize()

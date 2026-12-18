@@ -87,6 +87,7 @@ pub(super) fn admit(root: &Path) -> Result<Gate, CliError> {
         crate::store::active().map_or(root, |stores| stores.root(crate::store::Owner::Legacy));
     let gate = acquire(root, false, DEFAULT_WAIT)?;
     ensure_not_inhibited(root)?;
+    crate::store::check_admission_binding(root)?;
     Ok(gate)
 }
 
@@ -323,6 +324,7 @@ pub(super) fn upgrade(
 ) -> Result<(), CliError> {
     let root = crate::home::root_dir()?;
     let gate = acquire(&root, true, args.wait_secs)?;
+    crate::store::check_admission_binding(&root)?;
     let recover = args.recover;
     if recover {
         if !args.confirm_quiescent {

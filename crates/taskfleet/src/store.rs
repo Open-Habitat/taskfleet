@@ -174,30 +174,32 @@ impl Stores {
     }
 
     pub(crate) fn selector(&self, arg: &str, names: bool) -> Result<(Owner, RunId), CliError> {
-        if let Ok(RunSelector::Exact(id)) = RunSelector::parse(arg) {
-            let owner = self.exact(&id)?;
-            return Ok((owner, id));
-        }
-        let (_, id) = self
-            .select(|root| {
-                let result = if names {
-                    crate::run::resident::resolve_run_ref(root, arg).map(|paths| paths.run_id)
-                } else {
-                    RunSelector::parse(arg)?.resolve(root)
-                };
-                match result {
+        let id = match RunSelector::parse(arg) {
+            Ok(RunSelector::Exact(id)) => id,
+            Ok(RunSelector::Prefix(_)) => {
+                self.select(|root| match RunSelector::parse(arg)?.resolve(root) {
                     Ok(id) => Ok(Some(id)),
-                    Err(e) if matches!(e.code.as_str(), "run_not_found" | "invalid_run_id") => {
-                        Ok(None)
-                    }
+                    Err(e) if e.code == "run_not_found" => Ok(None),
                     Err(e) => Err(e),
+                })?
+                .map(|(_, id)| id)
+                .ok_or_else(|| CliError::user("run_not_found", format!("no run matches {arg:?}")))?
+            }
+            Err(e) if names && taskfleet_core::ResidentPolicy::validate_name(arg).is_ok() => {
+                let cwd = std::env::current_dir().map_err(invalid)?;
+                let creator = crate::home::creator_session()?;
+                match crate::run::resident::resolve_name_in(
+                    &self.roots(),
+                    arg,
+                    &cwd,
+                    creator.as_ref(),
+                ) {
+                    Err(missing) if missing.code == "run_not_found" => return Err(e),
+                    result => result?,
                 }
-            })?
-            .ok_or_else(|| {
-                RunSelector::parse(arg).err().unwrap_or_else(|| {
-                    CliError::user("run_not_found", format!("no run matches {arg:?}"))
-                })
-            })?;
+            }
+            Err(e) => return Err(e),
+        };
         Ok((self.exact(&id)?, id))
     }
 
@@ -297,6 +299,19 @@ pub(crate) fn exact_path(run: &str) -> Result<Option<(Owner, RunPaths)>, CliErro
 
 pub(crate) fn roots(default: &Path) -> Vec<&Path> {
     active().map_or_else(|| vec![default], |stores| stores.roots().to_vec())
+}
+
+/// Call under the logical admission lock. A command can have selected the
+/// unpartitioned layout before a concurrent activation obtained the lock.
+/// Never admit that stale choice after activation releases the lock.
+pub(crate) fn check_admission_binding(home: &Path) -> Result<(), CliError> {
+    if active().is_some() != directory(&home.join("formats"), true)? {
+        return Err(CliError::user(
+            "run_store_changed",
+            "run store changed before admission; retry the same command",
+        ));
+    }
+    Ok(())
 }
 
 pub(crate) fn isolated(root: &Path) -> bool {
