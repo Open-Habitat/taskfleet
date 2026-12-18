@@ -40,9 +40,10 @@ TASKFLEET_HOME="$canonical_home" "$staged_router" run init-isolated --json
 
 This mode is qualified on the platforms in
 `data.state_transition.empty_home_init_platforms` (Linux). It takes the same
-exclusive admission lock as `upgrade-lock`. An absent home is fine, but a
-legacy run, staging entry, key reservation or lease, archival evidence, or
-unrelated inhibit marker stops initialization. Inspect the evidence and use
+exclusive admission lock as `upgrade-lock`. The home may be absent; its parent
+directory must be accessible for syncing the home entry. A legacy run,
+staging entry, key reservation or lease, archival evidence, or unrelated
+inhibit marker stops initialization. Inspect the evidence and use
 the staged gate for a legacy home; do not remove files to make it look empty.
 The command runs no activation program and needs no legacy executable. It
 publishes the new layout as one durable decision. On success, check
@@ -66,7 +67,9 @@ managing legacy work through the router; enrollment does not move either store.
 With no legacy records or staging evidence, a later same-policy `upgrade-lock`
 can survey and activate the native store without enrolling any legacy writer.
 Recover it with the usual `--recover --confirm-quiescent`, still without
-predecessor flags.
+predecessor flags. If an unknown writer or released 0.29.0 creates unpartitioned
+records later, neither activation mode qualifies them. Reconcile that origin
+rather than presenting a 0.28.x executable as its writer.
 
 ### Staged upgrade with a retained predecessor
 

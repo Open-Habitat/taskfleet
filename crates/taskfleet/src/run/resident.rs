@@ -68,7 +68,15 @@ fn resolve_name_or(root: &Path, arg: &str, id_error: CliError) -> Result<RunId, 
         .map_err(|e| CliError::system("io_error", format!("read current directory: {e}")))?;
     let caller = crate::home::creator_session()?;
     match resolve_name(root, arg, &cwd, caller.as_ref()) {
-        Ok(rid) => Ok(rid),
+        Ok(rid) => {
+            // Resolution can wait on Git before scanning runs. Check after
+            // finding a real record: it now prevents empty-home publication,
+            // or a publication that already happened must reject this binding.
+            if crate::store::active().is_none() {
+                crate::store::check_admission_binding(root)?;
+            }
+            Ok(rid)
+        }
         Err(e) if e.code == "ambiguous_run_name" || e.code == "resident_name_other_session" => {
             Err(e)
         }

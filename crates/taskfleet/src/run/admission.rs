@@ -29,7 +29,7 @@ const FILE: &str = ".worker-admission.lock";
 const DEFAULT_WAIT: u64 = 10;
 const INHIBIT: &str = ".worker-admission-inhibited";
 
-pub(super) struct Gate(File);
+pub(crate) struct Gate(File);
 
 fn acquire(root: &Path, exclusive: bool, wait: u64) -> Result<Gate, CliError> {
     std::fs::create_dir_all(root).map_err(|e| io_error(root, e))?;
@@ -97,6 +97,19 @@ pub(super) fn admit(root: &Path) -> Result<Gate, CliError> {
     ensure_not_inhibited(root)?;
     crate::store::check_admission_binding(root)?;
     Ok(gate)
+}
+
+/// Requests whose target arrives after CLI routing (e.g. on stdin) must not
+/// write through a cached unpartitioned binding. Hold SH until the write if
+/// it is still current; an active isolated binding never changes destination.
+pub(crate) fn guard_unpartitioned_writer(root: &Path) -> Result<Option<Gate>, CliError> {
+    if store::active().is_some() {
+        return Ok(None);
+    }
+    // A best-effort repair/sample must not queue behind a fleet activation.
+    let gate = acquire(root, false, 0)?;
+    store::check_admission_binding(root)?;
+    Ok(Some(gate))
 }
 
 fn ensure_not_inhibited(root: &Path) -> Result<(), CliError> {

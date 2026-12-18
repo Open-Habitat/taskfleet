@@ -89,6 +89,13 @@ fn run_inner(
     }
 
     let applied = if args.fix {
+        // Checks can span a layout activation. Do not repair a legacy PID
+        // record discovered via a now-stale unpartitioned binding.
+        let _binding = ctx
+            .root
+            .as_deref()
+            .map(crate::run::guard_unpartitioned_writer)
+            .transpose()?;
         Some(fix::apply(&results))
     } else {
         None

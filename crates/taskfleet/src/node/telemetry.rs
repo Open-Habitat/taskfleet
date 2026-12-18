@@ -68,6 +68,9 @@ pub fn update(args: Args<'_>) -> Result<(), CliError> {
     };
 
     let root = crate::home::root_dir()?;
+    // Stdin can outlast an initialization that committed while we had no
+    // target. Check the cached binding under admission only after reading it.
+    let _binding = crate::run::guard_unpartitioned_writer(&root)?;
     let paths = match crate::store::exact_path(request.run_id.as_str())? {
         Some((crate::store::Owner::Legacy, _)) => return legacy_update(&request, args.spec),
         Some((crate::store::Owner::Native, paths)) => paths,

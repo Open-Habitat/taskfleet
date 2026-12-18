@@ -310,7 +310,7 @@ impl Stores {
     pub(crate) fn warn_unqualified(root: &Path, run_id: &RunId, warnings: &mut Vec<String>) {
         if active().is_some_and(|s| s.unqualified() && s.home == root) {
             warnings.push(format!(
-                "legacy run {run_id} has an unqualified writer; enroll it via the staged run upgrade-lock gate before managing this run",
+                "legacy run {run_id} has an unqualified writer; use the staged run upgrade-lock gate for a qualified 0.28.x predecessor, or reconcile an incompatible origin first",
             ));
         }
     }
@@ -318,7 +318,7 @@ impl Stores {
     pub(crate) fn legacy_unqualified() -> CliError {
         CliError::user(
             "legacy_writer_unqualified",
-            "no qualified writer for runs/; enroll the authenticated legacy writer with run upgrade-lock --legacy-predecessor <path> --predecessor-sha256 <digest>",
+            "no qualified writer for runs/; enroll an authenticated 0.28.x writer using run upgrade-lock --legacy-predecessor <path> --predecessor-sha256 <digest>, or reconcile an incompatible origin first",
         )
     }
 

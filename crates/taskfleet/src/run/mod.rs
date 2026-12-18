@@ -5,6 +5,7 @@
 //! single `dispatch` entry point called from `cli.rs`.
 
 mod admission;
+pub(crate) use admission::guard_unpartitioned_writer;
 pub mod ask;
 pub mod attach;
 pub mod attention;

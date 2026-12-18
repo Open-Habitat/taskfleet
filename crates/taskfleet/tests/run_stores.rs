@@ -479,6 +479,68 @@ fn later_predecessor_work_stays_separate_until_explicit_enrollment() {
     );
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn telemetry_waiting_on_stdin_cannot_write_late_legacy_work() {
+    let dir = TestHome::new();
+    let home = dir.path().canonicalize().unwrap();
+    let Some(old) = predecessor(&home) else {
+        return;
+    };
+    let mut child = cmd(NATIVE, &home)
+        .args(["node", "telemetry", "update", "--input-file", "-"])
+        .env("TASKFLEET_LOG", "info")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let log = home.join("logs/taskfleet.log.jsonl");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while !fs::read_to_string(&log).is_ok_and(|text| text.contains("Telemetry")) {
+        if std::time::Instant::now() >= deadline {
+            let _ = child.kill();
+            panic!(
+                "telemetry did not reach stdin: {:?}",
+                child.wait_with_output().unwrap()
+            );
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    ok(init(&home).output().unwrap());
+    let legacy = ok(create(&old, &home, "late-telemetry").output().unwrap());
+    let run_id = id(&legacy);
+    let payload = home.join("node.json");
+    write_private_file(&payload, br#"{"kind":"spinoff"}"#);
+    ok(cmd(&old, &home)
+        .args([
+            "event",
+            "create",
+            run_id,
+            "--kind",
+            "node.created",
+            "--node-id",
+            "n-0001",
+            "--from-file",
+        ])
+        .arg(&payload)
+        .output()
+        .unwrap());
+    serde_json::to_writer(
+        child.stdin.take().unwrap(),
+        &json!({
+            "schema_version": 1,
+            "protocol_version": 1,
+            "run_id": run_id,
+            "node_id": "n-0001",
+            "attempt": 0,
+            "state": "agent_active"
+        }),
+    )
+    .unwrap();
+    error(child.wait_with_output().unwrap(), "run_store_changed");
+}
+
 #[test]
 fn predecessor_routes_legacy_mutations_but_cannot_write_native_run_or_reclaim_key() {
     let dir = TestHome::new();
