@@ -470,11 +470,11 @@ pub(crate) fn checked_live_path(paths: &RunPaths, recorded: &str) -> Result<Path
         .parent()
         .and_then(Path::parent)
         .ok_or("run path has no state root")?;
-    let expected_parent = PathBuf::from(".creating")
+    let expected_parent = taskfleet_core::staging_dir(state_root)
         .join("pi-sessions")
         .join(paths.run_id.as_str());
     if relative.is_absolute()
-        || relative.parent() != Some(expected_parent.as_path())
+        || state_root.join(&relative).parent() != Some(expected_parent.as_path())
         || relative
             .components()
             .any(|component| matches!(component, std::path::Component::ParentDir))
@@ -489,7 +489,7 @@ pub(crate) fn checked_live_path(paths: &RunPaths, recorded: &str) -> Result<Path
 /// failure to delete a tiny adapter artifact must not veto evidence teardown.
 fn remove_message_adapter(paths: &RunPaths, attempt: u32) {
     if let Some(state_root) = paths.root.parent().and_then(Path::parent) {
-        let dir = state_root.join(".creating");
+        let dir = taskfleet_core::staging_dir(state_root);
         remove_message_socket(paths, attempt);
         let _ = std::fs::remove_file(dir.join(format!("message-{}.ts", paths.run_id)));
         // A resident's last round marker (ADR 0003); earlier ones are removed
@@ -505,8 +505,7 @@ fn remove_message_adapter(paths: &RunPaths, attempt: u32) {
 fn remove_message_socket(paths: &RunPaths, attempt: u32) {
     if let Some(state_root) = paths.root.parent().and_then(Path::parent) {
         let _ = std::fs::remove_file(
-            state_root
-                .join(".creating")
+            taskfleet_core::staging_dir(state_root)
                 .join(format!("message-{}-{attempt}.sock", paths.run_id)),
         );
     }

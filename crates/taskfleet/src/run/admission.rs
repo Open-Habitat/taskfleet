@@ -83,6 +83,8 @@ fn io_error(path: &Path, e: io::Error) -> CliError {
 /// Acquired before any create-side idempotency or per-run lock and held until
 /// the create call returns, including child publication and replay repair.
 pub(super) fn admit(root: &Path) -> Result<Gate, CliError> {
+    let root =
+        crate::store::active().map_or(root, |stores| stores.root(crate::store::Owner::Legacy));
     let gate = acquire(root, false, DEFAULT_WAIT)?;
     ensure_not_inhibited(root)?;
     Ok(gate)

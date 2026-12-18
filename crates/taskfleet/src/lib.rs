@@ -25,6 +25,7 @@ mod run_worker;
 mod self_exec;
 mod session;
 mod skill;
+mod store;
 mod supervise;
 mod worker_handshake;
 

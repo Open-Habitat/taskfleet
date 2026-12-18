@@ -350,9 +350,7 @@ impl ResidentLock {
 /// Marker whose existence tells the bundled Pi adapter of `attempt` to shut
 /// Pi down at its next settled boundary (the attempt reported its round).
 pub(crate) fn round_marker_path(state_root: &Path, run_id: &str, attempt: u32) -> PathBuf {
-    state_root
-        .join(".creating")
-        .join(format!("round-{run_id}-{attempt}.reported"))
+    taskfleet_core::staging_dir(state_root).join(format!("round-{run_id}-{attempt}.reported"))
 }
 
 /// Resident round state as the read surfaces name it.

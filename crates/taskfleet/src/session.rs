@@ -155,7 +155,7 @@ fn scan_candidates(
     deadline: Instant,
     payload: &mut MaintainPayload,
 ) -> Result<Vec<Candidate>, CliError> {
-    let runs = root.join("runs");
+    let runs = taskfleet_core::runs_dir(root);
     let entries = match std::fs::read_dir(&runs) {
         Ok(entries) => entries,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),

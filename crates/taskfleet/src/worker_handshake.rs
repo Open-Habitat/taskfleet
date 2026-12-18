@@ -186,8 +186,11 @@ fn validate_handshake_path(
             format!("resolve state root {}: {e}", root.display()),
         )
     })?;
-    let staging_parent = canonical_root.join(".creating").join("runs").join(run_id);
-    let published_parent = canonical_root.join("runs").join(run_id);
+    let staging = taskfleet_core::staging_dir(&canonical_root);
+    let staged_runs = taskfleet_core::runs_dir(&staging);
+    let published_runs = taskfleet_core::runs_dir(&canonical_root);
+    let staging_parent = staged_runs.join(run_id);
+    let published_parent = published_runs.join(run_id);
     let parent = path.parent().ok_or_else(|| {
         CliError::system(
             "worker_handshake_path_invalid",
@@ -217,10 +220,10 @@ fn validate_handshake_path(
             "handshake filename is not bound to this node attempt",
         ));
     }
-    let mut components = vec![canonical_root.join("runs"), expected_parent.clone()];
+    let mut components = vec![published_runs, expected_parent.clone()];
     if expected_parent == staging_parent {
-        components.insert(0, canonical_root.join(".creating"));
-        components.insert(1, canonical_root.join(".creating/runs"));
+        components.insert(0, staging);
+        components.insert(1, staged_runs);
     }
     for component in components {
         let meta = std::fs::symlink_metadata(&component).map_err(|e| {
@@ -263,8 +266,7 @@ fn prepare_pi_session(
         ));
     }
     let expected_name = format!("pi-session-{session_id}.jsonl");
-    let expected_parent = state_root
-        .join(".creating")
+    let expected_parent = taskfleet_core::staging_dir(state_root)
         .join("pi-sessions")
         .join(run_id);
     if session_path.parent() != Some(expected_parent.as_path())

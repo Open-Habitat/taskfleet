@@ -312,7 +312,9 @@ pub(crate) fn run() -> ExitCode {
         let Command::WorkerHandshake(args) = cli.command else {
             unreachable!("variant checked above")
         };
-        return match crate::worker_handshake::dispatch(args) {
+        return match crate::store::verify_internal_root(&args.state_root)
+            .and_then(|()| crate::worker_handshake::dispatch(args))
+        {
             Ok(()) => ExitCode::SUCCESS,
             Err(error) => {
                 error.emit();
@@ -322,7 +324,9 @@ pub(crate) fn run() -> ExitCode {
     }
 
     if let Command::ClaudeHook(args) = cli.command {
-        return match crate::claude_hooks::dispatch(args) {
+        return match crate::store::verify_internal_root(&args.state_root)
+            .and_then(|()| crate::claude_hooks::dispatch(args))
+        {
             Ok(()) => ExitCode::SUCCESS,
             Err(error) => {
                 error.emit();
@@ -334,6 +338,7 @@ pub(crate) fn run() -> ExitCode {
     let internal_worker_root = matches!(&cli.command, Command::RunWorker(_))
         .then(|| std::env::var_os("TASKFLEET_INTERNAL_WORKER_STATE_ROOT").map(PathBuf::from))
         .flatten();
+    let bound_worker = internal_worker_root.is_some();
     let repository_source = match &cli.command {
         Command::Run {
             action: crate::run::RunAction::Create { source_repo, .. },
@@ -341,6 +346,11 @@ pub(crate) fn run() -> ExitCode {
         _ => crate::home::RepositorySource::NotApplicable,
     };
     if let Err(err) = crate::home::initialize(internal_worker_root, repository_source) {
+        err.emit();
+        return ExitCode::from(err.kind as u8);
+    }
+
+    if let Err(err) = route_command(&cli.command, bound_worker) {
         err.emit();
         return ExitCode::from(err.kind as u8);
     }
@@ -415,6 +425,127 @@ pub(crate) fn run() -> ExitCode {
             ExitCode::from(e.kind as u8)
         }
     }
+}
+
+/// Resolve the owner before any command can acquire an exclusive run lock
+/// (whose replay is itself a write). Full IDs are required on routed controls.
+fn route_command(command: &Command, bound_worker: bool) -> Result<(), CliError> {
+    use crate::{
+        event::EventAction as Event,
+        node::NodeAction as Node,
+        run::{RunAction as Run, SessionAction as RunSession},
+        store::Owner,
+    };
+
+    let home = crate::home::logical_root()?;
+    if bound_worker {
+        return crate::store::verify_internal_root(&home);
+    }
+    let Some(stores) = crate::store::initialize(&home)? else {
+        return Ok(());
+    };
+    let mut selector = None;
+    let mut names = false;
+    let mut current = false;
+    let mut write = command_writes_state(command);
+    let mut owner = Owner::Native;
+    match command {
+        Command::Run { action } => match action {
+            Run::Create { parent_run_id, .. } => {
+                if let Some(id) = parent_run_id {
+                    owner = stores.exact(&crate::run::parse_run_id(id)?)?;
+                }
+            }
+            Run::Show {
+                run_id,
+                current: here,
+            } => {
+                selector = run_id.as_deref();
+                current = *here;
+                names = true;
+            }
+            Run::Message { run_id, .. }
+            | Run::Answer { run_id, .. }
+            | Run::Escalate { run_id, .. } => {
+                selector = Some(run_id);
+            }
+            Run::Land { run, .. } | Run::Interrupt { run, .. } => selector = Some(run),
+            Run::Attach { run_id }
+            | Run::Cancel { run_id, .. }
+            | Run::Merge { run_id, .. }
+            | Run::Salvage { run_id, .. }
+            | Run::Discard { run_id, .. }
+            | Run::SettlementIntent { run_id, .. }
+            | Run::Reattach { run_id, .. } => selector = Some(run_id),
+            Run::Session { action } => {
+                selector = Some(match action {
+                    RunSession::Reserve { run_id, .. }
+                    | RunSession::Bind { run_id, .. }
+                    | RunSession::Update { run_id, .. }
+                    | RunSession::Fence { run_id, .. } => run_id,
+                });
+            }
+            Run::UpgradeLock { .. } => {
+                return Err(CliError::user(
+                    "partitioned_upgrade_unqualified",
+                    "the single-store upgrade gate cannot activate a partitioned home",
+                ))
+            }
+            Run::List { .. } | Run::Wait { .. } => (),
+        },
+        Command::Node { action } => match action {
+            Node::Ask {
+                run_id,
+                current: here,
+                ..
+            } => {
+                selector = run_id.as_deref();
+                current = *here;
+            }
+            Node::List { run_id, .. }
+            | Node::Show { run_id, .. }
+            | Node::Report { run_id, .. }
+            | Node::RoundReport { run_id, .. } => selector = Some(run_id),
+            Node::Telemetry { .. } => (), // resolves the validated request itself (including stdin)
+        },
+        Command::Event { action } => match action {
+            Event::Create { run_id, .. } | Event::Tail { run_id, .. } => selector = Some(run_id),
+        },
+        Command::Supervise(args) => {
+            if stores.exact(&crate::run::parse_run_id(&args.run_id)?)? != Owner::Native {
+                return Err(CliError::user(
+                    "foreign_run_store",
+                    "supervisor must be launched by the owning writer; use run reattach",
+                ));
+            }
+        }
+        Command::RunWorker(_) => {
+            return Err(CliError::user(
+                "foreign_run_store",
+                "partitioned worker needs its private launcher binding",
+            ))
+        }
+        // doctor repair must not sweep/repair the predecessor's event logs.
+        // Its diagnostic views read both stores; repair acts only on native.
+        Command::Doctor(_) | Command::Session { .. } => (),
+        _ => {
+            write = false;
+        }
+    }
+    if let Some(arg) = selector {
+        owner = if write {
+            stores.exact(&crate::run::parse_run_id(arg)?)?
+        } else {
+            stores.selector(arg, names)?.0
+        };
+    } else if current {
+        owner = stores.current()?.0;
+    }
+    if write && owner == Owner::Legacy {
+        return Err(stores.legacy_exec());
+    }
+    crate::home::bind_run_root(stores.root(owner));
+    Ok(())
 }
 
 fn command_writes_state(command: &Command) -> bool {
@@ -1059,7 +1190,7 @@ fn init_logging(command_writes_state: bool) -> LoggingInit {
 }
 
 fn log_path() -> Option<PathBuf> {
-    crate::home::root_dir()
+    crate::home::logical_root()
         .ok()
         .map(|root| root.join("logs").join(crate::home::LOG_FILE_NAME))
 }

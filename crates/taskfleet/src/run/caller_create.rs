@@ -222,13 +222,15 @@ pub(super) fn run(args: &Args<'_>) -> Result<(), CliError> {
             started_at: Timestamp::now(),
             materializer_lease_path: Some(lease.path().display().to_string()),
         },
-    );
+    )
+    .in_store(&root);
     proposed.caller_plan = Some(Box::new(plan));
     let (record, lease_guard, replay) =
         match idempotency::reserve(Some(&repo_string), Some(&source), &key, &proposed)? {
             Reservation::Reserved => (proposed, lease, false),
             Reservation::AlreadyReserved(existing) => {
                 drop(lease);
+                existing.require_owner(&root, true)?;
                 let Some(ref old_plan) = existing.caller_plan else {
                     return Err(CliError::user(
                         "idempotency_key_conflict",
@@ -258,7 +260,7 @@ pub(super) fn run(args: &Args<'_>) -> Result<(), CliError> {
     let run_id =
         RunId::parse_str(id).map_err(|e| CliError::system("corrupt_state", e.to_string()))?;
     let public = run_paths_exact(&root, &run_id)?;
-    let stage_root = root.join(".creating");
+    let stage_root = taskfleet_core::staging_dir(&root);
     let staged_dir = taskfleet_core::run_dir(&stage_root, &run_id);
     let staging =
         taskfleet_core::RunPaths::from_validated(&staged_dir, run_id.clone()).map_err(from_core)?;
@@ -370,7 +372,7 @@ pub(super) fn run(args: &Args<'_>) -> Result<(), CliError> {
         verify(&repo, &source, plan).map_err(|e| uncertain(id, plan, &e.message))?;
         std::fs::rename(&staged_dir, &public.root)
             .map_err(|e| uncertain(id, plan, &format!("publish run: {e}")))?;
-        std::fs::File::open(root.join("runs"))
+        std::fs::File::open(taskfleet_core::runs_dir(&root))
             .and_then(|f| f.sync_all())
             .map_err(|e| uncertain(id, plan, &format!("sync published run: {e}")))?;
         std::fs::File::open(&stage_root)

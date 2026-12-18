@@ -43,7 +43,7 @@ fn attempt_suffixed(stem: &str) -> Option<&str> {
 /// leftovers and must never veto teardown; a directory or anything else that
 /// is not a plain file or socket is left alone. Returns the names removed.
 pub(crate) fn remove_for_terminal_run(state_root: &Path, run_id: &str) -> Vec<String> {
-    let dir = state_root.join(".creating");
+    let dir = taskfleet_core::staging_dir(state_root);
     let Ok(entries) = std::fs::read_dir(&dir) else {
         return Vec::new();
     };

@@ -207,7 +207,27 @@ impl RunPaths {
 /// handed a `..` or absolute component — closing the same traversal vector the
 /// per-run [`RunPaths`] helpers close for node ids.
 pub fn run_dir(root: &Path, run_id: &RunId) -> PathBuf {
-    root.join("runs").join(run_id.as_str())
+    runs_dir(root).join(run_id.as_str())
+}
+
+/// The private schema-4 store is deliberately not an old-style home, even
+/// when a predecessor is started with its path as `TASKFLEET_HOME`.
+pub const FORMAT_FOUR: &str = "formats/4";
+const FORMAT_FOUR_STAGE: &str = "formats/4/.stage";
+
+/// Published or staging run collection, according to its physical root.
+pub fn runs_dir(root: &Path) -> PathBuf {
+    let isolated = root.ends_with(FORMAT_FOUR) || root.ends_with(FORMAT_FOUR_STAGE);
+    root.join(if isolated { "records" } else { "runs" })
+}
+
+/// Unpublished runs and attempt-bound control files for this physical root.
+pub fn staging_dir(root: &Path) -> PathBuf {
+    root.join(if root.ends_with(FORMAT_FOUR) {
+        ".stage"
+    } else {
+        ".creating"
+    })
 }
 
 #[cfg(test)]

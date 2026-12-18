@@ -252,13 +252,12 @@ pub fn run(
                 "worker has no native Pi session identity",
             )
         })?;
-        let socket = root.join(".creating").join(format!(
+        let socket = taskfleet_core::staging_dir(&root).join(format!(
             "message-{}-{}.sock",
             paths.run_id, evidence.attempt
         ));
-        let extension = root
-            .join(".creating")
-            .join(format!("message-{}.ts", paths.run_id));
+        let extension =
+            taskfleet_core::staging_dir(&root).join(format!("message-{}.ts", paths.run_id));
         if !extension.is_file() {
             return Err(CliError::user(
                 "message_unsupported",
@@ -274,9 +273,8 @@ pub fn run(
         let seq = append_and_apply_unlocked(&witness, &paths, "worker.message.attempted", Some(&node_id), Some(&id), json!({"message_id":id,"sender":whoami(),"sender_uid":unsafe { libc::geteuid() },"adapter":"pi-extension-v1","bytes":text.len(),"attempt":evidence.attempt})).map_err(from_core)?;
         (evidence.session_id.clone(), evidence.attempt, seq)
     };
-    let socket = root
-        .join(".creating")
-        .join(format!("message-{}-{attempt}.sock", paths.run_id));
+    let socket =
+        taskfleet_core::staging_dir(&root).join(format!("message-{}-{attempt}.sock", paths.run_id));
     let result = deliver(&socket, &id, &session, &text);
     // A failed connect sent nothing. Once connected, a timeout is unknown:
     // Pi may have accepted the message before the acknowledgement was lost.

@@ -290,6 +290,7 @@ pub fn run(mut args: Args<'_>) -> Result<(), CliError> {
                 args.source_branch.as_deref(),
                 key,
             )? {
+                existing.require_owner(&root, args.parent_run_id.is_none())?;
                 if existing.caller_plan.is_some() {
                     return Err(CliError::user(
                         "idempotency_key_conflict",
@@ -500,7 +501,17 @@ pub fn run(mut args: Args<'_>) -> Result<(), CliError> {
 
     // Resolve before writing the new run. Replay above keeps its original
     // attribution even if the caller has since changed worktrees.
-    let created_by_run_id = super::ownership::creator_in_cwd(&root)?;
+    let mut created_by_run_id = None;
+    for store in crate::store::roots(&root) {
+        if let Some(id) = super::ownership::creator_in_cwd(store)? {
+            if created_by_run_id.replace(id).is_some() {
+                return Err(CliError::user(
+                    "ambiguous_run_store",
+                    "both stores claim the creating worktree",
+                ));
+            }
+        }
+    }
     let created_by_session = crate::home::creator_session()?;
 
     let run_id = new_run_id();
@@ -516,7 +527,14 @@ pub fn run(mut args: Args<'_>) -> Result<(), CliError> {
                 CliError::system("io_error", format!("read current directory: {e}"))
             })?,
         };
-        super::resident::ensure_name_free(&root, &policy.name, &repo, created_by_session.as_ref())?;
+        for root in crate::store::roots(&root) {
+            super::resident::ensure_name_free(
+                root,
+                &policy.name,
+                &repo,
+                created_by_session.as_ref(),
+            )?;
+        }
     }
 
     if args.dry_run {
@@ -562,7 +580,7 @@ pub fn run(mut args: Args<'_>) -> Result<(), CliError> {
             materializer_lease_path: Some(lease.path().display().to_string()),
         };
         materializer_lease = Some(lease);
-        let proposed = idempotency::ReservationRecord::new(&run_id, creator);
+        let proposed = idempotency::ReservationRecord::new(&run_id, creator).in_store(&root);
         let mut observed = match idempotency::reserve(
             args.source_repo.as_deref(),
             args.source_branch.as_deref(),
@@ -576,6 +594,12 @@ pub fn run(mut args: Args<'_>) -> Result<(), CliError> {
             let Some(existing) = observed.take() else {
                 break;
             };
+            if existing.schema_version != proposed.schema_version {
+                if let Some(lease) = &materializer_lease {
+                    lease.close_on_exec()?;
+                }
+            }
+            existing.require_owner(&root, !is_child)?;
             if existing.caller_plan.is_some() {
                 return Err(CliError::user(
                     "idempotency_key_conflict",
@@ -659,6 +683,10 @@ pub fn run(mut args: Args<'_>) -> Result<(), CliError> {
                             };
                             break;
                         };
+                        if current.schema_version != proposed.schema_version {
+                            observed = Some(current);
+                            break;
+                        }
                         if !matches!(
                             classify_existing_reservation(&root, &current, Timestamp::now())?,
                             ExistingReservation::CreatorLive
@@ -684,9 +712,14 @@ pub fn run(mut args: Args<'_>) -> Result<(), CliError> {
                     // upgrade has already moved the staging directory aside.
                     for id in std::iter::once(&existing.run_id).chain(&existing.stale_run_ids) {
                         let id = parse_run_id(id)?;
-                        let staged = taskfleet_core::run_dir(&root.join(".creating"), &id);
+                        let staged =
+                            taskfleet_core::run_dir(&taskfleet_core::staging_dir(&root), &id);
                         let abandoned = root
-                            .join(super::upgrade_survey::ABANDONED_DIR)
+                            .join(if crate::store::isolated(&root) {
+                                "abandoned"
+                            } else {
+                                super::upgrade_survey::ABANDONED_DIR
+                            })
                             .join(id.as_str())
                             .join("run");
                         for dir in [staged, abandoned] {
@@ -753,7 +786,7 @@ pub fn run(mut args: Args<'_>) -> Result<(), CliError> {
     // A harness/client timeout while native materialization is waiting for a
     // loaded headless tmux session leaves no manifest that `run list`/`run wait` could mistake
     // for an accepted run.
-    let staging_root = root.join(".creating");
+    let staging_root = taskfleet_core::staging_dir(&root);
     ensure_root(&staging_root).map_err(from_core)?;
     for stale_run_id in &reclaimed_staging_runs {
         let stale_id = parse_run_id(stale_run_id)?;

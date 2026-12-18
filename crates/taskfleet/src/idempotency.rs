@@ -221,7 +221,48 @@ pub struct CallerPlan {
     pub base_sha: String,
 }
 
+/// Reservation schema 2 binds the key to the isolated schema-4 store. Both
+/// predecessor create modes refuse it under the same per-key lock.
+const ISOLATED_RESERVATION: u32 = 2;
+
 impl ReservationRecord {
+    pub fn in_store(mut self, root: &Path) -> Self {
+        if crate::store::isolated(root) {
+            self.schema_version = ISOLATED_RESERVATION;
+        }
+        self
+    }
+
+    pub fn require_owner(&self, root: &Path, may_follow_legacy: bool) -> Result<(), CliError> {
+        match (crate::store::isolated(root), self.schema_version) {
+            (true, ISOLATED_RESERVATION) | (false, 0 | 1) => Ok(()),
+            (true, 0 | 1) if may_follow_legacy => {
+                let stores = crate::store::active().expect("isolated creation has a policy");
+                // The old writer owns its retry even while it is still staging.
+                // Never reinterpret its stale IDs/lease as native authority.
+                let path = taskfleet_core::run_dir(root, &crate::run::parse_run_id(&self.run_id)?);
+                if !matches!(path.symlink_metadata(), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+                {
+                    return Err(CliError::user(
+                        "ambiguous_run_store",
+                        format!(
+                            "legacy reservation overlaps or cannot exclude native run {}",
+                            self.run_id
+                        ),
+                    ));
+                }
+                Err(stores.legacy_exec())
+            }
+            _ => Err(CliError::user(
+                "idempotency_store_conflict",
+                format!(
+                    "key belongs to another run store (run {}); retry with its owning writer",
+                    self.run_id
+                ),
+            )),
+        }
+    }
+
     pub fn new(run_id: &str, creator: CreatorLease) -> Self {
         Self {
             schema_version: 1,
@@ -238,7 +279,7 @@ pub fn lookup(
     branch: Option<&str>,
     key: &str,
 ) -> Result<Option<ReservationRecord>, CliError> {
-    let root = home::root_dir()?;
+    let root = home::logical_root()?;
     lookup_in(&root, repo, branch, key)
 }
 
@@ -299,7 +340,7 @@ pub fn reserve(
     key: &str,
     record: &ReservationRecord,
 ) -> Result<Reservation, CliError> {
-    let root = home::root_dir()?;
+    let root = home::logical_root()?;
     reserve_in(&root, repo, branch, key, record)
 }
 
@@ -344,7 +385,7 @@ pub fn reclaim(
     replacement: &ReservationRecord,
     published_manifest: &Path,
 ) -> Result<Reclaim, CliError> {
-    let root = home::root_dir()?;
+    let root = home::logical_root()?;
     reclaim_in(
         &root,
         repo,
@@ -435,11 +476,11 @@ fn read_record(path: &Path) -> Result<Option<ReservationRecord>, CliError> {
                 format!("parse {}: {e}", path.display()),
             )
         })?;
-        if record.schema_version != 1 {
+        if !matches!(record.schema_version, 1 | ISOLATED_RESERVATION) {
             return Err(CliError::system(
                 "idempotency_record_unsupported",
                 format!(
-                    "reservation {} has unsupported schema_version {} (supported: 1)",
+                    "reservation {} has unsupported schema_version {} (supported: 1, 2)",
                     path.display(),
                     record.schema_version
                 ),
@@ -543,7 +584,7 @@ pub fn finish_stale_cleanup(
     key: &str,
     run_id: &str,
 ) -> Result<(), CliError> {
-    let root = home::root_dir()?;
+    let root = home::logical_root()?;
     with_key_lock(&root, repo, branch, key, || {
         let path = file_path_in(&root, repo, branch, key);
         let Some(mut record) = read_record(&path)? else {
@@ -581,7 +622,7 @@ pub fn release(
     key: &str,
     run_id: &str,
 ) -> Result<(), CliError> {
-    let root = home::root_dir()?;
+    let root = home::logical_root()?;
     release_in(&root, repo, branch, key, run_id)
 }
 

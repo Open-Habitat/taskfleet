@@ -1143,10 +1143,14 @@ pub fn dispatch(action: RunAction, spec: &OutputSpec, warnings: &[String]) -> Re
             progress,
             poll_interval,
         } => wait::run(wait::Args {
-            run_ids: run_id
-                .into_iter()
-                .map(resident::canonical_run_arg)
-                .collect::<Result<_, _>>()?,
+            run_ids: if crate::store::active().is_some() {
+                run_id
+            } else {
+                run_id
+                    .into_iter()
+                    .map(resident::canonical_run_arg)
+                    .collect::<Result<_, _>>()?
+            },
             any,
             timeout,
             check_in,
@@ -1521,7 +1525,7 @@ pub fn status_kebab(s: taskfleet_core::Status) -> &'static str {
 
 /// `<root>/runs/`.
 pub fn runs_root(root: &Path) -> PathBuf {
-    root.join("runs")
+    taskfleet_core::runs_dir(root)
 }
 
 /// Map a `core::Error` into a `CliError`.

@@ -55,11 +55,12 @@ fn directory(path: &Path) -> Result<File, CliError> {
 /// Existing directories are checked, never chmodded. mkdirat creates missing
 /// components with private permissions and openat refuses redirected ancestors.
 pub(super) fn preflight(root: &Path) -> Result<(), CliError> {
+    let staging = taskfleet_core::staging_dir(root);
     for (path, private_count) in [
         (root.to_path_buf(), 1),
-        (root.join(".creating"), 2),
-        (root.join("runs"), 2),
-        (root.join(".creating/runs"), 3),
+        (staging.clone(), 2),
+        (taskfleet_core::runs_dir(root), 2),
+        (taskfleet_core::runs_dir(&staging), 3),
     ] {
         open_directory(&path, private_count, true)
             .and_then(|dir| dir.sync_all().map_err(|e| e.to_string()))

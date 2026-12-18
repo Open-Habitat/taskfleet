@@ -20,7 +20,14 @@ pub fn check(ctx: &Ctx) -> Vec<CheckResult> {
         // double-report here.
         return Vec::new();
     };
-    let runs_dir = root.join("runs");
+    crate::store::roots(root)
+        .into_iter()
+        .flat_map(check_store)
+        .collect()
+}
+
+fn check_store(root: &std::path::Path) -> Vec<CheckResult> {
+    let runs_dir = taskfleet_core::runs_dir(root);
 
     let entries = match std::fs::read_dir(&runs_dir) {
         Ok(e) => e,

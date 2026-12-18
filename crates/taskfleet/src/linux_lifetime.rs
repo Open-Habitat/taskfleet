@@ -97,6 +97,7 @@ pub(crate) fn service(unit: &str, kind: &str, cwd: &Path) -> Result<Command, Cli
                     | "TASKFLEET_READINESS_FD"
                     | "TASKFLEET_READINESS_FILE"
                     | "TASKFLEET_CREATOR_SESSION"
+                    | crate::home::HOME_ENV
                     | crate::home::PI_TRUST_DEFAULT_ENV
             )
         ) {
@@ -123,7 +124,7 @@ pub(crate) fn service(unit: &str, kind: &str, cwd: &Path) -> Result<Command, Cli
     cmd.arg(format!("--setenv=XDG_RUNTIME_DIR={}", runtime.display()));
     cmd.arg(format!(
         "--setenv=TASKFLEET_HOME={}",
-        crate::home::root_dir()?.display()
+        crate::home::logical_root()?.display()
     ));
     // Never reuse an address pointing into a calling service's namespace.
     let bus = format!("unix:path={}/bus", runtime.display());

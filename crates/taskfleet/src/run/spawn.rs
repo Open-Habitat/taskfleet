@@ -338,7 +338,7 @@ pub fn write_agent_launcher_with(
         // directory that publication renames. This lets Pi start before
         // publication (preserving the live-worker transaction) while never
         // touching Pi's global/default session tree.
-        let creating = state_root.join(".creating");
+        let creating = taskfleet_core::staging_dir(&state_root);
         ensure_private_directory(&creating)?;
         let sessions = creating.join("pi-sessions");
         ensure_private_directory(&sessions)?;
@@ -408,6 +408,20 @@ pub fn write_agent_launcher_with(
     let mut inner_body =
         b"#!/bin/sh\nset -eu\nunset TASKFLEET_CREATOR_SESSION\nunset TASKFLEET_PI_TRUST_DEFAULT\n"
             .to_vec();
+    if crate::store::isolated(&state_root) {
+        let bin = crate::store::worker_bin(&state_root, &self_exe)?;
+        // A script (not a symlink) fails here if its retained target is gone.
+        // Searching PATH past a broken symlink would silently use an old CLI.
+        let mut wrapper = b"#!/bin/sh\nexec ".to_vec();
+        wrapper.extend_from_slice(&shell_literal_path(&self_exe));
+        wrapper.extend_from_slice(b" \"$@\"\n");
+        write_executable(&bin.join("taskfleet"), &wrapper)?;
+        inner_body.extend_from_slice(b"export TASKFLEET_HOME=");
+        inner_body.extend_from_slice(&shell_literal_path(&crate::home::logical_root()?));
+        inner_body.extend_from_slice(b"\nexport PATH=");
+        inner_body.extend_from_slice(&shell_literal_path(&bin));
+        inner_body.extend_from_slice(b":\"$PATH\"\n");
+    }
     if options.model_resolver.is_some() != options.route.is_some() {
         return Err(CliError::system(
             "io_error",
@@ -469,7 +483,7 @@ pub fn write_agent_launcher_with(
     inner_body.extend_from_slice(b"\n");
     if selected.harness == "pi" {
         // Stable outside the staging directory: publication renames the run tree.
-        let control_dir = state_root.join(".creating");
+        let control_dir = taskfleet_core::staging_dir(&state_root);
         ensure_private_directory(&control_dir)?;
         let extension = control_dir.join(format!("message-{run_id}.ts"));
         private_session_guard.1 = Some(extension.clone());

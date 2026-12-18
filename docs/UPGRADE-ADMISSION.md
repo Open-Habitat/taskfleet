@@ -18,6 +18,23 @@ its parent exits. The lock is not process-tree containment. A nonzero exit
 also leaves admission inhibited, even if the installation looks unchanged.
 Keep activation synchronous; no detached installers or post-exit writes.
 
+## Partitioned run stores (not yet qualified for activation)
+
+The 0.29.x router understands a partitioned home, but this implementation does
+not provision one or change an installation's deployment policy. Do not use
+this build as a shared-home upgrade from 0.28.x. An already-partitioned home
+refuses the single-store `upgrade-lock`: surveying just one side cannot
+qualify an install or a rollback. A malformed or partially provisioned
+partition never falls back to writing schema 4 under `runs/`.
+
+The public home stays the same. Legacy records remain in `runs/`; isolated
+schema-4 records live in `formats/4/records/`. Read clients must use the CLI
+rather than glob a physical directory. `run list` and `run wait` combine the
+stores; routed controls use full run IDs. If a legacy writer is unavailable,
+reads are still possible, but legacy mutations refuse instead of replaying
+with the schema-4 reducer. The admission step must authenticate and retain
+the original executables; path selection on its own is not upgrade admission.
+
 ## Residents waiting between rounds
 
 A named resident (`run create --resident`) whose worker has reported its round

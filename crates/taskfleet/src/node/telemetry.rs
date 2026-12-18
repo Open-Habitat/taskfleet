@@ -68,11 +68,15 @@ pub fn update(args: Args<'_>) -> Result<(), CliError> {
     };
 
     let root = crate::home::root_dir()?;
-    let paths = RunPaths::new(
-        runs_root(&root).join(request.run_id.as_str()),
-        request.run_id.as_str(),
-    )
-    .map_err(crate::run::from_core)?;
+    let paths = match crate::store::exact_path(request.run_id.as_str())? {
+        Some((crate::store::Owner::Legacy, _)) => return legacy_update(&request, args.spec),
+        Some((crate::store::Owner::Native, paths)) => paths,
+        None => RunPaths::new(
+            runs_root(&root).join(request.run_id.as_str()),
+            request.run_id.as_str(),
+        )
+        .map_err(crate::run::from_core)?,
+    };
     let accepted = update_telemetry(&paths, &request).map_err(from_telemetry)?;
     let payload = UpdatePayload {
         accepted: accepted.accepted,
@@ -98,6 +102,57 @@ pub fn update(args: Args<'_>) -> Result<(), CliError> {
         }
     }
     Ok(())
+}
+
+fn legacy_update(request: &TelemetryUpdate, spec: &OutputSpec) -> Result<(), CliError> {
+    use std::os::unix::process::CommandExt as _;
+    use taskfleet_core::TelemetryState;
+
+    // The request may have come from stdin or a replaceable file. Forward the
+    // already validated target and sample, never re-read the input to route it.
+    let mut cmd = crate::store::active()
+        .expect("legacy owner has stores")
+        .legacy_command()?;
+    let state = match request.state {
+        TelemetryState::AgentActive => "agent_active",
+        TelemetryState::ToolRunning => "tool_running",
+        TelemetryState::Settled => "settled",
+        TelemetryState::Shutdown => "shutdown",
+    };
+    cmd.args([
+        "node",
+        "telemetry",
+        "update",
+        "--run-id",
+        request.run_id.as_str(),
+        "--node-id",
+        request.node_id.as_str(),
+        "--attempt",
+        &request.attempt.to_string(),
+        "--state",
+        state,
+    ]);
+    if let Some(count) = request.active_tool_count {
+        cmd.args(["--active-tool-count", &count.to_string()]);
+    }
+    if let Some(name) = &request.tool_name {
+        cmd.arg(format!("--tool-name={name}"));
+    }
+    cmd.arg("--output");
+    if let Some(path) = &spec.file {
+        cmd.arg(path);
+    } else {
+        cmd.arg(match spec.format {
+            OutputFormat::Json => "json",
+            OutputFormat::Jsonl => "jsonl",
+            OutputFormat::Text => "text",
+        });
+    }
+    crate::cli::flush_logs();
+    Err(CliError::system(
+        "legacy_writer_unavailable",
+        format!("exec legacy telemetry writer: {}", cmd.exec()),
+    ))
 }
 
 fn flags_request(args: &Args<'_>) -> Result<TelemetryUpdate, CliError> {

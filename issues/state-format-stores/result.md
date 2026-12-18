@@ -1,0 +1,10 @@
+# Result: schema-4 run store
+
+Built on `v0.29.0`, not schema-5 main. In partitioned mode new schema-4 runs use `formats/4/records/<id>`, with `.stage/records/` for unpublished runs and `.stage/` for attempt control and native session files. A predecessor using either the logical home or the physical store path cannot resolve those records through its `runs/` or `.creating/runs/` layout. The logical home still owns configuration, admission, and reservation-key locks. The Linux tmux server and runtime socket already derive their identity from the physical state root; the existing per-launch supervisor unit names and per-run locks are sufficient.
+
+## Decisions for later review
+
+- **No activation in this branch.** With no partition provisioned this is still the unpartitioned 0.29.0 maintenance line, not a safe shared-home successor to 0.28.1. The admission work must provision the private continuation record and authenticate and retain its writer under the existing gate before any installation switches. The old single-store gate refuses a partitioned home rather than surveying only half of it. No migration, automatic repair, new epoch, or manual upgrade procedure.
+- **No mixed unpartitioned writer support.** The already-released 0.29.0 and 0.28.x cannot be made safe together when both use `runs/`. Existing unpartitioned 0.29.0 keeps its layout without an upgrade claim; activation policy for that origin is not inferred from its files.
+- **Reuse current resource ownership.** Git CAS, branch/worktree checks, per-run and per-resident locks and exact teardown stay as they are. Native sessions are rooted in their store; the existing macOS tmux path does not get a new server manager in this step. Do not qualify macOS activation without checking its display ownership boundary.
+- **One real predecessor where it matters.** The focused cross-version tests use 0.28.1 and inspect the state, reservations and Git checkouts. No duplicate 0.28.0 matrix, full process/teardown matrix, or crash injection at every staging boundary. Store path separation, not behavior-by-behavior emulation, keeps the old supervisor and old CLI out.
