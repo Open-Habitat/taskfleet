@@ -107,12 +107,13 @@ struct WriteFrame {
     offset: usize,
     bytes: Vec<u8>,
     acknowledged: bool,
+    response_timeout: Option<Duration>,
 }
 
 #[derive(Default)]
 pub(super) struct Writer {
     pending: Option<WriteFrame>,
-    awaiting: BTreeMap<Uuid, (Uuid, Instant)>,
+    awaiting: BTreeMap<Uuid, (Uuid, Option<Instant>)>,
 }
 
 impl Writer {
@@ -140,7 +141,24 @@ impl Writer {
             offset: 0,
             deadline: now + WRITE_LIMIT,
             acknowledged,
+            response_timeout: Some(ACK_LIMIT),
         });
+    }
+
+    // ACP replies only at turn end. Keep the write deadline, but do not
+    // turn the generic delivery acknowledgement deadline into a turn timer.
+    pub(super) fn install_turn_result(
+        &mut self,
+        id: Uuid,
+        native: Uuid,
+        bytes: Vec<u8>,
+        now: Instant,
+    ) {
+        self.install(id, native, bytes, now);
+        self.pending
+            .as_mut()
+            .expect("installed frame")
+            .response_timeout = None;
     }
 
     // Return a write-only request once its entire frame was written (not accepted).
@@ -149,7 +167,11 @@ impl Writer {
         output: &mut impl Write,
         now: Instant,
     ) -> Result<Option<Uuid>, CliError> {
-        if self.awaiting.values().any(|(_, deadline)| now >= *deadline) {
+        if self
+            .awaiting
+            .values()
+            .any(|(_, deadline)| deadline.is_some_and(|end| now >= end))
+        {
             return Err(error("structured acknowledgement timed out"));
         }
         let Some(p) = self.pending.as_mut() else {
@@ -174,7 +196,10 @@ impl Writer {
         if p.offset == p.bytes.len() {
             let p = self.pending.take().expect("completed frame");
             if p.acknowledged {
-                self.awaiting.insert(p.native, (p.id, now + ACK_LIMIT));
+                self.awaiting.insert(
+                    p.native,
+                    (p.id, p.response_timeout.map(|limit| now + limit)),
+                );
                 return Ok(None);
             }
             return Ok(Some(p.id));
@@ -184,7 +209,7 @@ impl Writer {
 
     pub(super) fn ack(&mut self, native: Uuid, now: Instant) -> Option<Uuid> {
         let (id, deadline) = self.awaiting.get(&native).copied()?;
-        if now >= deadline {
+        if deadline.is_some_and(|end| now >= end) {
             return None;
         }
         self.awaiting.remove(&native);
@@ -261,6 +286,23 @@ mod tests {
         assert!(writer.tick(&mut pipe, now + ACK_LIMIT).is_err());
         assert_eq!(pipe.0, b"alpha\n");
         assert_eq!(writer.ack(id, now + ACK_LIMIT), None);
+    }
+
+    #[test]
+    fn acp_final_result_outlives_the_receipt_deadline_but_not_the_write_deadline() {
+        let now = Instant::now();
+        let id = Uuid::new_v4();
+        let mut writer = Writer::default();
+        writer.install_turn_result(id, id, b"alpha\n".to_vec(), now);
+        assert!(writer
+            .tick(&mut Slow(vec![], 0), now + WRITE_LIMIT)
+            .is_err());
+        let mut writer = Writer::default();
+        writer.install_turn_result(id, id, b"alpha\n".to_vec(), now);
+        writer.tick(&mut Vec::new(), now).unwrap();
+        let later = now + ACK_LIMIT + Duration::from_secs(10);
+        assert!(writer.tick(&mut Vec::new(), later).unwrap().is_none());
+        assert_eq!(writer.ack(id, later), Some(id));
     }
 
     #[test]

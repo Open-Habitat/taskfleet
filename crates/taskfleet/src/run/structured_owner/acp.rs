@@ -1,7 +1,7 @@
 //! The pinned Antigravity ACP v1 peer. ACP has no prompt-start receipt: only
 //! the correlated final response closes delivery. Updates are not receipts.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 use std::process::Command;
@@ -268,6 +268,7 @@ pub(super) struct Adapter {
     prompt: Option<Uuid>,
     outcome: Option<TurnOutcome>,
     stopping: bool,
+    cancelled_replies: VecDeque<Vec<u8>>,
     permission: Option<Permission>,
     sending_call: Option<String>,
     seen: BTreeSet<String>,
@@ -291,6 +292,7 @@ impl Adapter {
             prompt: None,
             outcome: None,
             stopping: false,
+            cancelled_replies: VecDeque::new(),
             permission: None,
             sending_call: None,
             seen: BTreeSet::new(),
@@ -384,9 +386,17 @@ impl Adapter {
                     self.update(&params["update"])?;
                     return Ok(Incoming::None);
                 }
-                if method == "session/request_permission" && self.prompt.is_some() && !self.stopping
-                {
-                    return self.permission(&row["id"], params);
+                if method == "session/request_permission" && self.prompt.is_some() {
+                    let id = &row["id"];
+                    self.permission_id(id)?;
+                    if self.stopping {
+                        if self.cancelled_replies.len() >= 16 {
+                            return Err(error("too many pending ACP cancellations"));
+                        }
+                        self.cancelled_replies.push_back(cancelled(id)?);
+                        return Ok(Incoming::None);
+                    }
+                    return self.permission(id, params);
                 }
                 Err(error("unexpected ACP request; no authority granted"))
             }
@@ -536,14 +546,18 @@ impl Adapter {
                     // pending action valid. Containment closes the dialog.
                     return Err(error("ACP tool changed during a permission request"));
                 }
-                if replay && !self.tools.contains_key(call) && self.tools.len() >= MAX_TOOLS {
-                    // Replay can contain tools from arbitrarily many completed
-                    // turns. Only unfinished tools need bookkeeping for drain.
+                if (replay || kind == "tool_call")
+                    && !self.tools.contains_key(call)
+                    && self.tools.len() >= MAX_TOOLS
+                {
+                    // Replay is display-only, including prior interrupted
+                    // tools. A live turn may retire only proven finished tools.
                     let retired = self
                         .tools
                         .iter()
                         .find(|(_, tool)| {
-                            matches!(tool["status"].as_str(), Some("completed" | "failed"))
+                            replay
+                                || matches!(tool["status"].as_str(), Some("completed" | "failed"))
                         })
                         .map(|(id, _)| id.clone());
                     if let Some(retired) = retired {
@@ -588,16 +602,19 @@ impl Adapter {
         Ok(())
     }
 
-    fn permission(&mut self, id: &Value, params: &Value) -> Result<Incoming, CliError> {
-        if self.permission.is_some()
-            || self.sending_call.is_some()
-            || self.seen.len() >= 4096
+    fn permission_id(&mut self, id: &Value) -> Result<(), CliError> {
+        if self.seen.len() >= 4096
             || !(id.is_i64() || id.as_str().is_some_and(label))
             || !self.seen.insert(id.to_string())
         {
-            return Err(error(
-                "repeated, overlapping or invalid ACP permission identity",
-            ));
+            return Err(error("repeated or invalid ACP permission identity"));
+        }
+        Ok(())
+    }
+
+    fn permission(&mut self, id: &Value, params: &Value) -> Result<Incoming, CliError> {
+        if self.permission.is_some() || self.sending_call.is_some() {
+            return Err(error("overlapping ACP permission request"));
         }
         let action = &params["toolCall"];
         let call = identity(&action["toolCallId"])?;
@@ -638,6 +655,10 @@ impl Adapter {
         }
         self.stopping = true;
         Ok(bytes)
+    }
+
+    pub(super) fn take_cancelled(&mut self) -> Option<Vec<u8>> {
+        self.cancelled_replies.pop_front()
     }
 
     pub(super) fn reply_written(&mut self) {

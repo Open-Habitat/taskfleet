@@ -60,7 +60,8 @@ impl Peer {
                 text.as_bytes(),
             )
             .unwrap();
-        self.writer.install(id, id, frame, Instant::now());
+        self.writer
+            .install_turn_result(id, id, frame, Instant::now());
         let sent = self.take();
         assert_eq!(sent["method"], "session/prompt");
         assert_eq!(sent["params"]["prompt"][0]["text"], text);
@@ -135,6 +136,11 @@ fn acp_permission_once_deny_missing_and_changed_details() {
         peer.prompt("a private manual turn");
         let action = peer.action();
         let (dialog, detail) = peer.permission(17, &action);
+        let consumer: Value = serde_json::from_str(include_str!(
+            "../../../../../../contracts/acp-conversation-v1/dialog.json"
+        ))
+        .unwrap();
+        assert_eq!(dialog_view(&detail).unwrap(), consumer["detail"]);
         let target = Target::ConversationReply {
             revision: 2,
             dialog: dialog.id,
@@ -206,6 +212,11 @@ fn acp_cancel_and_lost_final_response_are_not_worker_outcomes() {
         dialog: dialog.id
     }));
     assert_eq!(peer.adapter.outcome(), None);
+    let late = peer.receive(json!({"id":"late-8","method":"session/request_permission","params":{"sessionId":"chat-one","toolCall":action}})).unwrap();
+    assert!(matches!(late, Incoming::None));
+    let response: Value = serde_json::from_slice(&peer.adapter.take_cancelled().unwrap()).unwrap();
+    assert_eq!(response["id"], "late-8");
+    assert_eq!(response["result"]["outcome"]["outcome"], "cancelled");
     assert!(matches!(
         peer.receive(json!({"id":id,"result":{"stopReason":"cancelled"}}))
             .unwrap(),
@@ -226,12 +237,14 @@ fn acp_cancel_and_lost_final_response_are_not_worker_outcomes() {
     assert!(lost
         .writer
         .tick(&mut Vec::new(), Instant::now() + Duration::from_secs(361))
-        .is_err());
+        .unwrap()
+        .is_none());
+    assert_eq!(lost.adapter.outcome(), None); // neither elapsed time nor an RPC error is a receipt
     assert!(!lost.adapter.can_park());
 }
 
 #[test]
-fn acp_replay_does_not_count_completed_historical_tools_against_live_limit() {
+fn acp_replay_does_not_count_historical_tools_against_live_limit() {
     let (mut peer, load) = Peer::start(Some("chat-one"));
     peer.chunk("user_message_chunk", "prior turn");
     for i in 0..MAX_TOOLS * 3 {
@@ -240,10 +253,12 @@ fn acp_replay_does_not_count_completed_historical_tools_against_live_limit() {
             json!({"sessionUpdate":"tool_call","toolCallId":call,"title":"Historical action"}),
         )
         .unwrap();
-        peer.update(
-            json!({"sessionUpdate":"tool_call_update","toolCallId":call,"status":"completed"}),
-        )
-        .unwrap();
+        if i < MAX_TOOLS {
+            peer.update(
+                json!({"sessionUpdate":"tool_call_update","toolCallId":call,"status":"completed"}),
+            )
+            .unwrap();
+        } // Previously interrupted tools need not have terminal history rows.
     }
     assert!(matches!(
         peer.receive(json!({"id":load["id"],"result":{}})).unwrap(),

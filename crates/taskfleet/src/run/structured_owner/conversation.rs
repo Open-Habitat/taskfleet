@@ -878,6 +878,16 @@ pub(super) fn outstanding(s: &State, phase: DeliveryPhase) -> bool {
     })
 }
 
+fn same_live_invocation(
+    claim: &taskfleet_core::structured::AttemptClaim,
+    child: &taskfleet_core::structured::ProcessBirth,
+) -> bool {
+    claim.uid == super::uid()
+        && manager::boot_id().is_ok_and(|boot| boot == claim.boot_id)
+        && manager::birth(claim.owner.pid).is_ok_and(|birth| birth == claim.owner)
+        && manager::birth(child.pid).is_ok_and(|birth| birth == *child)
+}
+
 pub(crate) fn effective(
     m: &Manifest,
     paths: &RunPaths,
@@ -911,6 +921,10 @@ pub(crate) fn effective(
             view["ready_for_input"] = json!(
                 allowed
                     && matches!(chat.phase, Phase::Idle)
+                    && a.claim
+                        .as_ref()
+                        .zip(a.child.as_ref())
+                        .is_some_and(|(claim, child)| same_live_invocation(claim, child))
                     && read_state(paths, outbox::root(paths), false).is_ok_and(|s| {
                         s.can_deliver()
                             && !s.reconnect_unverified

@@ -33,9 +33,24 @@
       "native_sign_in": "present",
       "ready_for_input": true,
       "state": {"phase": "idle"},
+      "target": {
+        "epoch": {
+          "state_home_digest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "run_id": "01a00000000000000000000000",
+          "node_id": "n-0001",
+          "attempt": 0,
+          "generation": "b7667c23-1ddc-4ed1-8c4c-e2b813059913"
+        },
+        "revision": 9
+      },
       "features": {"interactive": true, "worker": false, "automated_input": false}
     },
-    "history": {"session_id": "native-chat-17", "history": "available"},
+    "history": {
+      "run_id": "01a00000000000000000000000",
+      "session_id": "native-chat-17",
+      "history": "available",
+      "cursor": {"seq": 10, "attempt": 0, "generation": "b7667c23-1ddc-4ed1-8c4c-e2b813059913", "native_bytes": 403, "live_seq": 2}
+    },
     "switch": true
   },
   "missing": {

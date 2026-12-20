@@ -584,6 +584,22 @@ impl ChatProgress {
             .chat()
             .ok_or_else(|| error("ACP requires conversation authority"))?;
         let stopping = matches!(c.phase, Chat::Stopping { .. });
+        if stopping {
+            let (_, since) = self
+                .stop
+                .get_or_insert_with(|| (c.revision, Instant::now()));
+            if since.elapsed() >= Duration::from_secs(8) {
+                return Err(error(
+                    "ACP Stop did not drain; preserving uncertain delivery",
+                ));
+            }
+            if !writer.writing() {
+                if let Some(frame) = adapter.take_cancelled() {
+                    writer.install_frame(Uuid::nil(), Uuid::nil(), frame, Instant::now(), false);
+                    return Ok(true);
+                }
+            }
+        }
         if matches!(
             c.phase,
             Chat::Busy { dialog: None, .. } | Chat::Stopping { .. }
@@ -599,14 +615,6 @@ impl ChatProgress {
             }
         }
         if stopping {
-            let (_, since) = self
-                .stop
-                .get_or_insert_with(|| (c.revision, Instant::now()));
-            if since.elapsed() >= Duration::from_secs(8) {
-                return Err(error(
-                    "ACP Stop did not drain; preserving uncertain delivery",
-                ));
-            }
             if !self.stop_sent && !writer.writing() {
                 if let Some(d) = s.ledger.dialogs.values().find(|d| {
                     d.epoch == s.attempt().expect("ACP attempt").epoch && s.ledger.active_dialog(d)
@@ -950,7 +958,9 @@ impl Pipes {
             None
         };
         self.input.write_all(&[EXEC]).map_err(error)?;
-        let startup = Instant::now() + Duration::from_secs(8);
+        // ACP readiness includes bounded native history replay, not just
+        // a handshake. Loss during startup still never launches a replacement.
+        let startup = Instant::now() + Duration::from_secs(if acp.is_some() { 30 } else { 8 });
         let mut closing_since = None;
         let mut last_progress = Instant::now();
         let mut writer = duplex::Writer::default();
@@ -1359,6 +1369,8 @@ impl Pipes {
             return s.delivery(paths, w, Delivery::Withdraw { id: r.id });
         }
         let acknowledged = adapter.is_none() || dialog.is_none();
+        let acp_result = matches!(&adapter, Some(Native::Acp(_)))
+            && matches!(r.target, Target::ConversationPrompt { .. });
         let bytes = if let Some(adapter) = adapter {
             let detail = match r.target.dialog() {
                 Some(dialog) => {
@@ -1385,7 +1397,11 @@ impl Pipes {
             conversation::state_change(paths, w, s, ChatChange::Begin { instruction: r.id })?;
         }
         super::direct::crash_at("delivery-claimed");
-        writer.install_frame(r.id, native, bytes, Instant::now(), acknowledged);
+        if acp_result {
+            writer.install_turn_result(r.id, native, bytes, Instant::now());
+        } else {
+            writer.install_frame(r.id, native, bytes, Instant::now(), acknowledged);
+        }
         Ok(())
     }
 

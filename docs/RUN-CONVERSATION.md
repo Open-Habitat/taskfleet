@@ -95,7 +95,8 @@ admitting input or driving login. Workers and automated input are not supported.
 
 ACP v1 has no prompt-start acknowledgement. Only the matching final result
 can resolve the original delivery; chunks, tool updates and permission requests
-are not acknowledgements. A lost result leaves the run unavailable for new
+are not acknowledgements. The generic acknowledgement deadline does not apply
+to the final result of a running ACP turn; Stop is still bounded. A lost result leaves the run unavailable for new
 input. The bounded window replaces replay on each generation; ACP's chunks
 have no durable entry IDs, so discard earlier generations rather than
 appending duplicates. Tool updates merge provided fields without treating an
@@ -107,8 +108,10 @@ native decision. A timed-out Stop or unproven exit does not imply settlement.
 
 #### Product cutover from a drained native binding
 
-The product must first durably fence the old route against new work and verify
-that its old writer and dependent work have drained and exited. It keeps that
+Check the profile's `native_sign_in` before starting a cutover; don't reserve
+an import on a required or unknown sign-in. The product must durably fence the
+old route against new work and verify that its old writer and dependent work
+have drained and exited. It keeps that
 fence across restarts, including while it reconciles ambiguous responses. As the
 binding's Unix owner and from its verified workspace, run
 `run adopt-conversation --profile <name> --binding-file <private-file> --origin person --json`.

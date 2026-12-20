@@ -40,6 +40,26 @@ fn prepared(workspace: &BorrowedWorkspace) -> (AgentSelection, AttemptCandidate)
 }
 
 #[test]
+fn acp_cutover_requires_current_boot_and_process_births() {
+    let birth = manager::birth(std::process::id()).unwrap();
+    let mut claim = taskfleet_core::structured::AttemptClaim {
+        invocation_id: Uuid::new_v4(),
+        boot_id: manager::boot_id().unwrap(),
+        uid: super::super::uid(),
+        owner: birth.clone(),
+    };
+    // Use this test process as a deterministic birth record; no native child.
+    assert!(same_live_invocation(&claim, &birth));
+    let stale = taskfleet_core::structured::ProcessBirth {
+        start_ticks: birth.start_ticks + 1,
+        ..birth.clone()
+    };
+    assert!(!same_live_invocation(&claim, &stale));
+    claim.boot_id = Uuid::nil();
+    assert!(!same_live_invocation(&claim, &birth));
+}
+
+#[test]
 fn acp_adoption_concurrent_writers_and_retry_before_product_switch() {
     let (_home, root, workspace) = fixture();
     let import = |key| {
