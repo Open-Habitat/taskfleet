@@ -425,6 +425,12 @@ struct Turn {
     failure: Option<FixtureActivity>,
 }
 
+struct OpenDialog {
+    native: Uuid,
+    turn: String,
+    detail: Vec<u8>,
+}
+
 pub(super) struct Adapter {
     checkout: String,
     home: PathBuf,
@@ -440,7 +446,7 @@ pub(super) struct Adapter {
     // Set on start dispatch so all events before its response bind the same
     // new native turn; cannot adopt a second turn on the same pending call.
     start_observed: bool,
-    dialogs: BTreeMap<RequestId, (Uuid, String)>,
+    dialogs: BTreeMap<RequestId, OpenDialog>,
     used_dialogs: BTreeSet<RequestId>,
     published_error: Option<FixtureActivity>,
     usage: Option<u64>,
@@ -525,7 +531,11 @@ impl Adapter {
             && if self.conversation {
                 match target {
                     Target::ConversationPrompt { .. } => self.drained(),
-                    Target::ConversationReply { .. } => self.running().is_some(),
+                    // A turn/started notice can precede the correlated start
+                    // reply. It can publish a provisional dialog, not grant it.
+                    Target::ConversationReply { .. } => {
+                        self.pending.is_none() && self.running().is_some()
+                    }
                     _ => false,
                 }
             } else {
@@ -561,12 +571,15 @@ impl Adapter {
         if target.dialog().is_some() {
             let (native, _, bytes) = dialog.ok_or_else(|| error("missing Codex dialog"))?;
             let detail = DialogDetail::decode(&bytes)?;
-            let (expected, turn) = self
+            let expected = self
                 .dialogs
                 .get(&detail.rpc_id)
                 .ok_or_else(|| error("Codex dialog no longer open"))?;
-            if *expected != native || self.running() != Some(turn) {
-                return Err(error("Codex reply targets a stale dialog or turn"));
+            if expected.native != native
+                || self.running() != Some(&expected.turn)
+                || expected.detail != bytes.strip_suffix(b"\n").unwrap_or(&bytes)
+            {
+                return Err(error("Codex reply targets a stale or changed action"));
             }
             return frame(&json!({"id":detail.rpc_id,"result":detail.result(body)?}));
         }
@@ -592,7 +605,10 @@ impl Adapter {
     }
 
     pub(super) fn interrupt(&mut self, id: Uuid) -> Result<Option<Vec<u8>>, CliError> {
-        let Some(turn) = self.running().filter(|_| self.interrupt.is_none()) else {
+        let Some(turn) = self
+            .running()
+            .filter(|_| self.interrupt.is_none() && (!self.conversation || self.pending.is_none()))
+        else {
             return Ok(None);
         };
         let bytes = rpc(
@@ -853,7 +869,7 @@ impl Adapter {
                     if matches!(self.pending, Some((_, Pending::Start)))
                         || self.running().is_some() =>
                 {
-                    self.thread_idle = false
+                    self.thread_idle = false;
                 }
                 Some("idle") => self.thread_idle = true,
                 _ => {
@@ -895,7 +911,7 @@ impl Adapter {
             return Ok(self
                 .dialogs
                 .remove(&id)
-                .map_or(Incoming::None, |(native, _)| Incoming::Resolved(native)));
+                .map_or(Incoming::None, |dialog| Incoming::Resolved(dialog.native)));
         }
         let turn_id = if matches!(method, "turn/started" | "turn/completed") {
             identity(&p["turn"]["id"])?
@@ -1047,13 +1063,20 @@ impl Adapter {
             .map_err(error)?;
         let native = Uuid::new_v4();
         let turn = identity(&p["turnId"])?;
-        self.dialogs.insert(rpc_id.clone(), (native, turn.into()));
         let detail = serde_json::to_vec(&DialogDetail {
             kind,
-            rpc_id,
+            rpc_id: rpc_id.clone(),
             prompt,
         })
         .map_err(error)?;
+        self.dialogs.insert(
+            rpc_id,
+            OpenDialog {
+                native,
+                turn: turn.into(),
+                detail: detail.clone(),
+            },
+        );
         let answer = if matches!(kind, DialogKind::UserInput) {
             Answer::Questions
         } else {

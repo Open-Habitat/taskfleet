@@ -1137,9 +1137,11 @@ impl Pipes {
             if let Some(history) = history.as_mut() {
                 let _ = locked(paths, |paths, w, s| {
                     current(&s, epoch, claim)?;
-                    let parked = matches!(s.chat().map(|c| &c.phase), Some(Chat::Parking))
-                        && matches!(&native, Some(Native::Codex(codex)) if codex.drained());
-                    history.close(paths, w, !parked)
+                    let settled_close = matches!(
+                        s.chat().map(|c| &c.phase),
+                        Some(Chat::Parking | Chat::Ending)
+                    ) && matches!(&native, Some(Native::Codex(codex)) if codex.drained());
+                    history.close(paths, w, !settled_close)
                 });
             }
             if !writer.writing()

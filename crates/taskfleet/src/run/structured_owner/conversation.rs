@@ -71,6 +71,7 @@ fn profile<'a>(
                 .as_deref()
                 .is_some_and(|s| Path::new(s).is_absolute())
                 && candidate.command.len() == 1
+                && Path::new(&candidate.command[0]).is_absolute()
                 && candidate.telemetry.is_none()
                 && codex::model_name(&policy.manual_model)
         }
@@ -270,7 +271,9 @@ pub(crate) fn create(args: &crate::run::create::Args<'_>) -> Result<(), CliError
     }
     let config = Config::load()?;
     let (selection, _) = profile(&config, name)?;
-    selection.validate().map_err(error)?;
+    selection
+        .validate_for(taskfleet_core::Kind::Conversation)
+        .map_err(error)?;
     let candidate = candidate(&config, name)?;
     manager::preflight()?;
     if let Reservation::AlreadyReserved(prior) =

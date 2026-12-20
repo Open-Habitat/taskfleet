@@ -91,9 +91,12 @@ def rpc(binary, workspace, env):
                 return row
         raise AssertionError("frame budget exceeded")
 
-    def call(method, params):
+    def call(method, params, *, expected_error=None):
         key = send(method, params)
         row = find(lambda r: r.get("id") == key and "method" not in r)
+        if expected_error is not None:
+            assert row.get("error", {}).get("code") == expected_error and "result" not in row
+            return None
         assert "result" in row, (method, row.get("error", {}).get("code"))
         return row["result"]
 
@@ -160,6 +163,11 @@ stream_max_retries = 0
             assert auth["account"] is None and auth["requiresOpenaiAuth"] is True
             thread = bind(call, "thread/start")
             prompt(call, find, thread, 1)
+            # The pinned native store will not give a second server a writer
+            # for this thread while the original is alive, even between turns.
+            with rpc(binary, workspace, env) as (another, _):
+                another("thread/resume", {**settings, "threadId": thread, "excludeTurns": True},
+                        expected_error=-32600)
         with rpc(binary, workspace, env) as (call, find):
             assert bind(call, "thread/resume", threadId=thread, excludeTurns=True) == thread
             prompt(call, find, thread, 2)
@@ -188,7 +196,8 @@ def main():
     os.umask(0o077)
     with tempfile.TemporaryDirectory(prefix="codex-smoke-") as temp:
         smoke(binary, Path(temp).resolve())
-    print("Codex 0.156.1: sign-in required, read-only policy, two settled loopback turns, fresh-process exact resume")
+    print("Codex 0.156.1: sign-in required, read-only policy, second writer refused, "
+          "two settled loopback turns, fresh-process exact resume")
 
 
 if __name__ == "__main__":

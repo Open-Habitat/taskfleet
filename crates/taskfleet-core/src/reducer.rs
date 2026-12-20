@@ -560,7 +560,7 @@ fn reduce_run_created(paths: &RunPaths, ev: &Event) -> Result<Vec<ProjectionOp>>
         })?;
     if let Some(selection) = &agent_selection {
         selection
-            .validate()
+            .validate_for(kind)
             .map_err(|reason| Error::CorruptEventLog {
                 path: events_path.clone(),
                 reason: format!("run.created invalid `agent_selection`: {reason}"),

@@ -386,7 +386,7 @@ impl Config {
         for value in config.profile.per_kind.values() {
             validate_profile_reference(path, Some(value))?;
         }
-        validate_profiles(path, &config.profiles)?;
+        validate_profiles(path, &config)?;
         if let Some(session) = config.tmux.default_session.as_deref() {
             validate_tmux_session_name(session)?;
         }
@@ -546,11 +546,8 @@ fn validate_profile_reference(path: &std::path::Path, value: Option<&str>) -> Re
     Ok(())
 }
 
-fn validate_profiles(
-    path: &std::path::Path,
-    profiles: &BTreeMap<String, AgentProfile>,
-) -> Result<(), CliError> {
-    for (name, profile) in profiles {
+fn validate_profiles(path: &std::path::Path, config: &Config) -> Result<(), CliError> {
+    for (name, profile) in &config.profiles {
         validate_profile_reference(path, Some(name))?;
         if profile.description.trim().is_empty() || profile.description.len() > 512 {
             return Err(CliError::user(
@@ -566,13 +563,22 @@ fn validate_profiles(
         }
         let mut seen = std::collections::BTreeSet::new();
         for (index, candidate) in profile.agents.iter().enumerate() {
-            if !crate::harness::KNOWN_HARNESSES.contains(&candidate.harness.as_str()) {
+            let manual_codex = candidate.harness == "codex"
+                && profile.agents.len() == 1
+                && config
+                    .conversation
+                    .get(name)
+                    .is_some_and(|p| p.codex_home.is_some());
+            if !manual_codex
+                && !crate::harness::KNOWN_HARNESSES.contains(&candidate.harness.as_str())
+            {
                 return Err(CliError::user(
                     "invalid_profile",
-                    format!(
-                        "profile '{name}' candidate {index} has unknown harness '{}'; expected pi or claude",
-                        candidate.harness
-                    ),
+                    if candidate.harness == "codex" {
+                        format!("profile '{name}': Codex requires a dedicated conversation profile with codex_home")
+                    } else {
+                        format!("profile '{name}' candidate {index} has unknown harness '{}'; expected pi or claude", candidate.harness)
+                    },
                 )
                 .with_invalid_value(&candidate.harness));
             }

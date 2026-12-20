@@ -90,7 +90,13 @@ pub fn check(ctx: &Ctx) -> Vec<CheckResult> {
         let structured = config
             .profiles
             .iter()
-            .filter(|(_, profile)| !profile.transport.is_terminal())
+            .filter(|(name, profile)| {
+                !profile.transport.is_terminal()
+                    && !config
+                        .conversation
+                        .get(*name)
+                        .is_some_and(|p| p.codex_home.is_some())
+            })
             .collect::<Vec<_>>();
         if structured.is_empty() {
             return checks;

@@ -257,7 +257,6 @@ fn codex_window(
                 continue;
             };
             match value["kind"].as_str() {
-                Some("gap") => gap = true,
                 Some("truncated") => truncated = true,
                 Some("end") => (),
                 Some("entry") => {

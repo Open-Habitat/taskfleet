@@ -602,6 +602,12 @@ impl AgentSelection {
     /// Validate semantic bounds and closed vocabularies at the durable event
     /// boundary, independently of the user-config parser that constructed it.
     pub fn validate(&self) -> Result<(), String> {
+        self.validate_for(Kind::Spinoff)
+    }
+
+    /// For a borrowed workspace conversation the dedicated manual Codex
+    /// route is a valid selection, not a terminal or worker launcher.
+    pub fn validate_for(&self, kind: Kind) -> Result<(), String> {
         if self.schema_version != 1 {
             return Err(format!(
                 "unsupported selection schema_version {}",
@@ -642,7 +648,16 @@ impl AgentSelection {
         {
             return Err("invalid interaction, capability, or residency".into());
         }
-        validate_selected_candidate(&self.selected)?;
+        let manual_codex = kind == Kind::Conversation
+            && self.interaction == "explicit-interactive"
+            && self.residency == "local"
+            && self.selection_source == "cli"
+            && self.requested_harness.is_none()
+            && self.model_fallback.is_none()
+            && self.selected.candidate_index == 0
+            && self.selected.command.len() == 1
+            && std::path::Path::new(&self.selected.command[0]).is_absolute();
+        validate_selected_candidate(&self.selected, manual_codex)?;
         if self.interaction == "autonomous"
             && !((self.selected.harness == "pi"
                 && self.selected.telemetry.as_deref() == Some("worker-v1"))
@@ -687,8 +702,12 @@ impl AgentSelection {
     }
 }
 
-fn validate_selected_candidate(candidate: &SelectedAgentCandidate) -> Result<(), String> {
-    if !matches!(candidate.harness.as_str(), "pi" | "claude")
+fn validate_selected_candidate(
+    candidate: &SelectedAgentCandidate,
+    manual_codex: bool,
+) -> Result<(), String> {
+    if !(matches!(candidate.harness.as_str(), "pi" | "claude")
+        || (manual_codex && candidate.harness == "codex"))
         || candidate.command.is_empty()
         || candidate.command.len() > 32
         || candidate
@@ -2182,6 +2201,24 @@ mod agent_selection_validation_tests {
                 reason: "autonomous_harness_unsupported".into(),
             }],
         }
+    }
+
+    #[test]
+    fn codex_selection_is_only_valid_for_a_manual_borrowed_workspace() {
+        let mut selection = valid();
+        selection.interaction = "explicit-interactive".into();
+        selection.residency = "local".into();
+        selection.selected = SelectedAgentCandidate {
+            candidate_index: 0,
+            harness: "codex".into(),
+            command: vec!["/opt/codex".into()],
+            telemetry: None,
+        };
+        selection.fallback.clear();
+        assert!(selection.validate_for(Kind::Conversation).is_ok());
+        assert!(selection.validate().is_err());
+        selection.interaction = "autonomous".into();
+        assert!(selection.validate_for(Kind::Conversation).is_err());
     }
 
     #[test]

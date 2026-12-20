@@ -654,7 +654,33 @@ fn codex_conversation_turns_and_decisions_are_independently_correlated() {
             dialog: dialog.id,
             revision: 1,
         };
-        if i == 1 {
+        if i == 0 {
+            assert!(!adapter.can_encode(target));
+            assert!(adapter.interrupt(Uuid::new_v4()).unwrap().is_none());
+            assert!(matches!(
+                receive(
+                    &mut adapter,
+                    &mut writer,
+                    respond(&request, turn("first", "inProgress"))
+                )
+                .unwrap(),
+                codex::Incoming::Ack { accepted: true, .. }
+            ));
+            let mut changed = serde_json::from_slice::<Value>(&detail).unwrap();
+            changed["prompt"]["command"] = json!("printf changed");
+            assert!(adapter
+                .encode(
+                    Uuid::new_v4(),
+                    target,
+                    Some((
+                        dialog.native,
+                        dialog.answer,
+                        serde_json::to_vec(&changed).unwrap()
+                    )),
+                    answer
+                )
+                .is_err());
+        } else if i == 1 {
             assert!(codex::validate_reply(&detail, b"true").is_err());
         }
         assert!(codex::validate_reply(&detail, br#""acceptForSession""#).is_err());
@@ -680,15 +706,6 @@ fn codex_conversation_turns_and_decisions_are_independently_correlated() {
         )
         .unwrap();
     }
-    assert!(matches!(
-        receive(
-            &mut adapter,
-            &mut writer,
-            respond(&request, turn("first", "inProgress"))
-        )
-        .unwrap(),
-        codex::Incoming::Ack { accepted: true, .. }
-    ));
     assert!(adapter.outcome().is_none());
     let idle = || {
         notify(
