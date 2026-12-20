@@ -160,6 +160,11 @@ fn ensure_claim(
 
 use std::os::unix::fs::OpenOptionsExt as _;
 
+pub(super) fn verify_binding(paths: &RunPaths, binding: &NativeBinding) -> Result<()> {
+    let (home, _) = store(paths, false)?;
+    ensure_claim(home, paths, binding, false)
+}
+
 fn sync(path: &Path) -> Result<()> {
     File::open(path)
         .and_then(|f| f.sync_all())
@@ -191,10 +196,19 @@ pub(crate) fn before_append(paths: &RunPaths, ev: &Event) -> Result<()> {
         let t: Transition = serde_json::from_value(ev.data.clone())
             .map_err(|e| crate::Error::json(paths.events(), e))?;
         let (home, _) = store(paths, false)?;
-        // Parking and expiry give neither a process nor a prompt access to cwd.
-        if !matches!(
+        // Stop and End must work even when workspace or session evidence was lost.
+        if matches!(
             t.change,
-            Change::ParkRequested | Change::Park | Change::ExpireDialog
+            Change::EndRequested | Change::End | Change::StopRequested
+        ) {
+            return Ok(());
+        }
+        if matches!(
+            t.change,
+            Change::Bind { .. }
+                | Change::Ready { .. }
+                | Change::Begin { .. }
+                | Change::Resume { .. }
         ) {
             state.workspace.verify()?;
         }

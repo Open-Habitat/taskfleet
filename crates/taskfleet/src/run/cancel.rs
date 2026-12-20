@@ -92,6 +92,12 @@ pub fn run(
         // (which would overwrite the legacy kind with `"unknown"`).
         Some(m) => {
             crate::run::reject_legacy_kind(m.kind, paths.run_id.as_str())?;
+            if m.conversation.is_some() {
+                return Err(CliError::user(
+                    "conversation_target_required",
+                    "End requires the complete --target from run show",
+                ));
+            }
             if m.agent_owner == taskfleet_core::AgentOwner::Caller {
                 return cancel_caller(
                     &paths,

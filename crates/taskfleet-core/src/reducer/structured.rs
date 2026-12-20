@@ -382,25 +382,42 @@ pub(super) fn reduce_delivery(paths: &RunPaths, ev: &Event) -> Result<Vec<Projec
             && !manifest.status.is_terminal()
             && !node.status.is_terminal();
         let ready = live && authorized && a.session.is_some() && a.claim.is_some();
+        use crate::conversation::Phase as Chat;
+        let chat = manifest.conversation.as_deref();
+        let matches_chat_target = |target| match (chat, target) {
+            (Some(c), Target::ConversationPrompt { revision }) => {
+                c.revision == revision && c.phase == Chat::Idle
+            }
+            (Some(c), Target::ConversationReply { dialog, revision }) => {
+                c.revision == revision
+                    && matches!(&c.phase, Chat::Busy { dialog: Some(d), .. } if d.request == dialog.to_string())
+            }
+            (None, Target::ConversationPrompt { .. } | Target::ConversationReply { .. })
+            | (Some(_), _) => false,
+            (None, _) => true,
+        };
         match &entry.fact {
             Fact::Queue { request }
-                if request.target == Target::Initial && live && a.unit.is_none() => {}
+                if chat.is_none() && request.target == Target::Initial && live && a.unit.is_none() => {}
             Fact::Queue { request }
                 if request.target != Target::Initial
                     && ready
+                    && matches_chat_target(request.target)
                     && !ledger.has_uncertain(&a.epoch) => {}
-            Fact::Claim { .. }
-            | Fact::Ack { .. }
-            | Fact::Dialog { .. }
-            | Fact::ExpireDialog { .. }
-                if ready => {}
+            Fact::Claim { id, .. } if ready
+                && ledger.receipts.get(id).is_some_and(|r| matches_chat_target(r.target)) => {}
+            Fact::Dialog { dialog } if ready && chat.is_none_or(|c| {
+                matches!(&c.phase, Chat::Busy { dialog: Some(d), .. } if d.request == dialog.id.to_string())
+            }) => {}
+            Fact::DismissDialog { .. } if ready && chat.is_some_and(|c| matches!(c.phase, Chat::Stopping { .. })) => {}
+            Fact::Ack { .. } | Fact::ExpireDialog { .. } if ready => {}
             Fact::SentUnconfirmed { .. }
                 if ready
                     && matches!(
                         a.candidate.adapter_revision.as_str(),
                         delivery::PI_RPC | delivery::CODEX_RPC | delivery::CLAUDE_SDK
                     ) => {}
-            Fact::Uncertain { .. } if !live => {}
+            Fact::Uncertain { .. } if !live || chat.is_some_and(|c| c.phase == Chat::Ending) => {}
             Fact::Withdraw { .. } => {}
             _ => return Err(fail("delivery is outside its authorization fence")),
         }

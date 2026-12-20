@@ -532,6 +532,8 @@ fn route_command(command: &Command, bound_worker: bool) -> Result<(), CliError> 
             | Run::Interrupt { run, .. }
             | Run::Receipt { run, .. }
             | Run::Dialog { run, .. }
+            | Run::Conversation { run, .. }
+            | Run::ResumeConversation { run, .. }
             | Run::Reply { run, .. } => selector = Some(run),
             Run::Attach { run_id }
             | Run::Cancel { run_id, .. }
@@ -548,7 +550,8 @@ fn route_command(command: &Command, bound_worker: bool) -> Result<(), CliError> 
                     | RunSession::Fence { run_id, .. } => run_id,
                 });
             }
-            Run::InitIsolated { .. }
+            Run::Capabilities { .. }
+            | Run::InitIsolated { .. }
             | Run::UpgradeLock { .. }
             | Run::List { .. }
             | Run::Wait { .. } => (),
@@ -666,6 +669,7 @@ fn command_writes_state(command: &Command) -> bool {
             | crate::run::RunAction::Cancel { .. }
             | crate::run::RunAction::Message { .. }
             | crate::run::RunAction::Reply { .. }
+            | crate::run::RunAction::ResumeConversation { .. }
             | crate::run::RunAction::Answer { .. }
             | crate::run::RunAction::Escalate { .. }
             | crate::run::RunAction::Reattach { .. }
@@ -678,6 +682,8 @@ fn command_writes_state(command: &Command) -> bool {
             | crate::run::RunAction::Show { .. }
             | crate::run::RunAction::Attach { .. }
             | crate::run::RunAction::Dialog { .. }
+            | crate::run::RunAction::Conversation { .. }
+            | crate::run::RunAction::Capabilities { .. }
             | crate::run::RunAction::Receipt { .. }
             | crate::run::RunAction::Wait { .. } => false,
         },

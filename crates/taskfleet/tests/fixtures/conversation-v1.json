@@ -1,0 +1,40 @@
+{
+  "schema_version": 1,
+  "cases": [
+    {
+      "scenario": "initial live text",
+      "frames": [{"event":"snapshot","previous_cursor":null,"snapshot":{"schema_version":1,"role":"interactive","history":"available","session_id":"test-session","cursor":{"attempt":0,"generation":"first","seq":6,"native_bytes":120,"live_seq":2},"entries":[],"live":{"seq":2,"assistant":{"seq":1,"blocks":{"0":"Partial"}},"tools":{}}}}],
+      "expect": {"display":"Partial","provisional":true}
+    },
+    {
+      "scenario": "final entry replaces provisional text",
+      "frames": [{"event":"replace","previous_cursor":{"attempt":0,"generation":"first","seq":6,"native_bytes":120,"live_seq":2},"snapshot":{"schema_version":1,"role":"interactive","history":"available","session_id":"test-session","cursor":{"attempt":0,"generation":"first","seq":9,"native_bytes":240,"live_seq":3},"entries":[{"id":"entry1","role":"assistant","parent_id":null,"content":[{"kind":"text","text":"Final"}]}],"live":{"seq":3,"assistant":null,"tools":{}}}}],
+      "expect": {"display":"Final","provisional":false}
+    },
+    {
+      "scenario": "reconnect after parking and missed records",
+      "frames": [{"event":"snapshot","previous_cursor":null,"snapshot":{"schema_version":1,"role":"interactive","history":"truncated","session_id":"test-session","cursor":{"attempt":1,"generation":"second","seq":41,"native_bytes":400},"entries":[{"id":"entry1","role":"assistant","parent_id":null,"content":[{"kind":"text","text":"Final"}]}]}}],
+      "expect": {"replace_window":true,"dedup_key":["test-session","entry1"]}
+    },
+    {
+      "scenario": "cursor discontinuity and native gap",
+      "frames": [{"event":"replace","previous_cursor":{"attempt":1,"generation":"second","seq":45,"native_bytes":500},"snapshot":{"schema_version":1,"role":"interactive","history":"gap","session_id":"test-session","cursor":{"attempt":1,"generation":"second","seq":46,"native_bytes":600},"entries":[]}}],
+      "expect": {"replace_window":true,"show_gap":true}
+    },
+    {
+      "scenario": "legacy worker",
+      "snapshot": {"schema_version":1,"role":"worker","history":"legacy","cursor":{"attempt":null,"generation":null,"seq":5,"native_bytes":0},"entries":[]},
+      "expect": {"discover":"node_transcripts","may_fallback":true}
+    },
+    {
+      "scenario": "unsafe history is not legacy",
+      "snapshot": {"schema_version":1,"role":"interactive","history":"unsafe","cursor":{"attempt":1,"generation":"second","seq":48,"native_bytes":0},"entries":[]},
+      "expect": {"display_history":false,"may_fallback":false}
+    },
+    {
+      "scenario": "parent visibility withdrawn before reconnect",
+      "product_visibility": "denied",
+      "expect": {"invoke_cli":false,"display_cached_history":false,"may_fallback":false}
+    }
+  ]
+}

@@ -11,6 +11,9 @@ pub(super) fn guard(paths: &RunPaths, ev: &Event) -> Result<()> {
         "node.created"
             | conversation::EVENT
             | crate::structured::ATTEMPT_TRANSITION
+            | crate::structured::ATTEMPT_CONTROL
+            | crate::structured::delivery::EVENT
+            | "node.structured_auth_required"
             | "worker.exited"
             | "supervisor.started"
             | "supervisor.exited"
@@ -75,6 +78,7 @@ pub(super) fn creation(
         binding: None,
         phase: Phase::Starting,
         revision: ev.seq,
+        last_outcome: None,
     })))
 }
 
@@ -218,7 +222,23 @@ pub(super) fn reduce(paths: &RunPaths, ev: &Event) -> Result<Vec<ProjectionOp>> 
             turn: turn.clone(),
             dialog: None,
         },
-        (Change::Settled, Phase::Busy { dialog: None, .. }) if live => Phase::Idle,
+        (
+            Change::Finished { outcome },
+            Phase::Busy { dialog: None, .. } | Phase::Stopping { .. },
+        ) if live => {
+            state.last_outcome = Some(outcome);
+            Phase::Idle
+        }
+        (Change::Settled, Phase::Busy { dialog: None, .. } | Phase::Stopping { .. }) if live => {
+            Phase::Idle
+        }
+        (Change::StopRequested, Phase::Busy { instruction, .. }) if live => Phase::Stopping {
+            instruction: *instruction,
+        },
+        (Change::EndRequested, phase) if !matches!(phase, Phase::Ending | Phase::Ended) => {
+            Phase::Ending
+        }
+        (Change::End, Phase::Ending) if a.contained => Phase::Ended,
         (Change::ParkRequested, Phase::Idle)
             if live && a.candidate.capabilities.iter().any(|c| c == "resume") =>
         {
@@ -237,7 +257,18 @@ pub(super) fn reduce(paths: &RunPaths, ev: &Event) -> Result<Vec<ProjectionOp>> 
         _ => return Err(fail("conversation transition lacks prerequisite evidence")),
     };
     state.revision = ev.seq;
-    m.status = Status::Running;
+    m.status = if state.phase == Phase::Ended {
+        Status::Cancelled
+    } else {
+        Status::Running
+    };
     m.updated_at = ev.ts;
-    Ok(vec![ProjectionOp::Manifest(m)])
+    let mut ops = Vec::new();
+    if m.status == Status::Cancelled || node.status == Status::Pending && state.binding.is_some() {
+        let mut node = node;
+        node.status = m.status;
+        ops.push(ProjectionOp::Node(node));
+    }
+    ops.push(ProjectionOp::Manifest(m));
+    Ok(ops)
 }

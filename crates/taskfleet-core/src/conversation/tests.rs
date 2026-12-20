@@ -123,7 +123,7 @@ impl FakeOwner {
                 executable: "/bin/fake-pi".into(),
                 version: "fixture".into(),
                 executable_digest: "a".repeat(64),
-                adapter_revision: "fixture".into(),
+                adapter_revision: crate::structured::delivery::FIXTURE.into(),
                 model: "fixture".into(),
                 settings_sources: vec![],
                 trust_policy: "fixture".into(),
@@ -149,6 +149,10 @@ impl FakeOwner {
             },
         })
         .unwrap();
+        self.control(crate::structured::AttemptControlFact::Scope {
+            cgroup: "/fixture".into(),
+        })
+        .unwrap();
         self.attempt(AttemptChange::ChildRegistered {
             observation: OwnerObservation {
                 invocation_id,
@@ -168,6 +172,28 @@ impl FakeOwner {
             session: self.binding.session.clone(),
         })
         .unwrap();
+    }
+
+    fn control(&self, fact: crate::structured::AttemptControlFact) -> Result<()> {
+        self.append(
+            crate::structured::ATTEMPT_CONTROL,
+            json!(crate::structured::AttemptControl {
+                epoch: self.epoch.clone(),
+                invocation_id: Some(self.invocation()),
+                fact
+            }),
+        )
+    }
+
+    fn delivery(&self, fact: crate::structured::delivery::Fact) -> Result<()> {
+        self.append(
+            crate::structured::delivery::EVENT,
+            json!(crate::structured::delivery::Entry {
+                epoch: self.epoch.clone(),
+                invocation_id: Some(self.invocation()),
+                fact
+            }),
+        )
     }
 
     fn bind(&self) -> Result<()> {
@@ -191,6 +217,54 @@ impl FakeOwner {
         .unwrap();
         self.transition(Change::Park).unwrap();
     }
+}
+
+#[test]
+fn conversation_lost_ack_retains_one_claim_and_fences_further_input() {
+    use crate::structured::{
+        delivery::{Fact, Request, Target as Dest},
+        AttemptControlFact,
+    };
+    let home = tempfile::tempdir().unwrap();
+    let owner = FakeOwner::new(home.path());
+    owner.start();
+    owner.bind().unwrap();
+    owner.control(AttemptControlFact::Authorize).unwrap();
+    let revision = owner.target().revision;
+    let make = |n: u128| Request {
+        id: Uuid::from_u128(n),
+        key: format!("{n:064x}"),
+        digest: "b".repeat(64),
+        bytes: 4,
+        target: Dest::ConversationPrompt { revision },
+    };
+    let request = make(501);
+    let id = request.id;
+    owner.delivery(Fact::Queue { request }).unwrap();
+    assert!(owner.delivery(Fact::Queue { request: make(502) }).is_err());
+    owner
+        .delivery(Fact::Claim {
+            id,
+            native: Uuid::from_u128(503),
+        })
+        .unwrap();
+    owner.transition(Change::Begin { instruction: id }).unwrap();
+    owner.control(AttemptControlFact::TransportLost).unwrap();
+    owner.delivery(Fact::Uncertain { id }).unwrap();
+    assert!(owner
+        .delivery(Fact::Claim {
+            id,
+            native: Uuid::from_u128(504)
+        })
+        .is_err());
+    assert!(owner.delivery(Fact::Queue { request: make(505) }).is_err());
+    let log = crate::read_all_events(&owner.paths.events()).unwrap();
+    assert_eq!(
+        log.iter()
+            .filter(|e| e.data["fact"]["delivery"] == "claim")
+            .count(),
+        1
+    );
 }
 
 #[test]

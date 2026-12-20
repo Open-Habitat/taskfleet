@@ -123,6 +123,9 @@ pub struct Config {
     /// configuration is parsed through [`RepoConfig`] and cannot define these.
     #[serde(default)]
     pub profiles: BTreeMap<String, AgentProfile>,
+    /// User-owned, manually authorized native routes for interactive conversations.
+    #[serde(default)]
+    pub conversation: BTreeMap<String, ConversationPolicy>,
     /// Optional autonomous-worker tmux placement and retention policy.
     #[serde(default)]
     pub tmux: TmuxConfig,
@@ -135,6 +138,19 @@ pub enum WorkerLaunch {
     #[default]
     Workmux,
     Direct,
+}
+
+/// Explicit policy for one reviewed manual `provider/model` route.
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ConversationPolicy {
+    pub manual_model: String,
+    #[serde(default = "conversation_idle_seconds")]
+    pub idle_seconds: u32,
+}
+
+const fn conversation_idle_seconds() -> u32 {
+    300
 }
 
 /// User-owned worker launch, placement and retention policy. All fields are opt-in; an

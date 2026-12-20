@@ -29,11 +29,33 @@ const RELEASE_DIGEST: &str = "751cbf0ae60a3783a90c9490798cfdd79fa2e49fda1125ea8a
 #[cfg(not(target_arch = "x86_64"))]
 const RELEASE_DIGEST: &str = "";
 
+const CHAT: &str = "pi-rpc-manual-conversation-v1";
+const CHAT_CAPS: &[&str] = &[
+    "interactive",
+    "resume",
+    "history",
+    "tools",
+    "questions",
+    "interrupt",
+];
+
 pub(super) fn released(c: &AttemptCandidate) -> bool {
+    native_release(c, RELEASE, CAPS)
+}
+
+pub(super) fn conversation(c: &AttemptCandidate) -> bool {
+    native_release(c, CHAT, CHAT_CAPS)
+}
+
+pub(super) fn native(c: &AttemptCandidate) -> bool {
+    released(c) || conversation(c)
+}
+
+fn native_release(c: &AttemptCandidate, policy: &str, caps: &[&str]) -> bool {
     c.harness == "pi"
         && c.version == VERSION
         && c.adapter_revision == PI_RPC
-        && c.trust_policy == RELEASE
+        && c.trust_policy == policy
         && c.executable_digest == RELEASE_DIGEST
         && !RELEASE_DIGEST.is_empty()
         && matches!(c.settings_sources.len(), 1 | 3)
@@ -44,7 +66,7 @@ pub(super) fn released(c: &AttemptCandidate) -> bool {
         && c.capabilities
             .iter()
             .map(String::as_str)
-            .eq(CAPS.iter().copied())
+            .eq(caps.iter().copied())
         && parse_model(&c.model).is_some()
 }
 
@@ -71,6 +93,20 @@ pub(crate) fn qualify_pi(
     index: usize,
     profile: &crate::config::AgentCandidate,
 ) -> Result<AttemptCandidate, CliError> {
+    qualify(index, profile, false)
+}
+
+pub(super) fn qualify_conversation(
+    profile: &crate::config::AgentCandidate,
+) -> Result<AttemptCandidate, CliError> {
+    qualify(0, profile, true)
+}
+
+fn qualify(
+    index: usize,
+    profile: &crate::config::AgentCandidate,
+    interactive: bool,
+) -> Result<AttemptCandidate, CliError> {
     let reject = |why: &str| {
         CliError::user(
             "structured_candidate_unqualified",
@@ -83,7 +119,7 @@ pub(crate) fn qualify_pi(
         return Err(reject("require argv [absolute Pi, --agent-dir, private native agent directory, --model, provider/model]"));
     };
     if profile.harness != "pi"
-        || profile.telemetry.as_deref() != Some("worker-v1")
+        || (!interactive && profile.telemetry.as_deref() != Some("worker-v1"))
         || agent_flag != "--agent-dir"
         || model_flag != "--model"
         || parse_model(model).is_none()
@@ -94,7 +130,10 @@ pub(crate) fn qualify_pi(
     }
     let mut c = candidate(exe, RELEASE_DIGEST.into());
     c.candidate_index = u8::try_from(index).map_err(error)?;
-    c.trust_policy = RELEASE.into();
+    c.trust_policy = if interactive { CHAT } else { RELEASE }.into();
+    if interactive {
+        c.capabilities = CHAT_CAPS.iter().map(|s| (*s).into()).collect();
+    }
     c.settings_sources = vec![agent_dir.clone()];
     match remaining {
         [] => (),
@@ -110,7 +149,7 @@ pub(crate) fn qualify_pi(
         }
     }
     c.model.clone_from(model);
-    if !released(&c) {
+    if !native(&c) {
         return Err(reject(
             "this executable tuple is not supported on this platform",
         ));
@@ -222,11 +261,20 @@ pub(super) fn prepare(paths: &RunPaths, checkout: &str) -> Result<AttemptSession
 }
 
 pub(super) fn verify_session(paths: &RunPaths, checkout: &str) -> Result<AttemptSession, CliError> {
+    open_session(paths, checkout).map(|(session, _)| session)
+}
+
+pub(super) fn open_session(
+    paths: &RunPaths,
+    checkout: &str,
+) -> Result<(AttemptSession, BufReader<std::fs::File>), CliError> {
     let run = writer_fence::open_directory(&paths.root, 3, false).map_err(error)?;
     let file = writer_fence::open_at(&run, SESSION, libc::O_RDONLY | libc::O_NONBLOCK, 0)?;
     ensure_private_file(&file)?;
     let mut line = Vec::new();
-    BufReader::new(file.take(4096))
+    let mut reader = BufReader::new(file);
+    (&mut reader)
+        .take(4096)
         .read_until(b'\n', &mut line)
         .map_err(error)?;
     if line.last() != Some(&b'\n') {
@@ -242,13 +290,16 @@ pub(super) fn verify_session(paths: &RunPaths, checkout: &str) -> Result<Attempt
     {
         return Err(error("Pi session header does not bind this checkout"));
     }
-    Ok(AttemptSession {
-        session_id: expected_id.to_string(),
-        resume_handle: session_path(paths)
-            .to_str()
-            .ok_or_else(|| error("non-UTF-8 Pi session path"))?
-            .into(),
-    })
+    Ok((
+        AttemptSession {
+            session_id: expected_id.to_string(),
+            resume_handle: session_path(paths)
+                .to_str()
+                .ok_or_else(|| error("non-UTF-8 Pi session path"))?
+                .into(),
+        },
+        reader,
+    ))
 }
 
 pub(super) fn configure(
@@ -269,7 +320,7 @@ pub(super) fn configure(
         model,
         "--no-approve",
         "--no-extensions",
-        if released(c) {
+        if native(c) {
             "--no-mcp"
         } else {
             "--no-context-files"
@@ -279,7 +330,7 @@ pub(super) fn configure(
         "--no-themes",
     ])
     .arg("--agent-dir");
-    if released(c) {
+    if native(c) {
         cmd.arg(&c.settings_sources[0]);
         if let [_, extension, _] = c.settings_sources.as_slice() {
             cmd.args(["--extension", extension]);
@@ -287,6 +338,79 @@ pub(super) fn configure(
     } else {
         cmd.arg(paths.root.join(CONFIG));
     }
+}
+
+/// Probe Pi itself, without a session, extensions, prompts or credential reads.
+pub(super) fn probe_sign_in(c: &AttemptCandidate) -> &'static str {
+    use crate::proc::{run_with_timeout_input, TimedOutcome};
+    use std::os::fd::OwnedFd;
+    use std::os::unix::net::UnixStream;
+    use std::process::Stdio;
+    let (Some((provider, model)), Ok((mut input, peer))) =
+        (parse_model(&c.model), UnixStream::pair())
+    else {
+        return "unknown";
+    };
+    let id = Uuid::new_v4();
+    if writeln!(input, "{}", json!({"type":"get_available_models","id":id})).is_err() {
+        return "unknown";
+    }
+    drop(input);
+    let mut cmd = Command::new(&c.executable);
+    cmd.current_dir(&c.settings_sources[0])
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("HOME", &c.settings_sources[0]);
+    cmd.args([
+        "--mode",
+        "rpc",
+        "--no-session",
+        "--provider",
+        provider,
+        "--model",
+        model,
+        "--no-approve",
+        "--no-extensions",
+        "--no-mcp",
+        "--no-prompt-templates",
+        "--no-skills",
+        "--no-themes",
+        "--agent-dir",
+        &c.settings_sources[0],
+    ]);
+    let result = run_with_timeout_input(
+        cmd,
+        Duration::from_secs(3),
+        2 * 1024 * 1024,
+        Stdio::from(OwnedFd::from(peer)),
+    );
+    if let TimedOutcome::Exited { stdout, status, .. } = result {
+        if stdout.truncated || !status.success() {
+            return "unknown";
+        }
+        for line in stdout.bytes.split(|b| *b == b'\n') {
+            let Ok(row) = serde_json::from_slice::<Value>(line) else {
+                continue;
+            };
+            if row["type"] == "response"
+                && row["id"] == json!(id)
+                && row["command"] == "get_available_models"
+                && row["success"] == true
+            {
+                if let Some(models) = row["data"]["models"].as_array() {
+                    return if models
+                        .iter()
+                        .any(|m| m["provider"] == provider && m["id"] == model)
+                    {
+                        "present"
+                    } else {
+                        "required"
+                    };
+                }
+            }
+        }
+    }
+    "unknown"
 }
 
 pub(super) fn check_version(cmd: Command) -> Result<(), CliError> {
@@ -360,6 +484,8 @@ pub(super) struct Adapter {
     model_probe: Option<Uuid>,
     bound: bool,
     command: Option<(Uuid, &'static str)>,
+    abort: Option<Uuid>,
+    aborted: bool,
     run: RunActivity,
     retrying: bool,
     compacting: bool,
@@ -429,6 +555,8 @@ impl Adapter {
             model_probe: None,
             bound: false,
             command: None,
+            abort: None,
+            aborted: false,
             run: RunActivity::Idle,
             retrying: false,
             compacting: false,
@@ -449,13 +577,36 @@ impl Adapter {
     }
 
     pub(super) fn can_abort(&self) -> bool {
-        self.bound && self.command.is_none()
+        self.bound && self.command.is_none() && self.abort.is_none()
+    }
+
+    pub(super) fn interrupt(&mut self, writer: &mut duplex::Writer) -> Result<(), CliError> {
+        let id = Uuid::new_v4();
+        writer.install(
+            id,
+            id,
+            frame(&json!({"type":"abort", "id":id}))?,
+            Instant::now(),
+        );
+        self.abort = Some(id);
+        Ok(())
+    }
+
+    pub(super) fn outcome(&self) -> taskfleet_core::conversation::TurnOutcome {
+        use taskfleet_core::conversation::TurnOutcome;
+        if self.aborted {
+            TurnOutcome::Interrupted
+        } else if self.final_error.is_some() {
+            TurnOutcome::Failed
+        } else {
+            TurnOutcome::Completed
+        }
     }
 
     pub(super) fn can_encode(&self, target: Target) -> bool {
         // Between exchanges, a live message has neither an idle session nor
         // an observed active turn to address. Wait rather than start work.
-        if matches!(target, Target::Reply { .. }) {
+        if target.dialog().is_some() {
             return true;
         }
         !self.queue_stranded()
@@ -473,7 +624,7 @@ impl Adapter {
         dialog: Option<(Uuid, Answer, Vec<u8>)>,
         body: &[u8],
     ) -> Result<Vec<u8>, CliError> {
-        if matches!(target, Target::Reply { .. }) {
+        if target.dialog().is_some() {
             let (native, answer, detail) = dialog.ok_or_else(|| error("missing Pi dialog"))?;
             let payload = decode(body)?;
             let value = match answer {
@@ -505,9 +656,19 @@ impl Adapter {
             _ => "prompt",
         };
         let body = std::str::from_utf8(body).map_err(|_| error("invalid private Pi text"))?;
+        let role = if matches!(target, Target::ConversationPrompt { .. }) {
+            "conversation"
+        } else {
+            "worker"
+        };
         let bytes = frame(
-            &json!({"type":command,"id":id,"message":format!("Taskfleet worker input (literal text follows):\n\n{body}")}),
+            &json!({"type":command,"id":id,"message":format!("Taskfleet {role} input (literal text follows):\n\n{body}")}),
         )?;
+        if matches!(target, Target::ConversationPrompt { .. }) {
+            self.run = RunActivity::Idle;
+            self.aborted = false;
+            self.final_error = None;
+        }
         self.command = Some((id, command));
         self.queue_observed_after_claim = false;
         Ok(bytes)
@@ -574,6 +735,13 @@ impl Adapter {
                 }
                 self.bound = true;
                 return Ok(Incoming::Bound(self.expected.clone()));
+            }
+            if self.abort == Some(id) {
+                if command != "abort" || !accepted || writer.ack(id, Instant::now()) != Some(id) {
+                    return Err(error("Pi rejected the conversation stop control"));
+                }
+                self.abort = None;
+                return Ok(Incoming::None);
             }
             if self.command != Some((id, command)) {
                 return Err(error("uncorrelated Pi RPC response"));
@@ -683,8 +851,8 @@ impl Adapter {
             "agent_settled" if self.run.active() => {
                 self.assistant = Assistant::NotStarted;
                 self.run = RunActivity::Settled;
-                let aborted = boolean(&record["aborted"])?;
-                if aborted {
+                self.aborted = boolean(&record["aborted"])?;
+                if self.aborted {
                     self.final_error = None;
                 }
             }
@@ -757,7 +925,7 @@ impl Adapter {
         Some(FixtureActivity::PiUsage { total_tokens })
     }
 
-    fn is_settled(&self, dialog_open: bool) -> bool {
+    pub(super) fn is_settled(&self, dialog_open: bool) -> bool {
         self.run == RunActivity::Settled
             && !self.retrying
             && !self.compacting
@@ -765,6 +933,7 @@ impl Adapter {
             && self.queue_empty
             && !dialog_open
             && self.command.is_none()
+            && self.abort.is_none()
     }
 
     pub(super) fn sample(

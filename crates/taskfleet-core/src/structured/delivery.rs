@@ -47,11 +47,34 @@ pub enum Target {
     Message,
     /// Follow-up after current work, not a steer.
     FollowUp,
+    /// A new person-driven instruction at the observed idle revision.
+    ConversationPrompt {
+        /// Exact conversation revision observed by the caller.
+        revision: u64,
+    },
+    /// A decision on the exact observed conversation dialog.
+    ConversationReply {
+        /// Taskfleet's opaque dialog identity.
+        dialog: Uuid,
+        /// Exact action revision observed by the caller.
+        revision: u64,
+    },
     /// A control reply to a particular dialog.
     Reply {
         /// Taskfleet's opaque dialog identity.
         dialog: Uuid,
     },
+}
+
+impl Target {
+    /// The private dialog addressed by either kind of reply.
+    #[must_use]
+    pub const fn dialog(self) -> Option<Uuid> {
+        match self {
+            Self::Reply { dialog } | Self::ConversationReply { dialog, .. } => Some(dialog),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -232,6 +255,11 @@ pub enum Fact {
         /// Typed, redacted dialog metadata.
         dialog: Dialog,
     },
+    /// A conversation stop withdrew the dialog without granting permission.
+    DismissDialog {
+        /// Taskfleet dialog ID.
+        id: Uuid,
+    },
     /// Deadline passed; the attempt cannot assume consent.
     ExpireDialog {
         /// Taskfleet dialog ID.
@@ -293,6 +321,11 @@ impl Ledger {
     /// Whether initial input has crossed the possible-submission boundary.
     pub fn began(&self, epoch: &AttemptEpoch) -> bool {
         self.initial(epoch).is_some_and(|r| r.native.is_some())
+            || self.receipts.values().any(|r| {
+                r.epoch == *epoch
+                    && r.native.is_some()
+                    && matches!(r.target, Target::ConversationPrompt { .. })
+            })
     }
 
     /// Validate destination, capacity and dialog deadline at queue time.
@@ -314,9 +347,14 @@ impl Ledger {
                     .count()
                     < MAX_INPUTS
             }
-            Target::Reply { dialog } => self.dialogs.get(&dialog).is_some_and(|d| {
-                d.epoch == *epoch && !d.expired && d.reply.is_none() && now < d.dialog.deadline
-            }),
+            Target::ConversationPrompt { .. } => !self
+                .queued(epoch)
+                .any(|r| matches!(r.target, Target::ConversationPrompt { .. })),
+            Target::Reply { dialog } | Target::ConversationReply { dialog, .. } => {
+                self.dialogs.get(&dialog).is_some_and(|d| {
+                    d.epoch == *epoch && !d.expired && d.reply.is_none() && now < d.dialog.deadline
+                })
+            }
         }
     }
 
@@ -330,15 +368,20 @@ impl Ledger {
             return false;
         }
         match r.target {
-            Target::Reply { dialog } => self
+            Target::Reply { dialog } | Target::ConversationReply { dialog, .. } => self
                 .dialogs
                 .get(&dialog)
                 .is_some_and(|d| d.reply == Some(r.id) && !d.expired && now < d.dialog.deadline),
-            Target::Initial | Target::Message | Target::FollowUp => {
-                (r.target == Target::Initial
-                    || self
-                        .initial(&r.epoch)
-                        .is_some_and(|initial| initial.phase == Phase::Accepted))
+            Target::Initial
+            | Target::Message
+            | Target::FollowUp
+            | Target::ConversationPrompt { .. } => {
+                (matches!(
+                    r.target,
+                    Target::Initial | Target::ConversationPrompt { .. }
+                ) || self
+                    .initial(&r.epoch)
+                    .is_some_and(|initial| initial.phase == Phase::Accepted))
                     && !self
                         .dialogs
                         .values()
@@ -378,7 +421,7 @@ impl Ledger {
                 {
                     return Err("invalid, duplicate or blocked request");
                 }
-                if let Target::Reply { dialog } = r.target {
+                if let Some(dialog) = r.target.dialog() {
                     self.dialogs.get_mut(&dialog).unwrap().reply = Some(r.id);
                 }
                 self.order.push(r.id);
@@ -437,7 +480,7 @@ impl Ledger {
             }
             Fact::SentUnconfirmed { id } => {
                 let r = self.receipt(&epoch, id)?;
-                if r.phase != Phase::Sending || !matches!(r.target, Target::Reply { .. }) {
+                if r.phase != Phase::Sending || r.target.dialog().is_none() {
                     return Err("unconfirmed reply has no in-flight write");
                 }
                 r.phase = Phase::SentUnconfirmed;
@@ -459,6 +502,15 @@ impl Ledger {
                 }
                 r.phase = Phase::Withdrawn;
                 r.body_available = false;
+                if let Target::ConversationReply { dialog, .. } = r.target {
+                    // No bytes were claimed. Policy may have withdrawn a
+                    // pending grant; the same native dialog may still be denied.
+                    let pending = self.dialogs.get_mut(&dialog).ok_or("unknown dialog")?;
+                    if pending.reply != Some(id) {
+                        return Err("reply does not own dialog closure");
+                    }
+                    pending.reply = None;
+                }
             }
             Fact::ExpireBody { id } => {
                 let r = self.receipt(&epoch, id)?;
@@ -496,6 +548,14 @@ impl Ledger {
                         expired: false,
                     },
                 );
+            }
+            Fact::DismissDialog { id } => {
+                let d = self
+                    .dialogs
+                    .get_mut(&id)
+                    .filter(|d| d.epoch == epoch && !d.expired)
+                    .ok_or("unknown or stale dialog")?;
+                d.expired = true;
             }
             Fact::ExpireDialog { id } => {
                 let d = self

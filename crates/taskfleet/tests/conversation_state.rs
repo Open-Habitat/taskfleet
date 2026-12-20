@@ -101,11 +101,18 @@ fn dormant_conversation_has_no_worker_or_checkout_authority() {
         .unwrap();
     assert!(!rejected.status.success());
     let error: Value = serde_json::from_slice(&rejected.stderr).unwrap();
-    assert_eq!(error["error"]["code"], "invalid_value");
+    assert_eq!(error["error"]["code"], "conversation_policy_denied");
     assert!(error["error"]["message"]
         .as_str()
         .unwrap()
-        .contains("invalid value 'conversation' for '--kind"));
+        .contains("specify --profile explicitly"));
+    let private = cmd()
+        .args(["run", "conversation", &id, "--json"])
+        .output()
+        .unwrap();
+    let private: Value = serde_json::from_slice(&private.stdout).unwrap();
+    assert_eq!(private["data"]["history"], "unavailable");
+    assert_eq!(private["data"]["entries"], json!([]));
     if let Some(old) = std::env::var_os("TASKFLEET_TEST_PREDECESSOR_4") {
         let output = Command::new(old)
             .env_clear()

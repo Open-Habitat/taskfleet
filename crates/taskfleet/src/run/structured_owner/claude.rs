@@ -225,7 +225,9 @@ impl Adapter {
             && match target {
                 Target::Initial | Target::Message => self.turn.is_none(),
                 Target::Reply { .. } => self.turn.is_some(),
-                Target::FollowUp => false,
+                Target::FollowUp
+                | Target::ConversationPrompt { .. }
+                | Target::ConversationReply { .. } => false,
             }
     }
 

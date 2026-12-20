@@ -1,0 +1,665 @@
+//! Person-owned Pi sessions use the attempt owner, never the worker's Git or
+//! completion path. All control comparisons and intent writes share the run lock.
+
+use std::fs::File;
+use std::os::fd::AsRawFd;
+use std::path::Path;
+use std::time::{Duration, Instant};
+
+use serde_json::json;
+use uuid::Uuid;
+
+use taskfleet_core::conversation::{
+    BorrowedWorkspace, Change, Conversation, NativeBinding, Phase, Target as Revision, Transition,
+};
+use taskfleet_core::structured::delivery::Phase as DeliveryPhase;
+use taskfleet_core::structured::delivery::Target;
+use taskfleet_core::structured::{
+    AttemptCandidate, AttemptChange, AttemptEpoch, AttemptTransition, StructuredAttempt,
+    WorkerTransport, ATTEMPT_TRANSITION,
+};
+use taskfleet_core::{
+    AgentSelection, LockedRun, Manifest, RunLock, RunPaths, SelectedAgentCandidate,
+};
+
+use super::{
+    admission, append, error, exact, from_core, home_digest, locked, locked_inner, manager,
+    node_id, outbox, pi, read_state, request_launch, supervisor_spawn, tick, transition,
+    writer_fence, State, POLL,
+};
+use crate::config::{Config, ConversationPolicy, ProfileResidency};
+use crate::error::CliError;
+use crate::idempotency::{self, CreatorLease, MaterializerLease, Reservation, ReservationRecord};
+use crate::output::{self, OutputFormat, OutputSpec};
+
+fn emit(value: &serde_json::Value, spec: &OutputSpec, warnings: &[String]) -> Result<(), CliError> {
+    if spec.format == OutputFormat::Text {
+        println!("{}", serde_json::to_string_pretty(value).map_err(error)?);
+        output::emit_text_warnings(warnings);
+        Ok(())
+    } else {
+        output::emit_envelope(value, spec, warnings)
+    }
+}
+
+fn denied(reason: &'static str) -> CliError {
+    CliError::user("conversation_policy_denied", reason)
+}
+
+fn profile<'a>(
+    config: &'a Config,
+    name: &str,
+) -> Result<(AgentSelection, &'a ConversationPolicy), CliError> {
+    let (Some(p), Some(policy)) = (config.profiles.get(name), config.conversation.get(name)) else {
+        return Err(denied("profile has no approved manual conversation route"));
+    };
+    if !(1..=86400).contains(&policy.idle_seconds) {
+        return Err(denied("conversation idle_seconds must be in 1..=86400"));
+    }
+    let [candidate] = p.agents.as_slice() else {
+        return Err(denied(
+            "conversation profile must have exactly one native candidate",
+        ));
+    };
+    if p.residency != ProfileResidency::Local
+        || p.transport != WorkerTransport::Structured
+        || candidate.harness != "pi"
+        || candidate.command.get(4) != Some(&policy.manual_model)
+    {
+        return Err(denied(
+            "profile must explicitly authorize the selected local structured Pi model",
+        ));
+    }
+    Ok((
+        AgentSelection {
+            schema_version: 1,
+            profile: name.into(),
+            selection_source: "cli".into(),
+            interaction: "explicit-interactive".into(),
+            capability: p.capability.as_str().into(),
+            residency: p.residency.as_str().into(),
+            requested_harness: None,
+            model_fallback: None,
+            selected: SelectedAgentCandidate {
+                candidate_index: 0,
+                harness: "pi".into(),
+                command: candidate.command.clone(),
+                telemetry: None,
+            },
+            fallback: vec![],
+        },
+        policy,
+    ))
+}
+
+pub(super) fn policy(m: &Manifest) -> Result<Duration, CliError> {
+    let selection = m
+        .agent_selection
+        .as_ref()
+        .ok_or_else(|| denied("missing recorded conversation profile"))?;
+    let config = Config::load()?;
+    let (current, policy) = profile(&config, &selection.profile)?;
+    if current != *selection {
+        return Err(denied("recorded conversation profile changed"));
+    }
+    Ok(Duration::from_secs(u64::from(policy.idle_seconds)))
+}
+
+fn candidate(config: &Config, name: &str) -> Result<AttemptCandidate, CliError> {
+    pi::qualify_conversation(&config.profiles[name].agents[0])
+}
+
+pub(crate) fn create(args: &crate::run::create::Args<'_>) -> Result<(), CliError> {
+    if !args.interactive
+        || args.agent_owner != taskfleet_core::schema::AgentOwner::Taskfleet
+        || args.skip_materialize
+        || args.source_repo.is_some()
+        || args.source_branch.is_some()
+        || args.task.is_some()
+        || args.prompt_file.is_some()
+        || args.layout.is_some()
+        || args.worker_launch.is_some()
+        || args.no_hooks
+        || args.headless
+        || args.tmux_session.is_some()
+        || args.parent_run_id.is_some()
+        || args.parent_node_id.is_some()
+        || args.harness.is_some()
+        || args.model_fallback.is_some()
+        || args.pi_trust_default.is_some()
+        || args.notify.is_some()
+        || args.resident
+        || args.name.is_some()
+        || args.idle_expiry.is_some()
+    {
+        return Err(CliError::user("invalid_conversation_create", "conversation requires --interactive and an explicit profile, without worker, Git, parent, resident or placement options"));
+    }
+    let name = args
+        .profile
+        .as_deref()
+        .ok_or_else(|| denied("specify --profile explicitly"))?;
+    let key = args
+        .idempotency_key
+        .as_deref()
+        .filter(|s| !s.trim().is_empty() && s.len() <= 256 && !s.chars().any(char::is_control))
+        .ok_or_else(|| {
+            CliError::user(
+                "invalid_delivery_key",
+                "conversation create requires a nonblank --idempotency-key of at most 256 bytes",
+            )
+        })?;
+    let title = crate::run::require_nonempty(&args.title, "title")?;
+    let workspace =
+        BorrowedWorkspace::capture(&std::env::current_dir().map_err(error)?).map_err(from_core)?;
+    let root = crate::home::root_dir()?;
+    let view = |paths: &RunPaths, phase, replay| {
+        emit(
+            &json!({"run_id": paths.run_id, "dir": paths.root, "kind": "conversation", "lifecycle": "interactive", "transport": "structured", "node_id": node_id(), "phase": phase, "idempotent_replay": replay}),
+            args.spec,
+            args.warnings,
+        )
+    };
+    if args.dry_run {
+        let config = Config::load()?;
+        profile(&config, name)?;
+        candidate(&config, name)?;
+        return emit(
+            &json!({"kind":"conversation","profile":name,"workspace":workspace.cwd(),"dry_run":true}),
+            args.spec,
+            args.warnings,
+        );
+    }
+    let admission = admission::admit(&root)?;
+    writer_fence::preflight(&root)?;
+    let keys = root.join(".conversation-keys");
+    writer_fence::open_directory(&keys, 2, true).map_err(error)?;
+    let secret = outbox::create_shared_secret(&keys)?;
+    let sig = outbox::mac(
+        &secret,
+        &("conversation-create-v1", name, &title, &workspace),
+    )?;
+    let proposed = taskfleet_core::new_run_id();
+    let lease = MaterializerLease::acquire(&root, &proposed)?;
+    let mut record = ReservationRecord::new(
+        &proposed,
+        CreatorLease {
+            pid: std::process::id(),
+            pid_start_secs: crate::supervise::watchdog::pid_start_time(std::process::id()),
+            started_at: jiff::Timestamp::now(),
+            materializer_lease_path: Some(lease.path().display().to_string()),
+        },
+    );
+    record.structured_request = Some(sig.clone());
+    let lookup = idempotency::lookup_in(&keys, None, None, key)?;
+    let existing = |prior: ReservationRecord| -> Result<(), CliError> {
+        if prior.structured_request.as_ref() != Some(&sig) {
+            return Err(CliError::user(
+                "idempotency_key_conflict",
+                "conversation key already identifies another operation",
+            ));
+        }
+        let paths = exact(&prior.run_id)?;
+        if !paths.manifest().is_file() {
+            return Err(error(format!(
+                "conversation {} reserved but unpublished; preserve its staging evidence",
+                paths.run_id
+            )));
+        }
+        view(&paths, "published", true)
+    };
+    if let Some(prior) = lookup {
+        return existing(prior);
+    }
+    let config = Config::load()?;
+    let (selection, _) = profile(&config, name)?;
+    selection.validate().map_err(error)?;
+    let candidate = candidate(&config, name)?;
+    manager::preflight()?;
+    if let Reservation::AlreadyReserved(prior) =
+        idempotency::reserve_in(&keys, None, None, key, &record)?
+    {
+        return existing(prior);
+    }
+    let public = exact(&proposed)?;
+    let dir = taskfleet_core::runs_dir(&taskfleet_core::staging_dir(&root)).join(&proposed);
+    writer_fence::open_directory(&dir, 4, true).map_err(error)?;
+    let stage = RunPaths::from_validated(&dir, public.run_id.clone()).map_err(from_core)?;
+    let epoch = AttemptEpoch {
+        state_home_digest: home_digest(&root),
+        run_id: public.run_id.clone(),
+        node_id: node_id(),
+        attempt: 0,
+        generation: Uuid::new_v4(),
+    };
+    RunLock::with_lock(&stage, |w| {
+        let append = |kind, node, data| taskfleet_core::append_and_apply_unlocked(w, &stage, kind, node, None, data);
+        append("run.created", None, json!({"kind":"conversation","title":title,"transport":"structured","lifecycle":"interactive","no_parent":true,"borrowed_workspace":workspace,"agent_selection":selection,"harness":"pi"}))?;
+        append("node.created", Some(&epoch.node_id), json!({"kind":"conversation"}))?;
+        append(ATTEMPT_TRANSITION, Some(&epoch.node_id), json!(AttemptTransition { epoch: epoch.clone(), change: AttemptChange::Prepared { candidate } }))?;
+        Ok(())
+    }).map_err(from_core)?;
+    outbox::initialize_empty(&stage)?;
+    std::fs::rename(&dir, &public.root).map_err(error)?;
+    for path in [&dir, &public.root] {
+        File::open(path.parent().expect("run parent"))
+            .and_then(|f| f.sync_all())
+            .map_err(error)?;
+    }
+    drop(admission);
+    let phase = match supervisor_spawn::spawn_for_run(&public, &proposed) {
+        Ok(supervisor_spawn::SupervisorSpawn::Confirmed { .. }) => "supervisor-confirmed",
+        _ => "published",
+    };
+    view(&public, phase, false)
+}
+
+pub(super) fn state_change(
+    paths: &RunPaths,
+    w: &LockedRun<'_>,
+    s: &State,
+    change: Change,
+) -> Result<(), CliError> {
+    append(
+        paths,
+        w,
+        taskfleet_core::conversation::EVENT,
+        json!(Transition {
+            target: revision(s)?,
+            change
+        }),
+    )
+}
+
+pub(super) fn revision(s: &State) -> Result<Revision, CliError> {
+    Ok(Revision {
+        epoch: s.attempt()?.epoch.clone(),
+        revision: s
+            .chat()
+            .ok_or_else(|| error("not a conversation"))?
+            .revision,
+    })
+}
+
+pub(super) fn compare(s: &State, expected: &Revision) -> Result<(), CliError> {
+    if revision(s)? != *expected {
+        return Err(CliError::user(
+            "conversation_target_stale",
+            "conversation changed; read run show again",
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn parse_target(raw: &str) -> Result<Revision, CliError> {
+    serde_json::from_str(raw).map_err(|_| {
+        CliError::user(
+            "invalid_conversation_target",
+            "pass the complete conversation target object from run show",
+        )
+    })
+}
+
+pub(super) fn activate(paths: &RunPaths, w: &LockedRun<'_>, s: &State) -> Result<(), CliError> {
+    let a = s.attempt()?;
+    let c = s.chat().ok_or_else(|| error("not a conversation"))?;
+    let binding = NativeBinding {
+        harness: "pi".into(),
+        // Every run owns a distinct native file in this canonical store.
+        store: outbox::root(paths)
+            .to_str()
+            .ok_or_else(|| error("invalid native store"))?
+            .into(),
+        session: a
+            .session
+            .clone()
+            .ok_or_else(|| error("missing native session"))?,
+    };
+    match c.phase {
+        Phase::Starting => state_change(paths, w, s, Change::Bind { binding }),
+        Phase::Resuming { .. } => state_change(paths, w, s, Change::Ready { binding }),
+        Phase::Idle => Ok(()), // a reattached supervisor can finish a missing authorization
+        _ => Err(error("conversation cannot become ready in this phase")),
+    }
+}
+
+pub(super) fn checked_cwd(c: &Conversation) -> Result<(), CliError> {
+    let dir = writer_fence::open_directory(c.workspace.cwd(), 0, false).map_err(error)?;
+    c.workspace.verify_opened(&dir).map_err(from_core)?;
+    // held-exec is single threaded. Exec inherits the checked directory even
+    // if the stored name is replaced between here and exec.
+    if unsafe { libc::fchdir(dir.as_raw_fd()) } != 0 {
+        return Err(error(std::io::Error::last_os_error()));
+    }
+    Ok(())
+}
+
+fn prepare_resume(paths: &RunPaths, w: &LockedRun<'_>, s: &State) -> Result<(), CliError> {
+    let a = s.attempt()?;
+    let Some(Phase::Resuming { generation }) = s.chat().map(|c| &c.phase) else {
+        return Ok(());
+    };
+    if !a.contained || *generation == a.epoch.generation {
+        return Ok(());
+    }
+    policy(&s.manifest)?;
+    pi::verify_release(&a.candidate)?;
+    let mut epoch = a.epoch.clone();
+    epoch.generation = *generation;
+    epoch.attempt = epoch
+        .attempt
+        .checked_add(1)
+        .ok_or_else(|| error("attempt limit reached"))?;
+    transition(
+        paths,
+        w,
+        &epoch,
+        AttemptChange::Prepared {
+            candidate: a.candidate.clone(),
+        },
+    )
+}
+
+fn prepare_resume_owned(paths: &RunPaths, w: &LockedRun<'_>, s: State) -> Result<(), CliError> {
+    prepare_resume(paths, w, &s)
+}
+
+pub(crate) fn resume(
+    run: &str,
+    target: &str,
+    spec: &OutputSpec,
+    warnings: &[String],
+) -> Result<(), CliError> {
+    let paths = exact(run)?;
+    let expected = parse_target(target)?;
+    let _admission = admission::admit(outbox::root(&paths))?;
+    manager::preflight()?;
+    locked(&paths, |paths, w, s| {
+        compare(&s, &expected)?;
+        if !matches!(s.chat().map(|c| &c.phase), Some(Phase::Parked))
+            || s.ledger.has_uncertain(&s.attempt()?.epoch)
+        {
+            return Err(CliError::user(
+                "conversation_not_parked",
+                "only a contained parked conversation with known delivery can resume",
+            ));
+        }
+        policy(&s.manifest)?;
+        pi::verify_release(&s.attempt()?.candidate)?;
+        state_change(
+            paths,
+            w,
+            &s,
+            Change::Resume {
+                generation: Uuid::new_v4(),
+            },
+        )?;
+        prepare_resume(paths, w, &read_state(paths, outbox::root(paths), false)?)
+    })?;
+    emit(
+        &json!({"run_id":paths.run_id,"phase":"resuming"}),
+        spec,
+        warnings,
+    )
+}
+
+pub(crate) fn stop(
+    run: &str,
+    target: Option<&str>,
+    end: bool,
+    spec: &OutputSpec,
+    warnings: &[String],
+) -> Result<(), CliError> {
+    let paths = exact(run)?;
+    let expected = parse_target(target.ok_or_else(|| {
+        CliError::user(
+            "conversation_target_required",
+            "pass --target from run show",
+        )
+    })?)?;
+    let phase = locked_inner(&paths, true, |paths, w, s| {
+        compare(&s, &expected)?;
+        let c = s.chat().ok_or_else(|| denied("not a conversation"))?;
+        if end {
+            match c.phase {
+                Phase::Ended => Ok("ended"),
+                Phase::Ending => Ok("ending"),
+                _ => {
+                    state_change(paths, w, &s, Change::EndRequested)?;
+                    Ok("ending")
+                }
+            }
+        } else if matches!(c.phase, Phase::Busy { .. }) && !s.fenced() {
+            state_change(paths, w, &s, Change::StopRequested)?;
+            Ok("stopping")
+        } else {
+            Err(CliError::user(
+                "conversation_not_busy",
+                "no live turn matches this target",
+            ))
+        }
+    })?;
+    emit(
+        &json!({"run_id":paths.run_id,"phase":phase}),
+        spec,
+        warnings,
+    )
+}
+
+pub(super) fn supervise(
+    paths: &RunPaths,
+    stop: impl Fn() -> bool,
+    limit: Option<u32>,
+) -> Result<(), CliError> {
+    let mut reconnect = Instant::now();
+    for _ in 0..limit.unwrap_or(u32::MAX) {
+        if stop() {
+            break;
+        }
+        let resume_pending = locked_inner(paths, true, |_, _, s| {
+            Ok(s.attempt()?.contained
+                && matches!(s.chat().map(|c| &c.phase), Some(Phase::Resuming { .. }))
+                && policy(&s.manifest).is_ok())
+        })?;
+        if resume_pending {
+            let _admission = admission::admit(outbox::root(paths))?;
+            locked_inner(paths, true, prepare_resume_owned)?;
+        }
+        let (launch, observe, ended) = locked_inner(paths, true, |paths, w, s| {
+            let chat = s
+                .chat()
+                .ok_or_else(|| error("missing conversation state"))?;
+            let a = s.attempt()?;
+            match chat.phase {
+                Phase::Ended => return Ok((false, false, true)),
+                Phase::Ending if a.contained || a.unit.is_none() => {
+                    if !a.contained {
+                        transition(
+                            paths,
+                            w,
+                            &a.epoch,
+                            AttemptChange::Contained {
+                                invocation_id: None,
+                            },
+                        )?;
+                    }
+                    outbox::maintain(paths, w, &s)?;
+                    state_change(paths, w, &s, Change::End)?;
+                    return Ok((false, false, true));
+                }
+                Phase::Parking if a.contained => state_change(paths, w, &s, Change::Park)?,
+                _ => (),
+            }
+            Ok((
+                a.unit.is_none() && !a.contained && policy(&s.manifest).is_ok(),
+                a.unit.is_some() && !a.contained,
+                false,
+            ))
+        })?;
+        if ended {
+            break;
+        }
+        if launch {
+            request_launch(paths)?;
+            reconnect = Instant::now();
+        }
+        if observe {
+            tick(paths, &mut reconnect)?;
+        }
+        std::thread::sleep(POLL);
+    }
+    Ok(())
+}
+
+pub(super) fn queue_gate(s: &State, target: Target, body: &[u8]) -> Result<(), CliError> {
+    let Some(c) = s.chat() else { return Ok(()) };
+    let allowed = match target {
+        Target::ConversationPrompt { revision } => revision == c.revision && c.phase == Phase::Idle,
+        Target::ConversationReply { dialog, revision } => {
+            revision == c.revision
+                && matches!(&c.phase, Phase::Busy { dialog: Some(d), .. } if d.request == dialog.to_string())
+        }
+        _ => false,
+    };
+    if !allowed {
+        return Err(CliError::user("conversation_target_stale", "message requires the observed idle revision, and reply requires the observed open dialog"));
+    }
+    if target.dialog().is_some()
+        && serde_json::from_slice::<serde_json::Value>(body).is_ok_and(|v| v == false)
+    {
+        return Ok(()); // typed denial stays available on policy withdrawal
+    }
+    policy(&s.manifest)?;
+    c.workspace.verify().map_err(from_core)
+}
+
+pub(super) fn outstanding(s: &State, phase: DeliveryPhase) -> bool {
+    s.attempt().is_ok_and(|a| {
+        s.ledger
+            .receipts
+            .values()
+            .any(|r| r.epoch == a.epoch && r.phase == phase)
+    })
+}
+
+pub(crate) fn effective(
+    m: &Manifest,
+    paths: &RunPaths,
+    a: &StructuredAttempt,
+) -> taskfleet_core::Result<Option<serde_json::Value>> {
+    let chat = m.conversation.as_deref();
+    if !(pi::released(&a.candidate) && chat.is_none()
+        || pi::conversation(&a.candidate) && chat.is_some())
+    {
+        return Ok(None);
+    }
+    let mut sign_in = if a.session.is_some() {
+        "present"
+    } else {
+        "unknown"
+    };
+    for ev in taskfleet_core::read_all_events(&paths.events())? {
+        if ev.seq <= m.applied_seq
+            && ev.kind == "node.structured_auth_required"
+            && ev.data["generation"] == json!(a.epoch.generation)
+        {
+            sign_in = "required";
+        }
+    }
+    let allowed = chat.is_none() || policy(m).is_ok();
+    let mut view = json!({"schema_version":1,"profile":m.agent_selection.as_ref().map(|s| &s.profile),"native_sign_in":sign_in,
+        "policy": if allowed { "permitted" } else { "revoked" },
+        "features": features(&a.candidate, allowed, a.session.is_some()), "model": a.candidate.model});
+    if let Some(chat) = chat {
+        view["target"] = json!(Revision {
+            epoch: a.epoch.clone(),
+            revision: chat.revision
+        });
+        view["state"] = json!(chat.phase);
+        view["last_outcome"] = json!(chat.last_outcome);
+    }
+    Ok(Some(view))
+}
+
+fn features(a: &AttemptCandidate, allowed: bool, negotiated: bool) -> serde_json::Value {
+    let chat = pi::conversation(a);
+    json!({"interactive": chat && allowed && negotiated, "worker": !chat && negotiated,
+        "automated_input": !chat && negotiated, "resume": chat && allowed && negotiated,
+        "history": negotiated, "tools": negotiated, "questions": negotiated && allowed,
+        "interrupt": negotiated, "steer": !chat && negotiated, "follow_up": !chat && negotiated})
+}
+
+pub(crate) fn preview(name: &str, spec: &OutputSpec, warnings: &[String]) -> Result<(), CliError> {
+    let config = Config::load()?;
+    let p = config
+        .profiles
+        .get(name)
+        .ok_or_else(|| CliError::user("profile_not_found", "no such explicit profile"))?;
+    let chat = profile(&config, name)
+        .and_then(|_| candidate(&config, name))
+        .ok();
+    let worker = (p.transport == WorkerTransport::Structured && !p.agents.is_empty())
+        .then(|| {
+            p.agents
+                .iter()
+                .enumerate()
+                .map(|(i, a)| pi::qualify_pi(i, a))
+                .collect::<Result<Vec<_>, _>>()
+        })
+        .and_then(Result::ok);
+    let worker = worker.as_ref().and_then(|list| list.first());
+    let selected = chat.as_ref().or(worker);
+    let sign_in = selected.map_or("unknown", pi::probe_sign_in);
+    emit(
+        &json!({"schema_version":1,"profile":name,"native_sign_in":sign_in,"interactive":chat.is_some(),
+        "worker":worker.is_some(),"automated_input":worker.is_some(),
+        "conversation_policy": if chat.is_some() { "manual_only" } else { "unavailable" },
+        "interactive_features":chat.as_ref().map(|a| features(a,true,true)),
+        "worker_features":worker.map(|a| features(a,true,true)),
+        "model":selected.map(|a| &a.model)}),
+        spec,
+        warnings,
+    )
+}
+
+mod history;
+mod live;
+pub(crate) use history::history;
+pub(super) use live::Live;
+
+pub(crate) fn require_person(origin: Option<&str>) -> Result<(), CliError> {
+    if origin == Some("person") {
+        Ok(())
+    } else {
+        Err(denied(
+            "this route permits only declared person input (--origin person)",
+        ))
+    }
+}
+
+pub(crate) fn prompt(
+    run: &str,
+    target: &str,
+    key: &str,
+    file: &Path,
+    spec: &OutputSpec,
+    warnings: &[String],
+) -> Result<(), CliError> {
+    let paths = exact(run)?;
+    let body = super::parent::read_private_input(file, 32 * 1024)?;
+    let text = std::str::from_utf8(&body).map_err(|_| denied("message must be UTF-8"))?;
+    if text.trim().is_empty() || text.contains('\0') {
+        return Err(denied("message must be nonblank text without NUL"));
+    }
+    let expected = parse_target(target)?;
+    super::parent::submit(
+        &paths,
+        key,
+        Target::ConversationPrompt {
+            revision: expected.revision,
+        },
+        &body,
+        Some(&expected),
+        spec,
+        warnings,
+    )
+}

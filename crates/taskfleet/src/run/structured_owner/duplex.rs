@@ -77,7 +77,9 @@ pub(super) fn encode(
     let text = || std::str::from_utf8(body).map_err(|_| error("invalid private text body"));
     let value = match target {
         Target::Initial => json!({"id": native, "kind": "initial", "text": text()?}),
-        Target::FollowUp => return Err(error("fixture does not support follow-ups")),
+        Target::FollowUp | Target::ConversationPrompt { .. } | Target::ConversationReply { .. } => {
+            return Err(error("fixture does not support this input target"))
+        }
         Target::Message => json!({"id": native, "kind": "message", "text": text()?}),
         Target::Reply { .. } => {
             let answer: serde_json::Value =

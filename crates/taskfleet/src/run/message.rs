@@ -111,6 +111,8 @@ pub(super) struct Args<'a> {
     pub wait_exit: Duration,
     pub idempotency_key: Option<&'a str>,
     pub follow_up: bool,
+    pub target: Option<&'a str>,
+    pub origin: Option<&'a str>,
     pub spec: &'a OutputSpec,
     pub warnings: &'a [String],
 }
@@ -124,9 +126,36 @@ pub(super) fn run(args: Args<'_>) -> Result<(), CliError> {
         wait_exit,
         idempotency_key,
         follow_up,
+        target,
+        origin,
         spec,
         warnings,
     } = args;
+    if target.is_some() || origin.is_some() {
+        #[cfg(target_os = "linux")]
+        if let (Some(target), Some(key), Some(file), None, false, "n-0001") =
+            (target, idempotency_key, body_file, text, follow_up, node)
+        {
+            let chat = super::structured_owner::conversation::require_person(origin);
+            chat?;
+            return super::structured_owner::conversation::prompt(
+                run_id, target, key, file, spec, warnings,
+            );
+        }
+        return Err(CliError::user("invalid_conversation_message", "conversation messages require a full run ID, --target, --origin person, --idempotency-key and private --body-file; follow-up is not supported"));
+    }
+    let node_id = parse_node_id(node)?;
+    let root = crate::home::root_dir()?;
+    let paths = crate::run::resident::resolve_run_ref(&root, run_id)?;
+    let Some(manifest) = read_manifest_opt(&paths).map_err(from_core)? else {
+        return Err(CliError::user(
+            "run_not_found",
+            format!("run {} not found", paths.run_id),
+        ));
+    };
+    if manifest.conversation.is_some() {
+        return Err(CliError::user("conversation_target_required", "conversation messages require --target from run show, --origin person and a private --body-file"));
+    }
     let text = match (text, body_file) {
         (Some(text), None) => text.to_owned(),
         (None, Some(path)) => {
@@ -160,15 +189,6 @@ pub(super) fn run(args: Args<'_>) -> Result<(), CliError> {
         }
     };
     check_text(&text)?;
-    let node_id = parse_node_id(node)?;
-    let root = crate::home::root_dir()?;
-    let paths = crate::run::resident::resolve_run_ref(&root, run_id)?;
-    let Some(manifest) = read_manifest_opt(&paths).map_err(from_core)? else {
-        return Err(CliError::user(
-            "run_not_found",
-            format!("run {} not found", paths.run_id),
-        ));
-    };
     #[cfg(target_os = "linux")]
     if !manifest.transport.is_terminal() {
         return super::structured_owner::parent::message(

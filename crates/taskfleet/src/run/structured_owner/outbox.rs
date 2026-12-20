@@ -88,8 +88,11 @@ fn random_key() -> Result<[u8; 32], CliError> {
 }
 
 pub(super) fn create_secret(root: &Path) -> Result<Vec<u8>, CliError> {
-    let path = root.join(".structured-fixtures");
-    let dir = writer_fence::open_directory(&path, 2, false).map_err(error)?;
+    create_shared_secret(&root.join(".structured-fixtures"))
+}
+
+pub(super) fn create_shared_secret(path: &Path) -> Result<Vec<u8>, CliError> {
+    let dir = writer_fence::open_directory(path, 2, false).map_err(error)?;
     match std::fs::symlink_metadata(path.join(KEY)) {
         Ok(_) => (),
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
@@ -207,6 +210,11 @@ fn body_digest(secret: &[u8], target: Target, body: &[u8]) -> Result<String, Cli
     mac(secret, &("body-v1", target, body))
 }
 
+pub(super) fn initialize_empty(paths: &RunPaths) -> Result<(), CliError> {
+    let fd = dir(paths, true, true)?;
+    write_private(&fd, KEY, &random_key()?, false)
+}
+
 pub(super) fn stage(
     paths: &RunPaths,
     w: &LockedRun<'_>,
@@ -282,6 +290,18 @@ pub(super) fn queue(
     target: Target,
     bytes: &[u8],
 ) -> Result<Uuid, CliError> {
+    queue_checked(paths, w, state, key, target, bytes, None)
+}
+
+pub(super) fn queue_checked(
+    paths: &RunPaths,
+    w: &LockedRun<'_>,
+    state: &State,
+    key: &str,
+    target: Target,
+    bytes: &[u8],
+    expected: Option<&taskfleet_core::conversation::Target>,
+) -> Result<Uuid, CliError> {
     let a = state.attempt()?;
     if key.trim().is_empty() || key.len() > MAX_KEY || key.chars().any(char::is_control) {
         return Err(CliError::user(
@@ -291,7 +311,9 @@ pub(super) fn queue(
     }
     let fd = dir(paths, false, false)?;
     let secret = read_key(&fd)?;
-    let padded = matches!(target, Target::Reply { .. })
+    let padded = target
+        .dialog()
+        .is_some()
         .then(|| pad_reply(bytes))
         .transpose()?;
     let stored = padded.as_deref().unwrap_or(bytes);
@@ -299,8 +321,9 @@ pub(super) fn queue(
     // Logical retry lookup precedes routing and the live/expiry gate. Old
     // unpadded replies still match exactly; neither representation can resend.
     if let Some(prior) = state.ledger.lookup(&r.key) {
-        if prior.digest != r.digest
-            && !(padded.is_some() && prior.digest == body_digest(&secret, target, bytes)?)
+        if expected.is_some_and(|t| t.epoch != prior.epoch)
+            || (prior.digest != r.digest
+                && !(padded.is_some() && prior.digest == body_digest(&secret, target, bytes)?))
         {
             return Err(CliError::user(
                 "delivery_key_conflict",
@@ -310,6 +333,10 @@ pub(super) fn queue(
         sync_journal(paths)?;
         return Ok(prior.id);
     }
+    if let Some(expected) = expected {
+        super::conversation::compare(state, expected)?;
+    }
+    super::conversation::queue_gate(state, target, bytes)?;
     if !state.can_deliver() {
         return Err(CliError::user(
             "delivery_unavailable",
@@ -320,7 +347,7 @@ pub(super) fn queue(
         .ledger
         .can_queue(&a.epoch, target, bytes.len(), Timestamp::now())
     {
-        let reason = if matches!(target, Target::Reply { .. }) {
+        let reason = if target.dialog().is_some() {
             "dialog_closed"
         } else {
             "delivery_queue_full"
@@ -342,10 +369,10 @@ pub(super) fn queue(
                 "adapter does not support follow-up input",
             ));
         }
-        Target::Message | Target::FollowUp => {
+        Target::Message | Target::FollowUp | Target::ConversationPrompt { .. } => {
             std::str::from_utf8(bytes).map_err(|_| error("message must be UTF-8"))?;
         }
-        Target::Reply { dialog } => {
+        Target::Reply { dialog } | Target::ConversationReply { dialog, .. } => {
             if a.candidate.adapter_revision == delivery::CLAUDE_SDK {
                 super::claude::validate_reply(&dialog_detail(paths, dialog)?, bytes)?;
             } else if a.candidate.adapter_revision == delivery::CODEX_RPC {
@@ -549,6 +576,7 @@ impl State {
 
     pub(super) fn fenced(&self) -> bool {
         self.cancelled
+            || self.chat_closing()
             || self.lost
             || self.attempt().is_ok_and(|a| a.contained)
             || crate::run::controls::stopped(self.status, &self.node)

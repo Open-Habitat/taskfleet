@@ -304,7 +304,7 @@ pub fn lookup(
     lookup_in(&root, repo, branch, key)
 }
 
-fn lookup_in(
+pub(crate) fn lookup_in(
     root: &Path,
     repo: Option<&str>,
     branch: Option<&str>,

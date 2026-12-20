@@ -4,6 +4,7 @@
 
 mod claude;
 mod codex;
+pub(crate) mod conversation;
 mod duplex;
 mod manager;
 mod outbox;
@@ -118,7 +119,7 @@ pub(crate) fn dispatch(action: Action) -> Result<(), CliError> {
         Action::Owner { run, generation } => owner::run(&exact(&run)?, generation),
         Action::HeldExec { run, generation } => owner::held_exec(&exact(&run)?, generation),
         Action::Cancel { run } => locked(&exact(&run)?, |paths, w, state| {
-            if pi::released(&state.attempt()?.candidate) {
+            if pi::native(&state.attempt()?.candidate) {
                 return Err(CliError::user(
                     "fixture_only",
                     "use run cancel for a production worker",
@@ -446,7 +447,7 @@ enum Dispatch {
 fn is_fixture(a: &StructuredAttempt) -> bool {
     let c = &a.candidate;
     pi::qualified(c)
-        || pi::released(c)
+        || pi::native(c)
         || codex::qualified(c)
         || claude::qualified(c)
         || (matches!(c.adapter_revision.as_str(), ADAPTER | delivery::FIXTURE)
@@ -457,6 +458,7 @@ fn is_fixture(a: &StructuredAttempt) -> bool {
 // Transport loss, cancellation, authentication and reattachment are independent journal facts.
 #[allow(clippy::struct_excessive_bools)]
 struct State {
+    manifest: Manifest,
     node: Node,
     cgroup: Option<String>,
     dispatch: Dispatch,
@@ -470,6 +472,24 @@ struct State {
 }
 
 impl State {
+    fn chat(&self) -> Option<&taskfleet_core::conversation::Conversation> {
+        self.manifest.conversation.as_deref()
+    }
+
+    fn chat_closing(&self) -> bool {
+        use taskfleet_core::conversation::Phase;
+        self.chat()
+            .is_some_and(|c| matches!(c.phase, Phase::Parking | Phase::Ending | Phase::Ended))
+    }
+
+    fn cwd(&self) -> Option<&str> {
+        if let Some(chat) = self.chat() {
+            chat.workspace.cwd().to_str()
+        } else {
+            self.node.worktree_path.as_deref()
+        }
+    }
+
     fn finishing(&self) -> bool {
         self.attempt().is_ok_and(|a| pi::released(&a.candidate))
             && (self.node.status.is_terminal()
@@ -559,7 +579,12 @@ fn published_root(paths: &RunPaths) -> Result<&Path, CliError> {
 
 fn check_transport(paths: &RunPaths) -> Result<Manifest, CliError> {
     let m = taskfleet_core::read_manifest(paths).map_err(from_core)?;
-    if m.kind == taskfleet_core::Kind::Conversation {
+    if m.kind == taskfleet_core::Kind::Conversation
+        && !taskfleet_core::read_node_opt(paths, &node_id())
+            .map_err(from_core)?
+            .and_then(|n| n.structured_attempt)
+            .is_some_and(|a| pi::conversation(&a.candidate))
+    {
         return Err(CliError::user(
             "conversation_inactive",
             "no conversation owner is qualified in this build",
@@ -583,6 +608,7 @@ fn read_state(paths: &RunPaths, root: &Path, include_closed: bool) -> Result<Sta
         return Err(error("not a live structured run"));
     }
     let mut state = State {
+        manifest: manifest.clone(),
         node,
         status: manifest.status,
         cgroup: None,
@@ -643,10 +669,8 @@ fn read_state(paths: &RunPaths, root: &Path, include_closed: bool) -> Result<Sta
 
 pub(crate) fn verify_fixture(paths: &RunPaths, manifest: &Manifest) -> Result<(), CliError> {
     if manifest.kind == taskfleet_core::Kind::Conversation {
-        return Err(CliError::user(
-            "conversation_inactive",
-            "no conversation owner is qualified in this build",
-        ));
+        check_transport(paths)?;
+        return Ok(());
     }
     // Older dormant structured records keep their read-only refusal. Check
     // without replay or writing any owner/supervisor state for such records.
@@ -686,7 +710,7 @@ fn request_launch(paths: &RunPaths) -> Result<(), CliError> {
         if a.unit.is_some() || a.contained {
             return Ok(None);
         }
-        if state.cancelled || state.finishing() {
+        if state.cancelled || state.finishing() || state.chat_closing() {
             transition(
                 paths,
                 w,
@@ -709,6 +733,10 @@ fn request_launch(paths: &RunPaths) -> Result<(), CliError> {
                 "no private initial input committed for the current Pi attempt",
             ));
         }
+        if state.chat().is_some() {
+            conversation::policy(&state.manifest)?;
+            pi::verify_release(&a.candidate)?;
+        }
         let unit = manager::unit(&a.epoch);
         transition(
             paths,
@@ -723,7 +751,7 @@ fn request_launch(paths: &RunPaths) -> Result<(), CliError> {
         // Intent without proof of a claim is ambiguous, including when the
         // start client times out. Never issue StartTransientUnit twice.
         if let Err(e) = manager::start(&root, &unit, &attempt.epoch) {
-            if !pi::released(&attempt.candidate) {
+            if !pi::native(&attempt.candidate) {
                 return Err(e);
             }
             // A client error is not proof the request failed. Surface the
@@ -743,6 +771,9 @@ pub(crate) fn supervise(
 ) -> Result<(), CliError> {
     if stop() {
         return Ok(());
+    }
+    if check_transport(paths)?.kind == taskfleet_core::Kind::Conversation {
+        return conversation::supervise(paths, stop, limit);
     }
     let production = locked_inner(paths, true, |_, _, s| {
         Ok(pi::released(&s.attempt()?.candidate))
@@ -789,7 +820,7 @@ fn tick(paths: &RunPaths, since: &mut Instant) -> Result<bool, CliError> {
     // Payload-store trouble is not authority to leave a cancelled unit alive.
     let _ = maintain_outbox(paths);
     let (a, cgroup, worker_exited, cancelled) = locked(paths, |_, _, s| {
-        let stop_requested = s.cancelled || s.finishing();
+        let stop_requested = s.cancelled || s.finishing() || s.chat_closing();
         Ok((
             s.attempt()?.clone(),
             s.cgroup,
@@ -823,7 +854,11 @@ fn tick(paths: &RunPaths, since: &mut Instant) -> Result<bool, CliError> {
             {
                 return Ok(false);
             }
-            if current.child.is_some() && s.node.worker_exit.is_none() && !s.lost {
+            if current.child.is_some()
+                && s.node.worker_exit.is_none()
+                && !s.lost
+                && !s.chat_closing()
+            {
                 s.control(paths, w, Fact::TransportLost)?;
             }
             transition(
@@ -896,6 +931,12 @@ fn authorize_reconnect(
                 if s.node.status == taskfleet_core::Status::Pending {
                     append(paths, w, "node.status", json!({"status":"running"}))?;
                 }
+            }
+            if s.chat().is_some() {
+                if conversation::policy(&s.manifest).is_err() {
+                    return Ok(());
+                }
+                conversation::activate(paths, w, &s)?;
             }
             s.control(paths, w, Fact::Authorize)?;
             direct::crash_at("authorized");

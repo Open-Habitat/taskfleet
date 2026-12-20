@@ -251,6 +251,15 @@ fn parse_model_fallback(raw: &str) -> Result<(&str, &str, &str), CliError> {
 }
 
 pub fn run(mut args: Args<'_>) -> Result<(), CliError> {
+    if args.kind == Kind::Conversation {
+        #[cfg(target_os = "linux")]
+        return super::structured_owner::conversation::create(&args);
+        #[cfg(not(target_os = "linux"))]
+        return Err(CliError::user(
+            "conversation_unsupported",
+            "Pi conversations require Linux",
+        ));
+    }
     if args.pi_trust_default.is_none() {
         args.pi_trust_default = crate::home::pi_trust_default()?;
     }

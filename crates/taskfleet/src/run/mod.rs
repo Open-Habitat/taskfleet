@@ -73,6 +73,7 @@ pub enum KindArg {
     Research,
     TechnicalDecision,
     FanOut,
+    Conversation,
 }
 
 impl From<KindArg> for Kind {
@@ -82,6 +83,7 @@ impl From<KindArg> for Kind {
             KindArg::Research => Kind::Research,
             KindArg::TechnicalDecision => Kind::TechnicalDecision,
             KindArg::FanOut => Kind::FanOut,
+            KindArg::Conversation => Kind::Conversation,
         }
     }
 }
@@ -418,6 +420,12 @@ pub enum RunAction {
         /// Structured only: queue after active work instead of steering it.
         #[arg(long, requires = "idempotency_key")]
         follow_up: bool,
+        /// Conversation only: complete target object from run show.
+        #[arg(long)]
+        target: Option<String>,
+        /// Conversation only: declared origin (person).
+        #[arg(long)]
+        origin: Option<String>,
     },
     /// Inspect a structured request by ID without sending input again.
     Receipt { run: String, request_id: uuid::Uuid },
@@ -433,6 +441,31 @@ pub enum RunAction {
         /// Owner-only JSON file (0600 in a 0700 directory); otherwise read stdin.
         #[arg(long)]
         body_file: Option<PathBuf>,
+        /// Conversation only: complete target object from run dialog.
+        #[arg(long)]
+        target: Option<String>,
+        /// Conversation only: declared origin (person).
+        #[arg(long)]
+        origin: Option<String>,
+    },
+    /// Reopen a parked conversation on its exact native session, without sending input.
+    ResumeConversation {
+        run: String,
+        /// Complete parked target object from run show.
+        #[arg(long)]
+        target: String,
+    },
+    /// Read a private native conversation window or follow its replacements as JSONL.
+    Conversation {
+        run: String,
+        /// Emit bounded private snapshots as JSONL until the run ends or the reader disconnects.
+        #[arg(long)]
+        follow: bool,
+    },
+    /// Preview the qualified roles and policy of an explicit profile.
+    Capabilities {
+        #[arg(long)]
+        profile: String,
     },
     /// Land a resident worker's committed rounds (ADR 0003): rebase its branch
     /// onto the source tip and fast-forward the source, recorded and
@@ -523,6 +556,9 @@ pub enum RunAction {
         /// Report what would be signalled without recording or signalling.
         #[arg(long)]
         dry_run: bool,
+        /// Conversation only: complete active target object from run show.
+        #[arg(long, conflicts_with = "dry_run")]
+        target: Option<String>,
     },
     /// Manage a caller-owned native Pi session association (not writer authority).
     Session {
@@ -554,6 +590,9 @@ pub enum RunAction {
         /// Stable operation key required for caller-owned cancellation.
         #[arg(long)]
         settlement_key: Option<String>,
+        /// Conversation only: complete target object from run show, to End the conversation.
+        #[arg(long, conflicts_with_all = ["node", "reason", "note", "settlement_key"])]
+        target: Option<String>,
     },
     /// Merge a worktree run's branch back to its source, then submit the
     /// terminal `node.report` so the supervisor winds the run down and
@@ -1055,6 +1094,8 @@ pub fn dispatch(action: RunAction, spec: &OutputSpec, warnings: &[String]) -> Re
             wait_exit,
             idempotency_key,
             follow_up,
+            target,
+            origin,
         } => message::run(message::Args {
             run_id: &run_id,
             node: &node,
@@ -1063,6 +1104,8 @@ pub fn dispatch(action: RunAction, spec: &OutputSpec, warnings: &[String]) -> Re
             wait_exit,
             idempotency_key: idempotency_key.as_deref(),
             follow_up,
+            target: target.as_deref(),
+            origin: origin.as_deref(),
             spec,
             warnings,
         }),
@@ -1080,21 +1123,40 @@ pub fn dispatch(action: RunAction, spec: &OutputSpec, warnings: &[String]) -> Re
             dialog_id,
             idempotency_key,
             body_file,
+            target,
+            origin,
         } => structured_owner::parent::reply(
             &run,
             dialog_id,
             &idempotency_key,
             body_file.as_deref(),
+            target.as_deref(),
+            origin.as_deref(),
             spec,
             warnings,
         ),
-        #[cfg(not(target_os = "linux"))]
-        RunAction::Receipt { .. } | RunAction::Dialog { .. } | RunAction::Reply { .. } => {
-            Err(CliError::user(
-                "structured_controls_unsupported",
-                "structured controls require Linux",
-            ))
+        #[cfg(target_os = "linux")]
+        RunAction::ResumeConversation { run, target } => {
+            structured_owner::conversation::resume(&run, &target, spec, warnings)
         }
+        #[cfg(target_os = "linux")]
+        RunAction::Conversation { run, follow } => {
+            structured_owner::conversation::history(&run, follow, spec, warnings)
+        }
+        #[cfg(target_os = "linux")]
+        RunAction::Capabilities { profile } => {
+            structured_owner::conversation::preview(&profile, spec, warnings)
+        }
+        #[cfg(not(target_os = "linux"))]
+        RunAction::Receipt { .. }
+        | RunAction::Dialog { .. }
+        | RunAction::Reply { .. }
+        | RunAction::ResumeConversation { .. }
+        | RunAction::Conversation { .. }
+        | RunAction::Capabilities { .. } => Err(CliError::user(
+            "structured_controls_unsupported",
+            "structured controls require Linux",
+        )),
         RunAction::Land {
             run,
             node,
@@ -1162,28 +1224,65 @@ pub fn dispatch(action: RunAction, spec: &OutputSpec, warnings: &[String]) -> Re
             node,
             wait_exit,
             dry_run,
-        } => interrupt::run(interrupt::Args {
-            run,
-            node,
-            wait_exit,
-            dry_run,
-            spec,
-            warnings,
-        }),
+            target,
+        } => {
+            if target.is_some() {
+                #[cfg(target_os = "linux")]
+                if node == "n-0001" {
+                    return structured_owner::conversation::stop(
+                        &run,
+                        target.as_deref(),
+                        false,
+                        spec,
+                        warnings,
+                    );
+                }
+                return Err(CliError::user(
+                    "invalid_conversation_target",
+                    "conversation interrupt requires Linux and the single conversation node",
+                ));
+            }
+            interrupt::run(interrupt::Args {
+                run,
+                node,
+                wait_exit,
+                dry_run,
+                spec,
+                warnings,
+            })
+        }
         RunAction::Cancel {
             run_id,
             node,
             reason,
             note,
             settlement_key,
-        } => cancel::run(
-            &resident::canonical_run_arg(run_id)?,
-            node.as_deref(),
-            cancel::reason_or_note(reason.as_deref(), note.as_deref())?,
-            settlement_key.as_deref(),
-            spec,
-            warnings,
-        ),
+            target,
+        } => {
+            if target.is_some() {
+                #[cfg(target_os = "linux")]
+                return structured_owner::conversation::stop(
+                    &run_id,
+                    target.as_deref(),
+                    true,
+                    spec,
+                    warnings,
+                );
+                #[cfg(not(target_os = "linux"))]
+                return Err(CliError::user(
+                    "invalid_conversation_target",
+                    "conversation end requires Linux",
+                ));
+            }
+            cancel::run(
+                &resident::canonical_run_arg(run_id)?,
+                node.as_deref(),
+                cancel::reason_or_note(reason.as_deref(), note.as_deref())?,
+                settlement_key.as_deref(),
+                spec,
+                warnings,
+            )
+        }
         RunAction::Merge {
             run_id,
             source,

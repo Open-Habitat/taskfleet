@@ -60,8 +60,22 @@ impl BorrowedWorkspace {
         self.cwd().is_absolute() && self.ino != 0 && label(&self.cwd, 4096)
     }
 
-    /// Recheck before admission. A future launcher must also verify the
-    /// directory it actually enters, not resolve this name again unchecked.
+    /// Verify the actual opened directory before entering it by descriptor.
+    pub fn verify_opened(&self, file: &std::fs::File) -> Result<()> {
+        let path = self.cwd();
+        let m = file.metadata().map_err(|e| Error::io(path, e))?;
+        if !self.valid()
+            || !m.is_dir()
+            || m.dev() != self.dev
+            || m.ino() != self.ino
+            || created(path, &m)? != self.created
+        {
+            return Err(invalid(path, "borrowed workspace identity changed"));
+        }
+        Ok(())
+    }
+
+    /// Recheck the recorded name before admission.
     pub fn verify(&self) -> Result<()> {
         let path = self.cwd();
         let metadata = path.symlink_metadata().map_err(|e| Error::io(path, e))?;
@@ -82,6 +96,11 @@ fn created(path: &Path, metadata: &std::fs::Metadata) -> Result<Timestamp> {
     let time = metadata.created().map_err(|e| Error::io(path, e))?;
     Timestamp::try_from(time)
         .map_err(|_| invalid(path, "workspace birth time cannot be represented"))
+}
+
+/// Recheck the persistent reservation before reading private native history.
+pub fn verify_binding(paths: &crate::RunPaths, binding: &NativeBinding) -> Result<()> {
+    admission::verify_binding(paths, binding)
 }
 
 /// Exact native binding, independent of the current attempt and profile name.
@@ -117,6 +136,23 @@ pub struct Conversation {
     pub revision: u64,
     /// Conversation control state, independent of worker outcome.
     pub phase: Phase,
+    /// Outcome of the last resolved instruction, not a run outcome.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_outcome: Option<TurnOutcome>,
+}
+
+/// Positive evidence about an instruction, separate from delivery and run status.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TurnOutcome {
+    /// Final model exchange and all dependent work drained.
+    Completed,
+    /// Final error after retries drained.
+    Failed,
+    /// Native interruption observed and work drained.
+    Interrupted,
+    /// Native prompt definitively refused, without starting work.
+    Rejected,
 }
 
 /// Authority for a new prompt, an active turn, or a parked resume.
@@ -136,6 +172,15 @@ pub enum Phase {
         /// Exact native request, if any. Its action revision is `revision`.
         dialog: Option<Dialog>,
     },
+    /// Stop fenced the observed instruction and any dependent permissions.
+    Stopping {
+        /// Taskfleet instruction identifier.
+        instruction: Uuid,
+    },
+    /// Explicit end fenced the run; containment has not yet been proved.
+    Ending,
+    /// Explicitly ended, with no worker report or Git outcome.
+    Ended,
     /// Park claimed the idle revision; sends are fenced while the owner stops.
     Parking,
     /// Old invocation and descendants have been verified gone.
@@ -218,6 +263,17 @@ pub enum Change {
     ExpireDialog,
     /// Current instruction drained and settled, including dependent work.
     Settled,
+    /// Record the correlated outcome along with the next idle revision.
+    Finished {
+        /// Outcome of the instruction that just drained.
+        outcome: TurnOutcome,
+    },
+    /// Fence the observed busy instruction before aborting it.
+    StopRequested,
+    /// Fence the entire conversation before draining the verified owner.
+    EndRequested,
+    /// End only after verified containment.
+    End,
     /// Fence sends against the observed idle revision before stopping the owner.
     ParkRequested,
     /// Finish parking after verified containment.

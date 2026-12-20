@@ -13,7 +13,9 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
 
+use super::conversation;
 use serde_json::json;
+use taskfleet_core::conversation::{Change as ChatChange, Phase as Chat};
 use taskfleet_core::structured::delivery::{Dialog, Fact as Delivery, Phase, Target};
 use taskfleet_core::structured::{
     AttemptChange, AttemptClaim, AttemptEpoch, AttemptSession, FixtureActivity, OwnerObservation,
@@ -273,12 +275,10 @@ pub(super) fn run(paths: &RunPaths, generation: Uuid) -> Result<(), CliError> {
         }
         Ok((
             a.epoch.clone(),
-            s.node
-                .worktree_path
-                .clone()
-                .ok_or_else(|| error("no prepared checkout"))?,
-            (pi::qualified(&a.candidate) || pi::released(&a.candidate))
-                .then(|| a.candidate.clone()),
+            s.cwd()
+                .map(str::to_owned)
+                .ok_or_else(|| error("no prepared workspace"))?,
+            (pi::qualified(&a.candidate) || pi::native(&a.candidate)).then(|| a.candidate.clone()),
             codex::qualified(&a.candidate),
             claude::qualified(&a.candidate),
         ))
@@ -304,8 +304,11 @@ pub(super) fn run(paths: &RunPaths, generation: Uuid) -> Result<(), CliError> {
         let mut s = s;
         s.node.structured_attempt.as_deref_mut().unwrap().claim = Some(claim.clone());
         s.control(paths, w, Fact::Scope { cgroup })?;
-        if s.cancelled {
+        if s.cancelled || s.chat_closing() {
             return Err(error("cancelled before child creation"));
+        }
+        if s.chat().is_some() {
+            conversation::policy(&s.manifest)?;
         }
         Ok(())
     })?;
@@ -325,16 +328,17 @@ pub(super) fn run(paths: &RunPaths, generation: Uuid) -> Result<(), CliError> {
     let pi_session = pi_candidate
         .map(|candidate| {
             Ok((
-                if pi::released(&candidate)
-                    && epoch.attempt > 0
-                    && super::check_transport(paths)?.resident.is_some()
+                if epoch.attempt > 0
+                    && (pi::conversation(&candidate)
+                        || (pi::released(&candidate)
+                            && super::check_transport(paths)?.resident.is_some()))
                 {
                     pi::verify_session(paths, &checkout)?
                 } else {
                     pi::prepare(paths, &checkout)?
                 },
                 candidate.model.clone(),
-                pi::released(&candidate),
+                pi::native(&candidate),
             ))
         })
         .transpose()?;
@@ -383,10 +387,10 @@ pub(super) fn run(paths: &RunPaths, generation: Uuid) -> Result<(), CliError> {
         let cancelled = locked(paths, |paths, w, s| {
             current(&s, &epoch, &claim)?;
             let finishing = s.finishing();
-            if !s.lost && !s.cancelled && !s.auth_required && !finishing {
+            if !s.lost && !s.cancelled && !s.auth_required && !finishing && !s.chat_closing() {
                 s.control(paths, w, Fact::TransportLost)?;
             }
-            Ok(s.cancelled || finishing)
+            Ok(s.cancelled || finishing || s.chat_closing())
         })
         .unwrap_or(false);
         if cancelled {
@@ -415,6 +419,126 @@ pub(super) fn run(paths: &RunPaths, generation: Uuid) -> Result<(), CliError> {
     // Close all pipes and exit the main service. Any descendants, including
     // those holding inherited pipe ends, are the manager's containment job.
     Ok(())
+}
+
+#[derive(Default)]
+struct ChatProgress {
+    idle: Option<(u64, Instant)>,
+    stop: Option<(u64, Instant)>,
+    stop_sent: bool,
+}
+
+impl ChatProgress {
+    // Returns true when conversation control consumed this dispatch pass.
+    fn advance(
+        &mut self,
+        paths: &RunPaths,
+        w: &taskfleet_core::LockedRun<'_>,
+        s: &super::State,
+        pi: &mut pi::Adapter,
+        writer: &mut duplex::Writer,
+    ) -> Result<bool, CliError> {
+        let c = s.chat().expect("conversation caller");
+        let epoch = &s.attempt()?.epoch;
+        let dialog = s
+            .ledger
+            .dialogs
+            .values()
+            .find(|d| d.epoch == *epoch && s.ledger.active_dialog(d));
+        match &c.phase {
+            Chat::Stopping { .. } => {
+                self.idle = None;
+                if self.stop.is_none_or(|(rev, _)| rev != c.revision) {
+                    self.stop = Some((c.revision, Instant::now()));
+                    self.stop_sent = false;
+                }
+                if self
+                    .stop
+                    .is_some_and(|(_, since)| since.elapsed() >= Duration::from_secs(8))
+                {
+                    return Err(error(
+                        "Pi stop did not drain; preserving the conversation for recovery",
+                    ));
+                }
+                if writer.writing() {
+                    return Ok(true);
+                }
+                if !self.stop_sent && pi.can_abort() && !pi.is_settled(dialog.is_some()) {
+                    pi.interrupt(writer)?;
+                    self.stop_sent = true;
+                } else if let Some(d) = dialog {
+                    // A neutral cancellation is never a user approval, and
+                    // first closes the authority for any queued reply.
+                    if let Some(id) = d
+                        .reply
+                        .filter(|id| s.ledger.receipts[id].phase == Phase::Unsent)
+                    {
+                        s.delivery(paths, w, Delivery::Withdraw { id })?;
+                    }
+                    s.delivery(paths, w, Delivery::DismissDialog { id: d.dialog.id })?;
+                    let bytes = pi::frame(
+                        &json!({"type":"extension_ui_response","id":d.dialog.native,"cancelled":true}),
+                    )?;
+                    writer.install_frame(
+                        Uuid::nil(),
+                        d.dialog.native,
+                        bytes,
+                        Instant::now(),
+                        false,
+                    );
+                } else if pi.is_settled(false) {
+                    conversation::state_change(
+                        paths,
+                        w,
+                        s,
+                        ChatChange::Finished {
+                            outcome: pi.outcome(),
+                        },
+                    )?;
+                }
+                Ok(true)
+            }
+            Chat::Busy { dialog: None, .. }
+                if pi.is_settled(dialog.is_some())
+                    && !conversation::outstanding(s, Phase::Sending) =>
+            {
+                self.idle = None;
+                conversation::state_change(
+                    paths,
+                    w,
+                    s,
+                    ChatChange::Finished {
+                        outcome: pi.outcome(),
+                    },
+                )?;
+                Ok(true)
+            }
+            Chat::Idle
+                if s.can_deliver()
+                    && !writer.writing()
+                    && !conversation::outstanding(s, Phase::Unsent)
+                    && !conversation::outstanding(s, Phase::Sending) =>
+            {
+                let (rev, since) = self
+                    .idle
+                    .get_or_insert_with(|| (c.revision, Instant::now()));
+                if *rev != c.revision {
+                    (*rev, *since) = (c.revision, Instant::now());
+                }
+                if conversation::policy(&s.manifest)
+                    .is_ok_and(|interval| since.elapsed() >= interval)
+                {
+                    conversation::state_change(paths, w, s, ChatChange::ParkRequested)?;
+                    return Ok(true);
+                }
+                Ok(false)
+            }
+            _ => {
+                self.idle = None;
+                Ok(false)
+            }
+        }
+    }
 }
 
 struct HeldChild(Child);
@@ -450,34 +574,42 @@ pub(super) fn held_exec(paths: &RunPaths, generation: Uuid) -> Result<(), CliErr
         return Err(error("held child did not receive an exec release"));
     }
     let mine = manager::birth(std::process::id())?;
-    let (candidate, checkout, attempt) = locked(paths, |_, _, s| {
+    let (candidate, checkout, attempt, chat) = locked(paths, |_, _, s| {
         let a = s.attempt()?;
         if s.cancelled
+            || s.chat_closing()
             || a.contained
             || a.epoch.generation != generation
             || a.child.as_ref() != Some(&mine)
         {
             return Err(error("held child has no current birth registration"));
         }
+        if s.chat().is_some() {
+            conversation::policy(&s.manifest)?;
+        }
         Ok((
             a.candidate.clone(),
-            s.node
-                .worktree_path
-                .clone()
-                .ok_or_else(|| error("no prepared checkout"))?,
+            s.cwd()
+                .map(str::to_owned)
+                .ok_or_else(|| error("no prepared workspace"))?,
             a.epoch.attempt,
+            s.chat().cloned(),
         ))
     })?;
     // A resumed resident is still the original registered checkout. Verify
     // against its preparation, not the current attempt's generation.
     let prepared = if pi::released(&candidate) { 0 } else { attempt };
-    super::direct::verify_structured(
-        &paths.root,
-        paths.run_id.as_str(),
-        prepared,
-        &checkout,
-        attempt == 0 || !pi::released(&candidate),
-    )?;
+    if let Some(chat) = &chat {
+        chat.workspace.verify().map_err(super::from_core)?;
+    } else {
+        super::direct::verify_structured(
+            &paths.root,
+            paths.run_id.as_str(),
+            prepared,
+            &checkout,
+            attempt == 0 || !pi::released(&candidate),
+        )?;
+    }
     let path = Path::new(&candidate.executable);
     let verify_executable = || {
         if path.canonicalize().map_err(error)? != path
@@ -489,10 +621,11 @@ pub(super) fn held_exec(paths: &RunPaths, generation: Uuid) -> Result<(), CliErr
     };
     verify_executable()?;
     let mut cmd = Command::new(path);
-    cmd.current_dir(&checkout)
-        .env_clear()
-        .env("PATH", "/usr/bin:/bin");
-    if pi::qualified(&candidate) || pi::released(&candidate) {
+    cmd.env_clear().env("PATH", "/usr/bin:/bin");
+    if chat.is_none() {
+        cmd.current_dir(&checkout);
+    }
+    if pi::qualified(&candidate) || pi::native(&candidate) {
         // This is the single-threaded held-exec shim, not the owner process.
         unsafe { libc::umask(0o077) };
         let expected = pi::verify_session(paths, &checkout)?;
@@ -506,8 +639,10 @@ pub(super) fn held_exec(paths: &RunPaths, generation: Uuid) -> Result<(), CliErr
         pi::check_version(probe)?;
         verify_executable()?;
         cmd.env("HOME", &paths.root);
-        if pi::released(&candidate) {
+        if pi::native(&candidate) {
             pi::verify_release(&candidate)?;
+        }
+        if pi::released(&candidate) {
             let root = super::outbox::root(paths);
             let bin = crate::run::spawn::bound_cli_dir(
                 root,
@@ -539,6 +674,9 @@ pub(super) fn held_exec(paths: &RunPaths, generation: Uuid) -> Result<(), CliErr
         codex::configure(&mut cmd, paths)?;
     } else if let Some(home) = std::env::var_os("HOME") {
         cmd.env("HOME", home);
+    }
+    if let Some(chat) = &chat {
+        conversation::checked_cwd(chat)?;
     }
     Err(error(cmd.exec()))
 }
@@ -619,7 +757,8 @@ impl Pipes {
                 Ok(s)
             })
         };
-        if snapshot()?.cancelled {
+        let before_exec = snapshot()?;
+        if before_exec.cancelled || before_exec.chat_closing() {
             return Err(error("cancelled before exec"));
         }
         self.input.write_all(&[EXEC]).map_err(error)?;
@@ -653,10 +792,12 @@ impl Pipes {
         let mut history = None;
         let mut next_maintenance = Instant::now();
         let mut reported_at = None;
+        let mut chat_progress = ChatProgress::default();
+        let mut live = conversation::Live::default();
         let result = (|| loop {
             let s = snapshot()?;
-            if s.cancelled {
-                return Err(error("cancelled"));
+            if s.cancelled || s.chat_closing() {
+                return Err(error("attempt fenced"));
             }
             let a = s.attempt()?;
             if s.finishing()
@@ -701,21 +842,18 @@ impl Pipes {
             let drain = self.drain_frames(|bytes| {
                 locked(paths, |paths, w, s| {
                     current(&s, epoch, claim)?;
-                    if s.cancelled {
-                        return Err(error("cancelled while observing fixture"));
+                    if s.cancelled || s.chat_closing() {
+                        return Err(error("attempt fenced while observing"));
                     }
                     let a = s.attempt()?;
                     match native.as_mut() {
                         Some(Native::Pi(pi)) => {
-                            return Self::incoming_pi(
-                                paths,
-                                w,
-                                &s,
-                                &mut writer,
-                                pi,
-                                bytes,
-                                checkout,
-                            )
+                            let record = pi::decode(bytes)?;
+                            Self::incoming_pi(paths, w, &s, &mut writer, pi, &record, checkout)?;
+                            if pi::native(&a.candidate) {
+                                live.observe(&record);
+                            }
+                            return Ok(());
                         }
                         Some(Native::Codex(codex)) => {
                             let record = serde_json::from_slice(bytes)
@@ -839,6 +977,12 @@ impl Pipes {
                     current(&s, epoch, claim)?;
                     if let Some(Native::Pi(pi)) = native.as_mut() {
                         Self::publish_pi(paths, w, &s, pi, false)?;
+                        let _ = live.publish(paths, &s, Instant::now());
+                        if s.chat().is_some()
+                            && chat_progress.advance(paths, w, &s, pi, &mut writer)?
+                        {
+                            return Ok(());
+                        }
                     }
                     if s.finishing() {
                         Ok(())
@@ -852,13 +996,28 @@ impl Pipes {
                 if was_writing && !writer.writing() {
                     super::direct::crash_at("delivery-written");
                 }
-                if let Some(id) = write_only {
+                if let Some(id) = write_only.filter(|id| !id.is_nil()) {
                     locked(paths, |paths, w, s| {
                         current(&s, epoch, claim)?;
                         if s.fenced() {
                             return Err(error("reply write raced with the fence"));
                         }
-                        s.delivery(paths, w, Delivery::SentUnconfirmed { id })
+                        s.delivery(paths, w, Delivery::SentUnconfirmed { id })?;
+                        if let Target::ConversationReply { dialog, .. } =
+                            s.ledger.receipts[&id].target
+                        {
+                            if matches!(s.chat().map(|c| &c.phase), Some(Chat::Busy { .. })) {
+                                conversation::state_change(
+                                    paths,
+                                    w,
+                                    &s,
+                                    ChatChange::CloseDialog {
+                                        request: dialog.to_string(),
+                                    },
+                                )?;
+                            }
+                        }
+                        Ok(())
                     })?;
                 }
             }
@@ -877,7 +1036,9 @@ impl Pipes {
                     history.close(paths, w, true)
                 });
             }
-            if !writer.writing() && snapshot().is_ok_and(|s| s.cancelled || s.finishing()) {
+            if !writer.writing()
+                && snapshot().is_ok_and(|s| s.cancelled || s.finishing() || s.chat_closing())
+            {
                 match native.as_mut() {
                     Some(Native::Pi(pi)) if pi.can_abort() => self.abort_pi(),
                     Some(Native::Codex(codex)) => {
@@ -931,21 +1092,24 @@ impl Pipes {
         // Control has its own queue quota and is selected before ordinary
         // input, even while the initial prompt is awaiting its receipt.
         let Some(r) = queued()
-            .find(|r| matches!(r.target, Target::Reply { .. }))
+            .find(|r| r.target.dialog().is_some())
             .or_else(|| queued().next())
         else {
             return Ok(());
         };
         let native = Uuid::new_v4();
-        let dialog = match r.target {
-            Target::Reply { dialog } => Some(s.ledger.dialogs[&dialog].dialog.native),
-            _ => None,
-        };
+        let dialog = r
+            .target
+            .dialog()
+            .map(|id| s.ledger.dialogs[&id].dialog.native);
         let body = outbox::payload(paths, r)?;
+        if s.chat().is_some() && conversation::queue_gate(s, r.target, &body).is_err() {
+            return s.delivery(paths, w, Delivery::Withdraw { id: r.id });
+        }
         let acknowledged = adapter.is_none() || dialog.is_none();
         let bytes = if let Some(adapter) = adapter {
-            let detail = match r.target {
-                Target::Reply { dialog } => {
+            let detail = match r.target.dialog() {
+                Some(dialog) => {
                     let pending = &s.ledger.dialogs[&dialog].dialog;
                     Some((
                         pending.native,
@@ -964,6 +1128,9 @@ impl Pipes {
             duplex::encode(native, r.target, dialog, &body)?
         };
         s.delivery(paths, w, Delivery::Claim { id: r.id, native })?;
+        if matches!(r.target, Target::ConversationPrompt { .. }) {
+            conversation::state_change(paths, w, s, ChatChange::Begin { instruction: r.id })?;
+        }
         super::direct::crash_at("delivery-claimed");
         writer.install_frame(r.id, native, bytes, Instant::now(), acknowledged);
         Ok(())
@@ -1047,11 +1214,10 @@ impl Pipes {
         s: &super::State,
         writer: &mut duplex::Writer,
         pi: &mut pi::Adapter,
-        bytes: &[u8],
+        record: &serde_json::Value,
         checkout: &str,
     ) -> Result<(), CliError> {
         let a = s.attempt()?;
-        let record = pi::decode(bytes)?;
         if record["type"] == "response" {
             let id = record["id"]
                 .as_str()
@@ -1072,7 +1238,23 @@ impl Pipes {
                 return Ok(());
             }
         }
-        match pi.receive(&record, writer, s.ledger.began(&a.epoch))? {
+        let incoming = pi.receive(record, writer, s.ledger.began(&a.epoch))?;
+        if record["type"] == "turn_start"
+            && matches!(
+                s.chat().map(|c| &c.phase),
+                Some(Chat::Busy { dialog: None, .. })
+            )
+        {
+            conversation::state_change(
+                paths,
+                w,
+                s,
+                ChatChange::Turn {
+                    turn: Uuid::new_v4().to_string(),
+                },
+            )?;
+        }
+        match incoming {
             pi::Incoming::None => (),
             pi::Incoming::SignInRequired => {
                 append(
@@ -1119,6 +1301,18 @@ impl Pipes {
                 if !accepted && s.ledger.receipts[&id].target == Target::Initial {
                     return Err(error("Pi refused initial input"));
                 }
+                if !accepted
+                    && matches!(s.chat().map(|c| &c.phase), Some(Chat::Busy { instruction, dialog: None, turn: None } | Chat::Stopping { instruction }) if *instruction == id)
+                {
+                    conversation::state_change(
+                        paths,
+                        w,
+                        s,
+                        ChatChange::Finished {
+                            outcome: taskfleet_core::conversation::TurnOutcome::Rejected,
+                        },
+                    )?;
+                }
                 if clear_error {
                     Self::observe_activity(paths, w, a, FixtureActivity::PiErrorCleared)?;
                 }
@@ -1130,6 +1324,36 @@ impl Pipes {
                     .any(|d| d.epoch == a.epoch && d.dialog.native == dialog.native)
                 {
                     return Err(error("duplicate Pi dialog identity"));
+                }
+                if let Some(c) = s.chat() {
+                    if matches!(c.phase, Chat::Stopping { .. }) {
+                        return Err(error("Pi requested another dialog during stop"));
+                    }
+                    if !matches!(c.phase, Chat::Busy { dialog: None, .. }) {
+                        return Err(error("Pi dialog is outside the active instruction"));
+                    }
+                    if matches!(c.phase, Chat::Busy { turn: None, .. }) {
+                        conversation::state_change(
+                            paths,
+                            w,
+                            s,
+                            ChatChange::Turn {
+                                turn: Uuid::new_v4().to_string(),
+                            },
+                        )?;
+                    }
+                    let current = super::read_state(paths, super::outbox::root(paths), false)?;
+                    conversation::state_change(
+                        paths,
+                        w,
+                        &current,
+                        ChatChange::Dialog {
+                            dialog: taskfleet_core::conversation::Dialog {
+                                request: dialog.id.to_string(),
+                                expires_at: dialog.deadline,
+                            },
+                        },
+                    )?;
                 }
                 outbox::pending_dialog(paths, w, s, dialog, &detail)?;
             }
@@ -1324,7 +1548,7 @@ impl Pipes {
         shutdown: bool,
     ) -> Result<(), CliError> {
         let a = s.attempt()?;
-        if s.fenced() || a.session.is_none() {
+        if s.fenced() || a.session.is_none() || s.chat().is_some() {
             return Ok(());
         }
         let dialog_open = s

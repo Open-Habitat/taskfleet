@@ -98,11 +98,13 @@ pub(crate) fn receipt(
     emit(&get_receipt(&resolve(run)?, id)?, spec, warnings)
 }
 
-fn submit(
+#[allow(clippy::too_many_arguments)] // shared receipt output and optional conversation fence
+pub(super) fn submit(
     paths: &RunPaths,
     key: &str,
     target: Target,
     body: &[u8],
+    expected: Option<&taskfleet_core::conversation::Target>,
     spec: &OutputSpec,
     warnings: &[String],
 ) -> Result<(), CliError> {
@@ -113,7 +115,7 @@ fn submit(
                 "attempt has no structured outbox",
             ));
         }
-        outbox::queue(paths, w, &state, key, target, body)
+        outbox::queue_checked(paths, w, &state, key, target, body, expected)
     })?;
     let receipt = get_receipt(paths, id).map_err(|_| {
         CliError::system(
@@ -172,7 +174,7 @@ pub(crate) fn message(
     } else {
         Target::Message
     };
-    submit(paths, key, target, text.as_bytes(), spec, warnings)
+    submit(paths, key, target, text.as_bytes(), None, spec, warnings)
 }
 
 pub(crate) fn dialog(
@@ -192,6 +194,8 @@ pub(crate) fn dialog(
         #[serde(flatten)]
         metadata: DialogView,
         detail: serde_json::Value,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        target: Option<taskfleet_core::conversation::Target>,
     }
     let paths = resolve(run)?;
     let result = inspect(&paths, |s| {
@@ -202,6 +206,7 @@ pub(crate) fn dialog(
             .get(&id)
             .filter(|d| {
                 !s.fenced()
+                    && s.chat().is_none_or(|c| matches!(&c.phase, taskfleet_core::conversation::Phase::Busy { dialog: Some(d), .. } if d.request == id.to_string()))
                     && d.epoch == a.epoch
                     && !d.expired
                     && d.reply.is_none()
@@ -240,6 +245,10 @@ pub(crate) fn dialog(
         Ok(PrivateDialog {
             metadata: DialogView::from(d),
             detail,
+            target: s
+                .chat()
+                .map(|_| super::conversation::revision(&s))
+                .transpose()?,
         })
     })?;
     if spec.format == OutputFormat::Text {
@@ -253,8 +262,8 @@ pub(crate) fn dialog(
     }
 }
 
-fn private_input(file: Option<&Path>) -> Result<Vec<u8>, CliError> {
-    let mut input: Box<dyn Read> = if let Some(path) = file {
+pub(super) fn read_private_input(path: &Path, max: usize) -> Result<Vec<u8>, CliError> {
+    let file = {
         let invalid = || {
             CliError::user("invalid_reply_file", "reply file must be a same-user 0600 regular file inside a same-user 0700 directory, without symlink traversal")
         };
@@ -269,50 +278,81 @@ fn private_input(file: Option<&Path>) -> Result<Vec<u8>, CliError> {
         let f = super::writer_fence::open_at(&dir, name, libc::O_RDONLY | libc::O_NONBLOCK, 0)
             .map_err(|_| invalid())?;
         super::ensure_private_file(&f).map_err(|_| invalid())?;
-        Box::new(f)
+        f
+    };
+    bounded_input(file, max)
+}
+
+fn private_input(file: Option<&Path>) -> Result<Vec<u8>, CliError> {
+    if let Some(path) = file {
+        read_private_input(path, outbox::MAX_REPLY)
     } else {
         if io::stdin().is_terminal() {
             return Err(CliError::user("dialog_answer_required", "pipe one JSON value on stdin or use --body-file; interactive input is not supported"));
         }
-        Box::new(io::stdin())
-    };
+        bounded_input(io::stdin(), outbox::MAX_REPLY)
+    }
+}
+
+fn bounded_input(input: impl Read, max: usize) -> Result<Vec<u8>, CliError> {
     let mut bytes = vec![];
     input
-        .by_ref()
-        .take((outbox::MAX_REPLY + 1) as u64)
+        .take((max + 1) as u64)
         .read_to_end(&mut bytes)
         .map_err(|_| CliError::system("reply_read_failed", "could not read private reply input"))?;
-    if bytes.is_empty() || bytes.len() > outbox::MAX_REPLY {
+    if bytes.is_empty() || bytes.len() > max {
         return Err(CliError::user(
             "invalid_dialog_answer",
-            format!(
-                "reply must contain one JSON value, at most {} bytes",
-                outbox::MAX_REPLY
-            ),
+            format!("private input must have between 1 and {max} bytes"),
         ));
     }
     Ok(bytes)
 }
 
+#[allow(clippy::too_many_arguments)] // common output and optional conversation fence
 pub(crate) fn reply(
     run: &str,
     id: Uuid,
     key: &str,
     file: Option<&Path>,
+    target: Option<&str>,
+    origin: Option<&str>,
     spec: &OutputSpec,
     warnings: &[String],
 ) -> Result<(), CliError> {
     let paths = resolve(run)?;
     // Refuse the wrong transport before reading potentially sensitive input.
-    RunLock::with_shared_lock(&paths.lock(), || Ok(check_transport(&paths)))
+    let m = RunLock::with_shared_lock(&paths.lock(), || Ok(check_transport(&paths)))
         .map_err(from_core)??;
+    let expected = if m.conversation.is_some() {
+        super::conversation::require_person(origin)?;
+        let exact = super::exact(run)?;
+        if exact.run_id != paths.run_id {
+            return Err(error("wrong conversation path"));
+        }
+        Some(super::conversation::parse_target(target.ok_or_else(
+            || {
+                CliError::user(
+                    "conversation_target_required",
+                    "pass --target from run dialog",
+                )
+            },
+        )?)?)
+    } else {
+        if target.is_some() || origin.is_some() {
+            return Err(CliError::user(
+                "invalid_reply_target",
+                "--target and --origin are for conversations",
+            ));
+        }
+        None
+    };
+    let dest = expected.as_ref().map_or(Target::Reply { dialog: id }, |t| {
+        Target::ConversationReply {
+            dialog: id,
+            revision: t.revision,
+        }
+    });
     let bytes = private_input(file)?;
-    submit(
-        &paths,
-        key,
-        Target::Reply { dialog: id },
-        &bytes,
-        spec,
-        warnings,
-    )
+    submit(&paths, key, dest, &bytes, expected.as_ref(), spec, warnings)
 }

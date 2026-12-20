@@ -45,6 +45,8 @@ pub(super) struct ControlView {
     unresolved_delivery: Vec<Uuid>,
     pub transport_lost: bool,
     pub reconnect_unverified: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    capabilities: Option<serde_json::Value>,
 }
 
 impl ControlView {
@@ -113,10 +115,15 @@ pub(super) fn view(
         unresolved_delivery: vec![],
         transport_lost: false,
         reconnect_unverified: false,
+        capabilities: None,
     };
     let Some((n, a)) = node.and_then(|n| Some((n, n.structured_attempt.as_deref()?))) else {
         return Ok(Some(view));
     };
+    #[cfg(target_os = "linux")]
+    {
+        view.capabilities = super::structured_owner::conversation::effective(m, paths, a)?;
+    }
     let mut ledger = Ledger::default();
     let mut cancelled = false;
     let invocation = a.claim.as_ref().map(|c| c.invocation_id);
@@ -152,6 +159,16 @@ pub(super) fn view(
             _ => (),
         }
     }
+    use taskfleet_core::conversation::Phase as Chat;
+    if m.conversation.as_ref().is_some_and(|c| {
+        (a.contained || n.worker_exit.is_some())
+            && !matches!(
+                c.phase,
+                Chat::Parking | Chat::Parked | Chat::Resuming { .. } | Chat::Ending | Chat::Ended
+            )
+    }) {
+        view.transport_lost = true;
+    }
     let closed = stopped(m.status, n) || a.contained || cancelled || view.transport_lost;
     if closed {
         view.reconnect_unverified = false;
@@ -161,6 +178,7 @@ pub(super) fn view(
             .values()
             .filter(|d| {
                 d.epoch == a.epoch && !d.expired && d.reply.is_none() && now < d.dialog.deadline
+                    && m.conversation.as_ref().is_none_or(|c| matches!(&c.phase, Chat::Busy { dialog: Some(current), .. } if current.request == d.dialog.id.to_string()))
             })
             .map(DialogView::from)
             .collect();
