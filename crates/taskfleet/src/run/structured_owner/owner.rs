@@ -1103,7 +1103,7 @@ impl Pipes {
             .dialog()
             .map(|id| s.ledger.dialogs[&id].dialog.native);
         let body = outbox::payload(paths, r)?;
-        if s.chat().is_some() && conversation::queue_gate(s, r.target, &body).is_err() {
+        if s.chat().is_some() && conversation::queue_gate(paths, s, r.target, &body).is_err() {
             return s.delivery(paths, w, Delivery::Withdraw { id: r.id });
         }
         let acknowledged = adapter.is_none() || dialog.is_none();

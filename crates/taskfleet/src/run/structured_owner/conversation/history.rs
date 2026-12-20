@@ -138,7 +138,7 @@ fn snapshot_locked(paths: &RunPaths) -> Result<(Value, bool), CliError> {
                         matches!(c.phase, Phase::Busy { .. } | Phase::Stopping { .. })
                     })
                 {
-                    if let Some(mut live) = live::read(paths, a, &identity.session_id) {
+                    if let Some(mut live) = live::read(paths, a, &identity.session_id, chat) {
                         // A final result wins if a poll lands between Pi's
                         // append and publication of the cleared tool cache.
                         if let Some(tools) = live["tools"].as_object_mut() {

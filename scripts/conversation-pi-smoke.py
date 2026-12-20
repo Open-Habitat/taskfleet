@@ -131,9 +131,6 @@ def main():
                                   cwd=workspace, env=env, stdout=subprocess.PIPE)
         assert select.select([reader.stdout], [], [], 5)[0], "initial follower snapshot timed out"
         assert json.loads(reader.stdout.readline())["event"] == "snapshot"
-        reader.terminate()
-        reader.wait(3)
-        reader = None
         with ThreadPoolExecutor(2) as pool:
             races = list(pool.map(lambda key: send(idle, key, check=False), ("send-a", "send-b")))
         assert sorted(r.returncode for r in races) == [0, 1]
@@ -142,10 +139,23 @@ def main():
         assert json.loads(send(idle, ("send-a", "send-b")[winning]).stdout)["data"]["request_id"] == req
         live = attempt()
         d = wait(dialog, "first dialog")
+        assert select.select([reader.stdout], [], [], 5)[0], "follower replacement timed out"
+        assert json.loads(reader.stdout.readline())["event"] == "replace"
+        reader.terminate()
+        reader.wait(3)
+        reader = None
         pid = int((record / "supervisor.pid").read_text().split()[0])
         send_exact(pid, process(pid)[1], [binary, "supervise", rid])
         cli("run", "reattach", rid)
         assert attempt()["claim"] == live["claim"]
+        reader = subprocess.Popen([binary, "run", "conversation", rid, "--follow", "--output", "jsonl"],
+                                  cwd=workspace, env=env, stdout=subprocess.PIPE)
+        assert select.select([reader.stdout], [], [], 5)[0], "reconnected follower timed out"
+        replayed = json.loads(reader.stdout.readline())
+        assert replayed["event"] == "snapshot" and replayed["snapshot"]["session_id"] == live["session"]["session_id"]
+        reader.terminate()
+        reader.wait(3)
+        reader = None
         read = cli("run", "dialog", rid, d["id"])
         with ThreadPoolExecutor(2) as pool:
             replies = list(pool.map(lambda k: reply(read, d["id"], k, b"true", False), ("reply-a", "reply-b")))
@@ -176,6 +186,7 @@ def main():
         assert send(idle, "revoked", False).returncode
         after = cli("run", "conversation", rid)
         assert after["session_id"] == before["session_id"] and len(after["entries"]) > len(before["entries"])
+        assert [row["id"] for row in after["entries"][:len(before["entries"])]] == [row["id"] for row in before["entries"]]
         assert call(binary, "run", "merge", rid, "--json", check=False).returncode
         cli("run", "cancel", rid, "--target", target(idle))
         wait(lambda: show()["status"] == "cancelled", "end with verified containment")

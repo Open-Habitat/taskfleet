@@ -70,7 +70,9 @@ Read an open decision with `run dialog`, then `run reply` with its exact
 not grant future consent. Stop is `run interrupt --target` against a busy turn;
 it fences subsequent grant claims before asking the current child to abort.
 Already claimed native I/O isn't rolled back. End is `run cancel --target`;
-it is not a worker report or a Git operation. Policy withdrawal blocks new
+it is not a worker report or a Git operation. On `conversation_target_stale`,
+refresh the view; never reuse an old Stop decision against a different turn.
+Policy withdrawal blocks new
 prompts, resume and grants while leaving Stop, End, and typed confirmation
 refusal available. `run resume-conversation --target` reopens a parked run on
 the exact native history after containment, without sending any prompt.

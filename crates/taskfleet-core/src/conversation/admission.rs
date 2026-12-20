@@ -195,7 +195,6 @@ pub(crate) fn before_append(paths: &RunPaths, ev: &Event) -> Result<()> {
     if ev.kind == EVENT {
         let t: Transition = serde_json::from_value(ev.data.clone())
             .map_err(|e| crate::Error::json(paths.events(), e))?;
-        let (home, _) = store(paths, false)?;
         // Stop and End must work even when workspace or session evidence was lost.
         if matches!(
             t.change,
@@ -203,6 +202,7 @@ pub(crate) fn before_append(paths: &RunPaths, ev: &Event) -> Result<()> {
         ) {
             return Ok(());
         }
+        let (home, _) = store(paths, false)?;
         if matches!(
             t.change,
             Change::Bind { .. }

@@ -520,7 +520,12 @@ pub(super) fn supervise(
     Ok(())
 }
 
-pub(super) fn queue_gate(s: &State, target: Target, body: &[u8]) -> Result<(), CliError> {
+pub(super) fn queue_gate(
+    paths: &RunPaths,
+    s: &State,
+    target: Target,
+    body: &[u8],
+) -> Result<(), CliError> {
     let Some(c) = s.chat() else { return Ok(()) };
     let allowed = match target {
         Target::ConversationPrompt { revision } => revision == c.revision && c.phase == Phase::Idle,
@@ -539,7 +544,19 @@ pub(super) fn queue_gate(s: &State, target: Target, body: &[u8]) -> Result<(), C
         return Ok(()); // typed denial stays available on policy withdrawal
     }
     policy(&s.manifest)?;
-    c.workspace.verify().map_err(from_core)
+    c.workspace.verify().map_err(from_core)?;
+    let binding = c
+        .binding
+        .as_ref()
+        .ok_or_else(|| error("no bound native Pi session"))?;
+    taskfleet_core::conversation::verify_binding(paths, binding).map_err(from_core)?;
+    let cwd = s.cwd().ok_or_else(|| error("no bound workspace"))?;
+    if pi::verify_session(paths, cwd)? != binding.session {
+        return Err(error(
+            "native Pi history no longer matches the conversation",
+        ));
+    }
+    Ok(())
 }
 
 pub(super) fn outstanding(s: &State, phase: DeliveryPhase) -> bool {

@@ -5,7 +5,12 @@ use std::io::{Read, Write};
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
-use taskfleet_core::{structured::StructuredAttempt, RunPaths};
+use taskfleet_core::{
+    conversation::{Conversation, Phase},
+    structured::StructuredAttempt,
+    RunPaths,
+};
+use uuid::Uuid;
 
 use super::history::label;
 use crate::error::CliError;
@@ -105,7 +110,7 @@ impl Live {
         let Some(session) = &a.session else {
             return Ok(());
         };
-        let row = json!({"epoch":a.epoch,"session_id":session.session_id,"seq":self.seq,
+        let row = json!({"epoch":a.epoch,"session_id":session.session_id,"seq":self.seq,"instruction":s.chat().and_then(instruction),
             "assistant":self.message.as_ref().map(|(seq, blocks)| json!({"seq":seq,"blocks":blocks})),"tools":self.tools});
         let bytes = serde_json::to_vec(&row).map_err(error)?;
         if bytes.len() > MAX {
@@ -129,7 +134,19 @@ impl Live {
     }
 }
 
-pub(super) fn read(paths: &RunPaths, a: &StructuredAttempt, session: &str) -> Option<Value> {
+fn instruction(chat: &Conversation) -> Option<Uuid> {
+    match chat.phase {
+        Phase::Busy { instruction, .. } | Phase::Stopping { instruction } => Some(instruction),
+        _ => None,
+    }
+}
+
+pub(super) fn read(
+    paths: &RunPaths,
+    a: &StructuredAttempt,
+    session: &str,
+    chat: Option<&Conversation>,
+) -> Option<Value> {
     let dir = writer_fence::open_directory(&paths.root, 3, false).ok()?;
     let fd = writer_fence::open_at(&dir, FILE, libc::O_RDONLY | libc::O_NONBLOCK, 0).ok()?;
     ensure_private_file(&fd).ok()?;
@@ -142,6 +159,7 @@ pub(super) fn read(paths: &RunPaths, a: &StructuredAttempt, session: &str) -> Op
     if row["epoch"] != json!(a.epoch)
         || row["session_id"] != session
         || row["seq"].as_u64().is_none()
+        || row["instruction"] != json!(chat.and_then(instruction))
     {
         return None;
     }

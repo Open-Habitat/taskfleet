@@ -336,7 +336,7 @@ pub(super) fn queue_checked(
     if let Some(expected) = expected {
         super::conversation::compare(state, expected)?;
     }
-    super::conversation::queue_gate(state, target, bytes)?;
+    super::conversation::queue_gate(paths, state, target, bytes)?;
     if !state.can_deliver() {
         return Err(CliError::user(
             "delivery_unavailable",
