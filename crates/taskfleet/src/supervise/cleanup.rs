@@ -1122,13 +1122,19 @@ pub(crate) fn remove_landed_resident_worktree(
         {
             return Err("structured worker containment is not verified");
         }
+        #[cfg(target_os = "linux")]
+        crate::run::structured_owner::verify_worker_checkout(paths, worktree_path)
+            .map_err(|_| "structured checkout registration no longer matches")?;
         // Neither the native history nor a tmux pane lives in this checkout.
         // Never use force on a structured checkout, even with a merge report.
+        #[cfg(target_os = "linux")]
         return if remove_worktree(repo, worktree_path, git, false) {
             Ok(())
         } else {
             Err("structured worktree not cleanly removable (dirty/locked)")
         };
+        #[cfg(not(target_os = "linux"))]
+        return Err("structured cleanup requires Linux");
     }
     // The display goes away with dormancy; keep its history for the terminal
     // evidence a later cancel or merge captures.

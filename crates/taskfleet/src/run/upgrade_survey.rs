@@ -260,17 +260,47 @@ fn read_run(paths: &RunPaths, id: &str, deadline: Instant) -> Result<RunFacts, C
         .map_err(from_core)?
         .ok_or_else(|| unverifiable(format!("missing manifest for run {id}")))?;
     if !manifest.transport.is_terminal() {
-        // The fixture owner records containment but intentionally cannot settle
-        // or tear down a run. Do not admit a mixed-schema writer on the strength
-        // of a terminal PID probe (or even an isolated contained attempt).
-        let reason = match NodeId::parse_str("n-0001").ok().and_then(|node_id| {
-            read_node_opt(paths, &node_id)
-                .ok()
-                .flatten()?
-                .structured_attempt
-        }) {
+        // Terminal status alone cannot retire a structured writer. Require
+        // both verified containment and the supervisor's teardown decision.
+        let nid = NodeId::parse_str("n-0001").expect("default node");
+        let node = read_node_opt(paths, &nid).map_err(from_core)?;
+        let attempt = node.as_ref().and_then(|n| n.structured_attempt.as_deref());
+        let finished = node
+            .as_ref()
+            .filter(|n| n.pending_merge.is_none() && n.status.is_terminal());
+        let settled = finished.is_some()
+            && manifest.kind != taskfleet_core::Kind::Conversation
+            && manifest.status.is_terminal()
+            && attempt.is_some_and(|a| {
+                a.contained
+                    && a.candidate.trust_policy == taskfleet_core::structured::PI_WORKER_TRUST
+            })
+            && !paths
+                .supervisor_pid()
+                .try_exists()
+                .map_err(|e| unverifiable(e.to_string()))?
+            && taskfleet_core::read_all_events(&paths.events())
+                .map_err(from_core)?
+                .iter()
+                .any(|e| {
+                    e.seq <= manifest.applied_seq
+                        && e.node_id.as_ref() == Some(&nid)
+                        && e.kind == "cleanup.structured_finished"
+                });
+        if let (Some(n), true) = (finished, settled) {
+            return Ok(RunFacts {
+                terminal: true,
+                state_schemas: BTreeSet::from([manifest.schema_version, n.schema_version]),
+                agent_live: false,
+                merge_pending: false,
+                between_rounds: false,
+                pid_file_exists: false,
+                record: None,
+            });
+        }
+        let reason = match attempt {
             Some(a) if a.contained => {
-                "contained, but no structured settlement or teardown authority"
+                "contained, but structured settlement and teardown are not complete"
             }
             Some(a) if a.claim.is_some() => "claimed invocation has not been verified contained",
             Some(a) if a.unit.is_some() => "start requested without a verified claim",

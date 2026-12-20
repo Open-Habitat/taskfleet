@@ -178,6 +178,16 @@ pub(super) fn qualified(c: &AttemptCandidate) -> bool {
     c == &candidate(&c.executable, c.executable_digest.clone())
 }
 
+#[cfg(all(test, target_arch = "x86_64"))]
+pub(super) fn recorded_release_for_test() -> AttemptCandidate {
+    // Used only to exercise an already-recorded worker's settlement policy.
+    // No executable or launch is allowed by this synthetic candidate.
+    let mut candidate = candidate("/nonexistent/pi", RELEASE_DIGEST.into());
+    candidate.trust_policy = RELEASE.into();
+    candidate.settings_sources = vec!["/nonexistent/private-agent".into()];
+    candidate
+}
+
 pub(super) fn session_path(paths: &RunPaths) -> PathBuf {
     paths.root.join(SESSION)
 }
@@ -259,7 +269,11 @@ pub(super) fn configure(
         model,
         "--no-approve",
         "--no-extensions",
-        "--no-mcp",
+        if released(c) {
+            "--no-mcp"
+        } else {
+            "--no-context-files"
+        },
         "--no-prompt-templates",
         "--no-skills",
         "--no-themes",
@@ -271,7 +285,7 @@ pub(super) fn configure(
             cmd.args(["--extension", extension]);
         }
     } else {
-        cmd.arg(paths.root.join(CONFIG)).arg("--no-context-files");
+        cmd.arg(paths.root.join(CONFIG));
     }
 }
 

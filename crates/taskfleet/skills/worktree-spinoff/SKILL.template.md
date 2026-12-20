@@ -261,8 +261,11 @@ the default source and merge target, and the caller should hear which branch tha
 was.
 
 Taskfleet uses native tmux internally, not as a required human interface.
-Use `--headless` for an unattended parent without an attached terminal; it still
-uses native tmux. An explicit `--tmux-session <name>` or configured default may
+Terminal profiles use native tmux even with `--headless`. An explicitly selected
+Linux `transport = "structured"` Pi profile uses no tmux: omit `--tmux-session`,
+Workmux layouts, model fallback and blanket Pi approval. There is no attach
+command for that worker. For a terminal profile, an explicit `--tmux-session
+<name>` or configured default may
 also supply placement. Report the run id and source branch, with `run show` for
 inspection; window/session details are optional diagnostics, not a requirement
 to attach. Missing native runtime prerequisites are setup failures to report,

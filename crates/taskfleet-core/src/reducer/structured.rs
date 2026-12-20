@@ -58,6 +58,7 @@ pub(super) fn guard_transport(paths: &RunPaths, ev: &Event) -> Result<()> {
                         | "node.resumed"
                         | "node.structured_retry"
                         | "node.structured_auth_required"
+                        | "node.structured_cancel_note"
                         | "node.round_landed"
                         | "node.resident_dormant"
                         | "node.resident_attention"

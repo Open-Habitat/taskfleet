@@ -285,6 +285,7 @@ pub fn run(args: Args<'_>) -> Result<(), CliError> {
         } else if open.is_some() {
             payload.outcome = "round-reported";
         } else {
+            super::structured_owner::worker_interruptible(&paths, &node_id)?;
             payload.round = Some(
                 node.resident
                     .as_deref()

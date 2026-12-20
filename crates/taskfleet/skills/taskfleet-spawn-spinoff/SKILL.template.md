@@ -333,10 +333,13 @@ What the flags do that `--help` does not tell you:
   window; keep it short, it is normalized into a slug.
 - Exactly one of `--task` and `--prompt-file`; empty or whitespace-only text
   is rejected, so do not strip it silently.
-Taskfleet uses native tmux internally, not as a required human interface.
-Use `--headless` for an unattended parent without an attached terminal; it still
-uses native tmux. An explicit `--tmux-session <name>` or configured default may
-also supply placement. Report the run id and source branch, with `run show` for
+Terminal profiles use native tmux internally, not as a required human interface.
+Use `--headless` for an unattended parent; on a terminal profile it still uses
+native tmux. An explicit `--tmux-session <name>` or configured default may also
+supply terminal placement. A Linux profile with `transport = "structured"`
+uses an independent Pi RPC owner instead: `--headless` is optional, explicit
+tmux placement is refused, and there is no attach target. Do not pass a model
+fallback or blanket Pi approval to a structured profile. Report the run id and source branch, with `run show` for
 inspection; window/session details are optional diagnostics, not a requirement
 to attach. Missing native runtime prerequisites are setup failures to report,
 not permission to start unrelated services or implement another supervisor.

@@ -264,6 +264,12 @@ fn ask_or_attach(
     let guard = crate::run::ask::lock_run(paths)?;
     let witness = guard.witness();
     let (manifest, node) = load(paths, node_id)?;
+    #[cfg(target_os = "linux")]
+    if !manifest.transport.is_terminal() {
+        crate::run::structured_owner::worker_active(paths, node_id)?;
+    }
+    #[cfg(not(target_os = "linux"))]
+    crate::run::require_terminal_transport(&manifest)?;
     if manifest.no_parent {
         // A told create-time fact, not an inference: the creator declared that
         // nobody answers, so waiting out the deadline could only delay the

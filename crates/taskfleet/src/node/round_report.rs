@@ -123,10 +123,10 @@ pub fn run(args: Args<'_>) -> Result<(), CliError> {
             CliError::user("run_not_found", format!("run {} not found", paths.run_id))
         })?;
     #[cfg(target_os = "linux")]
-    if !manifest.transport.is_terminal() {
-        crate::run::structured_owner::worker_active(&paths, &node_id)?;
-    } else {
+    if manifest.transport.is_terminal() {
         crate::run::require_terminal_transport(&manifest)?;
+    } else {
+        crate::run::structured_owner::worker_active(&paths, &node_id)?;
     }
     #[cfg(not(target_os = "linux"))]
     crate::run::require_terminal_transport(&manifest)?;

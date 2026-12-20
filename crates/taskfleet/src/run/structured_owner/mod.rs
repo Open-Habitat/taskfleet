@@ -16,8 +16,8 @@ pub(crate) fn manager_ready() -> Result<(), CliError> {
     manager::preflight()
 }
 pub(crate) use worker::{
-    preflight_worker, prepare_worker, verify_worker_checkout, worker_active, worker_authority,
-    worker_cancel,
+    emit_create, preflight_worker, prepare_worker, verify_worker_checkout, worker_active,
+    worker_authority, worker_cancel, worker_interruptible,
 };
 
 use std::fs::File;
@@ -118,6 +118,12 @@ pub(crate) fn dispatch(action: Action) -> Result<(), CliError> {
         Action::Owner { run, generation } => owner::run(&exact(&run)?, generation),
         Action::HeldExec { run, generation } => owner::held_exec(&exact(&run)?, generation),
         Action::Cancel { run } => locked(&exact(&run)?, |paths, w, state| {
+            if pi::released(&state.attempt()?.candidate) {
+                return Err(CliError::user(
+                    "fixture_only",
+                    "use run cancel for a production worker",
+                ));
+            }
             if !state.cancelled && !state.attempt()?.contained {
                 state.control(paths, w, Fact::Cancelled)?;
             }
@@ -448,6 +454,8 @@ fn is_fixture(a: &StructuredAttempt) -> bool {
             && c.trust_policy == "fixture-only")
 }
 
+// Transport loss, cancellation, authentication and reattachment are independent journal facts.
+#[allow(clippy::struct_excessive_bools)]
 struct State {
     node: Node,
     cgroup: Option<String>,
@@ -456,6 +464,7 @@ struct State {
     lost: bool,
     reconnect_unverified: bool,
     auth_required: bool,
+    cancel_note: Option<String>,
     status: taskfleet_core::Status,
     ledger: Ledger,
 }
@@ -582,6 +591,7 @@ fn read_state(paths: &RunPaths, root: &Path, include_closed: bool) -> Result<Sta
         lost: false,
         reconnect_unverified: false,
         auth_required: false,
+        cancel_note: None,
         ledger: Ledger::default(),
     };
     let a = state.attempt()?;
@@ -597,6 +607,12 @@ fn read_state(paths: &RunPaths, root: &Path, include_closed: bool) -> Result<Sta
             && ev.data["generation"] == json!(epoch.generation)
         {
             state.auth_required = true;
+        }
+        if ev.kind == "node.structured_cancel_note"
+            && !state.cancelled
+            && ev.data["generation"] == json!(epoch.generation)
+        {
+            state.cancel_note = ev.data["note"].as_str().map(str::to_owned);
         }
         if ev.kind == delivery::EVENT {
             state
@@ -700,13 +716,21 @@ fn request_launch(paths: &RunPaths) -> Result<(), CliError> {
             &a.epoch,
             AttemptChange::LaunchRequested { unit: unit.clone() },
         )?;
-        Ok(Some((unit, a.epoch.clone())))
+        Ok(Some((unit, a.clone())))
     })?;
-    if let Some((unit, epoch)) = launch {
+    if let Some((unit, attempt)) = launch {
         direct::crash_at("launch-intent");
         // Intent without proof of a claim is ambiguous, including when the
         // start client times out. Never issue StartTransientUnit twice.
-        manager::start(&root, &unit, &epoch)?;
+        if let Err(e) = manager::start(&root, &unit, &attempt.epoch) {
+            if !pi::released(&attempt.candidate) {
+                return Err(e);
+            }
+            // A client error is not proof the request failed. Surface the
+            // blocked phase and keep observing the same unit, never retry it.
+            record_reconnect_failure(paths, &attempt)?;
+            return Ok(());
+        }
         direct::crash_at("unit-requested");
     }
     Ok(())

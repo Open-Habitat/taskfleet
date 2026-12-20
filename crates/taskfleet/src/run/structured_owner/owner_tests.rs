@@ -257,3 +257,77 @@ os.write(1, b'TOOL_FINISHED\n' + b'TOOL_STARTED\nTOOL_FINISHED\n' * 120)";
     assert_eq!(log.matches("\"sending\"").count(), 1);
     assert!(!log.contains("private fixture payload"));
 }
+
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn structured_pi_retries_only_before_the_one_use_claim() {
+    for possible_dispatch in [false, true] {
+        let (_dir, paths, epoch, claim) =
+            fixture_with_candidate(true, Some(pi::recorded_release_for_test()));
+        register_child(&paths, &epoch, std::process::id());
+        let initial = locked(&paths, |paths, w, state| {
+            let a = state.attempt()?;
+            let id = state.ledger.receipts.values().next().unwrap().id;
+            transition(
+                paths,
+                w,
+                &epoch,
+                AttemptChange::SessionBound {
+                    observation: observe(a)?,
+                    session: AttemptSession {
+                        session_id: "synthetic-session".into(),
+                        resume_handle: "/nonexistent/fixture".into(),
+                    },
+                },
+            )?;
+            state.control(paths, w, Fact::Authorize)?;
+            if possible_dispatch {
+                state.delivery(
+                    paths,
+                    w,
+                    Delivery::Claim {
+                        id,
+                        native: Uuid::new_v4(),
+                    },
+                )?;
+            }
+            state.control(paths, w, Fact::TransportLost)?;
+            transition(
+                paths,
+                w,
+                &epoch,
+                AttemptChange::Contained {
+                    invocation_id: Some(claim.invocation_id),
+                },
+            )?;
+            Ok(id)
+        })
+        .unwrap();
+        assert!(!super::super::worker::settle(&paths).unwrap());
+        locked(&paths, |paths, _, s| {
+            let a = s.attempt()?;
+            if possible_dispatch {
+                assert_eq!(a.epoch, epoch);
+                assert_eq!(s.ledger.receipts.len(), 1);
+                assert_eq!(s.ledger.receipts[&initial].phase, Phase::Sending);
+            } else {
+                assert_eq!(a.epoch.attempt, 1);
+                assert_ne!(a.epoch.generation, epoch.generation);
+                assert_eq!(s.ledger.receipts[&initial].phase, Phase::Withdrawn);
+                let request = s
+                    .ledger
+                    .receipts
+                    .values()
+                    .find(|r| r.epoch == a.epoch)
+                    .unwrap();
+                assert_eq!(request.phase, Phase::Unsent);
+                assert_eq!(
+                    outbox::payload(paths, request)?,
+                    b"/private fixture payload\n"
+                );
+            }
+            Ok(())
+        })
+        .unwrap();
+    }
+}

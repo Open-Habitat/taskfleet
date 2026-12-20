@@ -1,0 +1,12 @@
+---
+source: crates/taskfleet/tests/structured_pi_release.rs
+assertion_line: 83
+expression: "serde_json::to_string_pretty(&error).unwrap()"
+---
+{
+  "error": {
+    "code": "structured_candidate_unqualified",
+    "message": "structured candidate 0: cannot verify the pinned standalone Pi executable or the private native agent directory"
+  },
+  "schema_version": 1
+}

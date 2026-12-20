@@ -218,9 +218,8 @@ pub enum RunAction {
         #[arg(long)]
         no_hooks: bool,
         /// Spawn the worker's tmux window in a detached "headless"
-        /// session instead of the foreground one, so a campaign of many
-        /// spawns does not clutter the user's window list. Attach later
-        /// with `tmux attach -t headless`. Opt-in; default is foreground.
+        /// session instead of the foreground one on terminal profiles.
+        /// On a structured Pi profile this is optional: no display exists.
         #[arg(long)]
         headless: bool,
         /// Explicit tmux session name for the worker's window. Implies

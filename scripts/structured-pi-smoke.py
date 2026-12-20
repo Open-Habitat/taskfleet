@@ -39,7 +39,7 @@ export default (pi) => {
         return result.stdout.trim();
       };
       const rid = process.env.TASKFLEET_STRUCTURED_WORKER.split(":")[0];
-      if (request.includes("smoke-cancel")) {
+      if (request.includes("smoke-cancel") || request.includes("smoke-interrupt")) {
         writeFileSync("smoke-dirty", "preserve this synthetic edit\n");
         await checked("/usr/bin/sleep", "10");
       } else if (request.includes("smoke-round-one")) {
@@ -61,6 +61,12 @@ export default (pi) => {
         await checked("git", "add", "round-two.txt");
         await checked("git", "commit", "-qm", "Second round");
         await checked("taskfleet", "run", "merge", rid, "--json");
+      } else if (request.includes("smoke-resume-dormant")) {
+        await checked("taskfleet", "node", "round-report", rid, "--summary", "revived the same session");
+      } else if (request.includes("smoke-report-only")) {
+        writeFileSync("smoke-dirty", "report-only edit\n");
+        writeFileSync("smoke-report.json", JSON.stringify({success: true, summary: "report only"}));
+        await checked("taskfleet", "node", "report", rid, "n-0001", "--from-file", "smoke-report.json");
       } else {
         throw new Error("unexpected smoke scenario");
       }
@@ -77,7 +83,7 @@ class Model(BaseHTTPRequestHandler):
 
     def do_POST(self):
         size = int(self.headers.get("Content-Length", 0))
-        if not (0 < size <= 512 * 1024) or self.server.requests >= 8:
+        if not (0 < size <= 512 * 1024) or self.server.requests >= 12:
             self.send_error(429)
             return
         self.server.requests += 1
@@ -138,10 +144,10 @@ def main():
         'description = "Synthetic local release check"\ncapability = "fast"\nresidency = "local"\n'
         'transport = "structured"\n[[profiles.rpc.agents]]\nharness = "pi"\ntelemetry = "worker-v1"\n'
         f'command = {json.dumps(argv)}\n')
-    runs = []
+    runs = {}
 
-    def call(*cmd, check=True, **kwargs):
-        return subprocess.run(cmd, check=check, cwd=repo, env=env, capture_output=True,
+    def call(*cmd, check=True, extra_env=None, **kwargs):
+        return subprocess.run(cmd, check=check, cwd=repo, env={**env, **(extra_env or {})}, capture_output=True,
                               timeout=18, **kwargs)
 
     def git(*cmd):
@@ -154,12 +160,12 @@ def main():
         data = cli("run", "create", "--kind", "spinoff", "--title", "Pi release smoke",
                    "--profile", "rpc", "--headless", "--no-hooks",
                    "--task", text, "--idempotency-key", text, *flags)
-        runs.append(data["run_id"])
+        runs[data["run_id"]] = Path(data["dir"])
         assert data["transport"] == "structured" and not data["attach"]["command"]
         return data["run_id"], Path(data["worktree_path"])
 
     def read(rid, file):
-        return json.loads((state / "runs" / rid / file).read_text())
+        return json.loads((runs[rid] / file).read_text())
 
     def attempt(rid):
         return read(rid, "nodes/n-0001.json")["structured_attempt"]
@@ -172,10 +178,28 @@ def main():
         git("config", "user.name", "Smoke Test")
         git("config", "user.email", "smoke@example.org")
         git("commit", "-qm", "Initial commit", "--allow-empty")
+        cli("run", "init-isolated")
+        probe = (binary, "run", "create", "--kind", "spinoff", "--title", "Expected refusal",
+                 "--profile", "rpc", "--task", "synthetic refusal probe", "--json")
+        denied = call(*probe, check=False, extra_env={"SYSTEMD_RUN_BIN": "/nonexistent/systemd-run"})
+        assert denied.returncode and json.loads(denied.stderr)["error"]["code"] == "structured_owner_unverified"
+        denied = call(*probe, "--tmux-session", "not-used", check=False)
+        assert denied.returncode and json.loads(denied.stderr)["error"]["code"] == "structured_placement_unsupported"
+        before = git("worktree", "list", "--porcelain")
+        denied = call(*probe, "--source-branch", "missing-source", "--no-hooks", check=False)
+        assert denied.returncode and git("worktree", "list", "--porcelain") == before
+        print(json.dumps({"manager_absent": "refused", "tmux_placement": "refused",
+                          "invalid_preparation": "no checkout or worker"}), flush=True)
         rid, wt = create("smoke-round-one", "--resident", "--name", "smoke-pi")
         wait(lambda: (wt / "smoke-started").exists(), "native tool after creator exited")
         a = attempt(rid)
-        pid_file = state / "runs" / rid / "supervisor.pid"
+        for pid in (a["claim"]["owner"]["pid"], a["child"]["pid"]):
+            for field in ("environ", "cmdline"):
+                assert b"smoke-round-one" not in Path(f"/proc/{pid}/{field}").read_bytes()
+        assert b"smoke-round-one" not in (runs[rid] / "events.jsonl").read_bytes()
+        replay, _ = create("smoke-round-one", "--resident", "--name", "smoke-pi")
+        assert replay == rid
+        pid_file = runs[rid] / "supervisor.pid"
         pid = int(pid_file.read_text().split()[0])
         send_exact(pid, process(pid)[1], [binary, "supervise", rid])
         (wt / "smoke-release").touch()
@@ -208,8 +232,28 @@ def main():
         cli("run", "cancel", rid)
         wait(lambda: read(rid, "manifest.json")["status"] == "cancelled", "cancel contained")
         assert attempt(rid)["contained"] and (wt / "smoke-dirty").read_bytes() == b"preserve this synthetic edit\n"
-        print(json.dumps({"cancellation": "passed", "dirty_edit_preserved": True,
-                          "model_requests": server.requests, "provider_spend": 0}), flush=True)
+        print(json.dumps({"cancellation": "passed", "dirty_edit_preserved": True}), flush=True)
+
+        rid, wt = create("smoke-interrupt", "--resident", "--name", "smoke-idle", "--idle-expiry", "5s")
+        wait(lambda: (wt / "smoke-dirty").exists(), "interruptible tool underway")
+        assert cli("run", "interrupt", rid)["outcome"] == "interrupt-recorded"
+        wait(lambda: attempt(rid)["contained"], "interrupt contained")
+        assert cli("run", "show", rid)["resident"]["last_round"]["interrupted"]
+        session = attempt(rid)["session"]
+        (wt / "smoke-dirty").unlink()
+        wait(lambda: cli("run", "show", rid)["resident"]["round_state"] == "dormant", "clean idle expiry")
+        assert not wt.exists()
+        cli("run", "message", rid, "smoke-resume-dormant", "--idempotency-key", "revive")
+        wait(lambda: attempt(rid)["epoch"]["attempt"] == 1 and attempt(rid)["contained"], "revived round completed")
+        assert attempt(rid)["session"] == session
+        cli("run", "cancel", rid)
+        print(json.dumps({"interrupt": "passed", "expiry": "passed", "dormant_resume": "passed"}), flush=True)
+
+        rid, wt = create("smoke-report-only")
+        wait(lambda: read(rid, "manifest.json")["status"] == "done", "report-only settlement")
+        assert (wt / "smoke-dirty").read_bytes() == b"report-only edit\n"
+        print(json.dumps({"report_only": "preserved", "model_requests": server.requests,
+                          "provider_spend": 0}), flush=True)
     except BaseException as err:
         if isinstance(err, subprocess.CalledProcessError):
             sys.stderr.buffer.write(err.stderr)
@@ -217,7 +261,7 @@ def main():
         raise
     else:
         for rid in runs:
-            wait(lambda: not (state / "runs" / rid / "supervisor.pid").exists(), "supervisor stopped")
+            wait(lambda: not (runs[rid] / "supervisor.pid").exists(), "supervisor stopped")
         shutil.rmtree(root)
     finally:
         for rid in runs:

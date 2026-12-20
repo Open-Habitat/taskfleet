@@ -1,7 +1,21 @@
 //! Production Pi preparation. The normal create command owns reservation,
 //! publication and parent bookkeeping; no service starts in staging.
 
-use super::*;
+use std::{path::Path, time::Duration};
+
+use serde_json::json;
+use taskfleet_core::structured::{
+    delivery, AttemptCandidate, AttemptChange, AttemptEpoch, StructuredAttempt,
+};
+use taskfleet_core::{LockedRun, Manifest, Node, NodeId, RunLock, RunPaths};
+use uuid::Uuid;
+
+use crate::{error::CliError, run::from_core};
+
+use super::{
+    admission, append, direct, error, home_digest, locked, locked_inner, manager, node_id, outbox,
+    pi, published_root, read_state, transition, writer_fence, Dispatch, Fact, State, Target,
+};
 
 pub(crate) fn preflight_worker(root: &Path) -> Result<(), CliError> {
     writer_fence::preflight(root)?;
@@ -15,9 +29,8 @@ pub(crate) fn prepare_worker(
     branch: &str,
     candidate: AttemptCandidate,
     no_hooks: bool,
-    kind: taskfleet_core::Kind,
     prompt: &[u8],
-) -> Result<(String, String), CliError> {
+) -> Result<(), CliError> {
     let root = outbox::root(paths)
         .parent()
         .ok_or_else(|| error("no staging state root"))?;
@@ -31,6 +44,9 @@ pub(crate) fn prepare_worker(
     };
     let guard = RunLock::acquire_existing(&paths.lock()).map_err(from_core)?;
     let w = &guard.witness();
+    let kind = taskfleet_core::read_manifest(paths)
+        .map_err(from_core)?
+        .kind;
     append(
         paths,
         w,
@@ -42,7 +58,50 @@ pub(crate) fn prepare_worker(
     )?;
     transition(paths, w, &epoch, AttemptChange::Prepared { candidate })?;
     outbox::stage(paths, w, &epoch, true, prompt)?;
-    Ok((plan.branch, plan.checkout))
+    Ok(())
+}
+
+pub(crate) fn emit_create(
+    paths: &RunPaths,
+    replay: bool,
+    supervisor: Option<u32>,
+    spec: &crate::output::OutputSpec,
+    warnings: &[String],
+) -> Result<(), CliError> {
+    use crate::output::{self, OutputFormat};
+    let mut payload = {
+        let _guard = RunLock::acquire_shared(&paths.lock()).map_err(from_core)?;
+        let manifest = taskfleet_core::read_manifest(paths).map_err(from_core)?;
+        let state = read_state(paths, outbox::root(paths), true)?;
+        let initial = state
+            .ledger
+            .receipts
+            .values()
+            .filter(|r| r.target == Target::Initial)
+            .min_by_key(|r| (r.epoch.attempt, r.queued_at));
+        json!({"run_id":paths.run_id,"node_id":state.node.node_id,"dir":paths.root,
+            "kind":super::super::kind_kebab(manifest.kind),"lifecycle":"autonomous","transport":"structured",
+            "selection":manifest.agent_selection,"branch":state.node.branch,"worktree_path":state.node.worktree_path,
+            "supervisor":supervisor,"parent_run_id":manifest.parent_run_id,"parent_node_id":manifest.parent_node_id,
+            "idempotent_replay":replay,"status":state.status,"request_id":initial.map(|r| r.id),"delivery":initial.map(|r| r.phase),
+        })
+    };
+    if spec.format == OutputFormat::Text {
+        println!(
+            "run-id: {}\ntransport: structured (no terminal attachment)",
+            paths.run_id
+        );
+        if supervisor.is_none() && !replay {
+            println!(
+                "supervisor not confirmed: taskfleet run reattach {}",
+                paths.run_id
+            );
+        }
+        output::emit_text_warnings(warnings);
+        return Ok(());
+    }
+    payload["attach"] = json!(super::super::attach::read(paths)?);
+    output::emit_envelope(&payload, spec, warnings)
 }
 
 fn admitted<'a>(s: &'a State, node: &NodeId) -> Result<&'a StructuredAttempt, CliError> {
@@ -75,8 +134,19 @@ fn authorize(
         {
             return Ok(());
         }
-        if worker.is_err() && allow_contained && a.contained {
-            return Ok(());
+        if allow_contained && a.contained {
+            let operator = match worker {
+                Err(std::env::VarError::NotPresent) => true,
+                Ok(ref token) => token.split_once(':').is_some_and(|(id, generation)| {
+                    id != paths.run_id.as_str()
+                        && super::super::parse_run_id(id).is_ok()
+                        && Uuid::parse_str(generation).is_ok()
+                }),
+                Err(std::env::VarError::NotUnicode(_)) => false,
+            };
+            if operator {
+                return Ok(());
+            }
         }
     }
     Err(CliError::user(
@@ -104,6 +174,25 @@ pub(crate) fn worker_authority(
     })
 }
 
+/// Caller holds the operation and run locks; do not end a round whose
+/// initial input has not been accepted by Pi.
+pub(crate) fn worker_interruptible(paths: &RunPaths, node: &NodeId) -> Result<(), CliError> {
+    let state = read_state(paths, published_root(paths)?, false)?;
+    let attempt = admitted(&state, node)?;
+    let accepted = state.ledger.receipts.values().any(|r| {
+        r.epoch == attempt.epoch
+            && r.target == Target::Initial
+            && r.phase == delivery::Phase::Accepted
+    });
+    if attempt.session.is_none() || !accepted || state.fenced() {
+        return Err(CliError::user(
+            "worker_not_started",
+            "wait for Pi to accept this round's input before interrupting",
+        ));
+    }
+    Ok(())
+}
+
 pub(crate) fn verify_worker_checkout(paths: &RunPaths, checkout: &str) -> Result<(), CliError> {
     direct::verify_structured(&paths.root, paths.run_id.as_str(), 0, checkout, false)
 }
@@ -114,7 +203,7 @@ pub(crate) fn verify_worker_checkout(paths: &RunPaths, checkout: &str) -> Result
 pub(crate) fn worker_cancel(
     paths: &RunPaths,
     node: &NodeId,
-    note: Option<&str>,
+    reason: Option<&str>,
 ) -> Result<bool, CliError> {
     locked_inner(paths, true, |paths, w, s| {
         let a = admitted(&s, node)?;
@@ -127,11 +216,35 @@ pub(crate) fn worker_cancel(
                 "settlement is already terminal or a merge is pending; inspect the run",
             ));
         }
-        if a.contained {
-            let _ = taskfleet_core::cancel_run_unlocked(w, paths, note).map_err(from_core)?;
+        if a.contained || a.unit.is_none() {
+            if !a.contained {
+                transition(
+                    paths,
+                    w,
+                    &a.epoch,
+                    AttemptChange::Contained {
+                        invocation_id: None,
+                    },
+                )?;
+            }
+            let _ =
+                taskfleet_core::cancel_run_unlocked(w, paths, s.cancel_note.as_deref().or(reason))
+                    .map_err(from_core)?;
+            // Withdrawal remains legal after settlement; read the current
+            // status so a retryable initial body cannot outlive cancellation.
+            let contained = read_state(paths, published_root(paths)?, true)?;
+            outbox::maintain(paths, w, &contained)?;
             return Ok(true);
         }
         if !s.cancelled {
+            if reason.is_some() || s.cancel_note.is_some() {
+                append(
+                    paths,
+                    w,
+                    "node.structured_cancel_note",
+                    json!({"generation":a.epoch.generation,"note":reason}),
+                )?;
+            }
             s.control(paths, w, Fact::Cancelled)?;
         }
         Ok(false)
@@ -239,6 +352,12 @@ pub(super) fn resume_round(
         return Ok(prior.id);
     }
     let (m, n) = resident::await_worker_exit(paths, node, Duration::ZERO)?;
+    locked(paths, |_, _, s| {
+        if s.ledger.has_uncertain(&s.attempt()?.epoch) {
+            return Err(CliError::user("structured_delivery_uncertain", "a prior round has uncertain delivery; inspect the receipt before starting further work"));
+        }
+        Ok(())
+    })?;
     let a = n
         .structured_attempt
         .as_deref()
@@ -274,11 +393,10 @@ pub(super) fn resume_round(
     let worktree = Path::new(checkout);
     if !worktree.try_exists().map_err(error)? {
         let g = Git::with_bin(crate::supervise::cleanup::git_bin());
-        if !n
-            .resident
+        if n.resident
             .as_deref()
-            .is_some_and(|s| s.dormant_since.is_some())
-            || g.ref_oid(repo, &format!("refs/heads/{branch}")).is_none()
+            .is_none_or(|s| s.dormant_since.is_none())
+            || g.ref_oid(repo, branch).is_none()
             || !g
                 .worktree_registrations(repo)
                 .is_some_and(|rows| rows.iter().all(|r| r.path != checkout))
@@ -394,7 +512,8 @@ pub(super) fn settle(paths: &RunPaths) -> Result<bool, CliError> {
             }
         }
         if s.cancelled && !s.status.is_terminal() {
-            let _ = taskfleet_core::cancel_run_unlocked(w, paths, None).map_err(from_core)?;
+            let _ = taskfleet_core::cancel_run_unlocked(w, paths, s.cancel_note.as_deref())
+                .map_err(from_core)?;
         } else if !s.node.status.is_terminal() {
             if s.finishing() {
                 return Ok(None);
@@ -504,29 +623,30 @@ fn cleanup_merged(paths: &RunPaths, m: &Manifest, n: &Node, git: &str) -> Result
     };
     let branch_ref = format!("refs/heads/{branch}");
     let source_ref = format!("refs/heads/{source}");
-    let g = Git::with_bin(git);
-    if source == branch
-        || !g.is_ancestor(repo, &oid, &source_ref)
-        || g.ref_oid(repo, &branch_ref).as_deref() != Some(&oid)
-    {
+    let g = Git::with_bin(git).local_only();
+    if source == branch || !g.is_ancestor(repo, &oid, &source_ref) {
+        return Err("the recorded merge OID is not integrated into the source branch");
+    }
+    let exists = Path::new(checkout)
+        .try_exists()
+        .map_err(|_| "checkout presence unknown")?;
+    let branch_available = g.ref_oid(repo, branch).as_deref() == Some(&oid);
+    if !branch_available && (exists || g.branch_exists(repo, branch) != Some(false)) {
         return Err("branch no longer matches the OID recorded by the merge");
     }
     pi::verify_session(paths, checkout).map_err(|_| "native session unavailable")?;
-    if Path::new(checkout)
-        .try_exists()
-        .map_err(|_| "checkout presence unknown")?
-    {
+    if exists {
         direct::verify_structured(&paths.root, paths.run_id.as_str(), 0, checkout, false)
             .map_err(|_| "prepared checkout registration no longer matches")?;
         crate::supervise::cleanup::remove_landed_resident_worktree(paths, n, "", git)?;
     }
     if !g.worktree_registrations(repo).is_some_and(|rows| {
         rows.iter()
-            .all(|r| r.path != checkout && r.branch.as_deref() != Some(&branch_ref))
+            .all(|r| r.path != checkout && r.branch.as_deref() != Some(branch))
     }) {
         return Err("worker branch or path still has a registered checkout");
     }
-    if g.branch_delete_oid(repo, &branch_ref, &oid).is_some() {
+    if branch_available && g.branch_delete_oid(repo, &branch_ref, &oid).is_some() {
         return Err("worker ref changed before cleanup");
     }
     Ok(())

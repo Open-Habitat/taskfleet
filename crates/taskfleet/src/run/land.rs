@@ -251,7 +251,7 @@ pub fn run(args: Args<'_>) -> Result<(), CliError> {
             if !manifest.transport.is_terminal() {
                 append_and_apply_event(&paths, "merge.native_prepared", Some(&node_id), None, json!({
                     "op_id":start.op_id,"worker_oid":start.worker_oid,"expected_source_oid":start.expected_source_oid,"integrated_oid":oid,
-                })).map_err(from_core)?;
+                })).map_err(super::from_core)?;
             }
             let _ = integrated.set(oid.to_string());
             Ok(())

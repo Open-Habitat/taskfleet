@@ -553,7 +553,7 @@ mod tests {
                     description: "General work".into(),
                     capability: ProfileCapability::Capable,
                     residency: ProfileResidency::Remote,
-                    transport: Default::default(),
+                    transport: taskfleet_core::structured::WorkerTransport::Terminal,
                     agents,
                 },
             )]),
@@ -661,7 +661,7 @@ mod tests {
                 description: "Local".into(),
                 capability: ProfileCapability::Fast,
                 residency: ProfileResidency::Local,
-                transport: Default::default(),
+                transport: taskfleet_core::structured::WorkerTransport::Terminal,
                 agents: vec![candidate("pi", "local-pi", Some("worker-v1"))],
             },
         );

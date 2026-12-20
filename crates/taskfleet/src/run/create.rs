@@ -322,6 +322,16 @@ pub fn run(mut args: Args<'_>) -> Result<(), CliError> {
                     if manifest.agent_owner == AgentOwner::Caller {
                         return Err(CliError::user("idempotency_key_conflict", format!("key belongs to caller-owned run {}; retry with --agent-owner caller", existing.run_id)));
                     }
+                    #[cfg(target_os = "linux")]
+                    if !manifest.transport.is_terminal() {
+                        return super::structured_owner::emit_create(
+                            &paths,
+                            true,
+                            None,
+                            args.spec,
+                            args.warnings,
+                        );
+                    }
                     let parent_run_id = manifest.parent_run_id.as_ref().map(ToString::to_string);
                     let parent_node_id = manifest.parent_node_id.as_ref().map(ToString::to_string);
                     return emit(EmitInput {
@@ -657,6 +667,16 @@ pub fn run(mut args: Args<'_>) -> Result<(), CliError> {
                         })?;
                     if manifest.agent_owner == AgentOwner::Caller {
                         return Err(CliError::user("idempotency_key_conflict", format!("key belongs to caller-owned run {}; retry with --agent-owner caller", existing.run_id)));
+                    }
+                    #[cfg(target_os = "linux")]
+                    if !manifest.transport.is_terminal() {
+                        return super::structured_owner::emit_create(
+                            &existing_paths,
+                            true,
+                            None,
+                            args.spec,
+                            args.warnings,
+                        );
                     }
                     return emit(EmitInput {
                         run_id: &existing.run_id,
@@ -1184,14 +1204,13 @@ pub fn run(mut args: Args<'_>) -> Result<(), CliError> {
                 // From here a failed preparation can have run a Git hook.
                 reservation.disarm();
             }
-            let (branch, worktree_path) = super::structured_owner::prepare_worker(
+            super::structured_owner::prepare_worker(
                 &paths,
                 repo,
                 args.source_branch.as_deref(),
                 &branch,
                 candidate,
                 args.no_hooks,
-                args.kind,
                 prompt.as_bytes(),
             )
             .map_err(|error| {
@@ -1207,20 +1226,10 @@ pub fn run(mut args: Args<'_>) -> Result<(), CliError> {
                 Ok(supervisor_spawn::SupervisorSpawn::Confirmed { pid }) => Some(pid),
                 _ => None,
             };
-            if args.spec.format == OutputFormat::Text {
-                println!("run-id: {run_id}\nbranch: {branch}\npath:   {worktree_path}\ntransport: structured (no terminal attachment)");
-                if supervisor_pid.is_none() {
-                    println!("supervisor not confirmed: taskfleet run reattach {run_id}");
-                }
-                return Ok(());
-            }
-            return output::emit_envelope(
-                &json!({"run_id":run_id,"node_id":"n-0001","dir":child_dir,
-                    "kind":kind_kebab(args.kind),"lifecycle":"autonomous","transport":"structured",
-                    "selection":recorded_selection,"branch":branch,"worktree_path":worktree_path,
-                    "supervisor": supervisor_pid,"parent_run_id":parent_run_id,"parent_node_id":parent_node_id,
-                    "attach":super::attach::read(&paths)?,
-                }),
+            return super::structured_owner::emit_create(
+                &paths,
+                false,
+                supervisor_pid,
                 args.spec,
                 args.warnings,
             );
