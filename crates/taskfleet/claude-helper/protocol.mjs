@@ -6,7 +6,8 @@ import { isDeepStrictEqual } from 'node:util';
 export const REVISION = 'claude-agent-sdk-v1';
 export const CLAUDE = '2.1.330';
 const MAX_DIALOG = 24 * 1024;
-const MAX_PENDING = 32;
+// Match the owner's active-dialog journal limit.
+const MAX_PENDING = 8;
 const VERSION_MODE = 'default';
 const TIMEOUT = 60_000;
 
@@ -155,16 +156,24 @@ export async function connect({ sdk, launch, start, emit, stop, mcpServers }) {
     if (!identity(id) || set.has(id) || set.size >= 64) throw Error('work identity');
     set.add(id);
   }
-  function observe(m) {
-    if ((m.type === 'system' && m.subtype === 'init' &&
-        (m.permissionMode !== VERSION_MODE || m.session_id !== session)) ||
-        (m.type === 'system' && m.subtype === 'status' && m.permissionMode &&
-          m.permissionMode !== VERSION_MODE)) throw Error('policy drift');
-    if (m.type === 'conversation_reset' || (m.type === 'system' && m.subtype === 'session_writes_lost')) {
-      throw Error('session lost');
+  function closeDialogs() {
+    for (const [dialog, request] of pending) {
+      request.finish(deny());
+      emit({ type: 'resolved', session, turn: request.turn.id, dialog });
     }
+    asks.clear();
+  }
+  function observe(m) {
+    const system = m.type === 'system' ? m.subtype : undefined;
+    if ((system === 'init' && (m.permissionMode !== VERSION_MODE || m.session_id !== session)) ||
+        (system === 'status' && m.permissionMode && m.permissionMode !== VERSION_MODE)) throw Error('policy drift');
+    if (m.type === 'conversation_reset' || system === 'session_writes_lost') throw Error('session lost');
     if (m.session_id && m.session_id !== session) throw Error('session drift');
-    if (!turn) return;
+    if (!turn) {
+      if (['command_lifecycle', 'assistant', 'result'].includes(m.type) || system === 'task_started' ||
+          (system === 'background_tasks_changed' && m.tasks?.length)) throw Error('work while idle');
+      return;
+    }
     if (m.type === 'assistant' || m.type === 'user') {
       const blocks = m.message?.content;
       if (Array.isArray(blocks)) for (const block of blocks) {
@@ -198,6 +207,7 @@ export async function connect({ sdk, launch, start, emit, stop, mcpServers }) {
       if (turn.result && turn.backgroundSeen) return;
       if (!turn.ack || turn.result || m.session_id !== session) throw Error('uncorrelated result');
       turn.result = m.subtype === 'success' && m.is_error === false ? 'success' : 'error';
+      closeDialogs();
     }
     settle();
   }
@@ -231,7 +241,7 @@ export async function connect({ sdk, launch, start, emit, stop, mcpServers }) {
         wake?.();
       } else if (cmd.type === 'reply' && uuid(cmd.dialog)) {
         const d = pending.get(cmd.dialog);
-        if (!d || d.turn !== turn || turn.interrupted || cmd.turn !== turn.id) throw Error('stale reply');
+        if (!d || d.turn !== turn || turn.interrupted || turn.result || cmd.turn !== turn.id) throw Error('stale reply');
         const answer = cmd.answer;
         let result = deny();
         if (!d.signal.aborted && performance.now() < d.deadline && plain(answer) && Object.keys(answer).length === 1) {
@@ -242,8 +252,7 @@ export async function connect({ sdk, launch, start, emit, stop, mcpServers }) {
         emit({ type: 'resolved', session, turn: turn.id, dialog: cmd.dialog });
       } else if (cmd.type === 'interrupt' && turn && cmd.turn === turn.id && !turn.interrupted) {
         turn.interrupted = true;
-        for (const d of pending.values()) d.finish(deny());
-        asks.clear();
+        closeDialogs();
         // An interrupt acknowledgment alone is not settlement.
         void query.interrupt().catch(fail);
       } else throw Error('unsupported or stale command');

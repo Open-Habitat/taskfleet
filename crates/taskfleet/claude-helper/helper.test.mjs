@@ -158,6 +158,40 @@ test('task bookends and empty level after a result do not prove queue drain', as
   c.close();
 });
 
+test('unexpected native work after settlement prevents the next prompt', async () => {
+  const r = rig();
+  const c = await r.start();
+  await r.begin(c);
+  r.result();
+  r.complete();
+  await tick();
+  assert.equal(r.frames.at(-1).type, 'settled');
+  r.event({ type: 'system', subtype: 'background_tasks_changed', tasks: [{ task_id: 'late' }] });
+  await tick();
+  assert.equal(r.seen.lost, true);
+  assert.throws(() => c.command({ type: 'prompt', id: randomUUID(), session: r.session, text: 'next' }));
+});
+
+test('parallel tool requests stay within the journal bound and close at result', async () => {
+  const r = rig();
+  const c = await r.start();
+  await r.begin(c);
+  const input = { path: 'example.txt', content: '"'.repeat(11_000) };
+  const approvals = [];
+  for (let i = 0; i < 9; i++) {
+    await r.hook('Write', input, `tool-${i}`);
+    approvals.push(r.callback('Write', input, `tool-${i}`));
+  }
+  assert.equal(r.frames.filter(f => f.type === 'dialog').length, 8);
+  assert.equal((await approvals.pop()).behavior, 'deny');
+  const d = r.frames.at(-1);
+  r.result();
+  await tick();
+  assert.ok((await Promise.all(approvals)).every(answer => answer.behavior === 'deny'));
+  assert.throws(() => r.respond(c, d, { allow: true }));
+  c.close();
+});
+
 test('native mode drift denies a displayed action and closes the session', async () => {
   const r = rig();
   const c = await r.start();
