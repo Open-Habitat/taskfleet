@@ -268,25 +268,33 @@ fn read_run(paths: &RunPaths, id: &str, deadline: Instant) -> Result<RunFacts, C
         let finished = node
             .as_ref()
             .filter(|n| n.pending_merge.is_none() && n.status.is_terminal());
-        let settled = finished.is_some()
-            && manifest.kind != taskfleet_core::Kind::Conversation
+        let quiescent = finished.is_some()
             && manifest.status.is_terminal()
-            && attempt.is_some_and(|a| {
-                a.contained
-                    && a.candidate.trust_policy == taskfleet_core::structured::PI_WORKER_TRUST
-            })
+            && attempt.is_some_and(|a| a.contained)
             && !paths
                 .supervisor_pid()
                 .try_exists()
-                .map_err(|e| unverifiable(e.to_string()))?
-            && taskfleet_core::read_all_events(&paths.events())
-                .map_err(from_core)?
-                .iter()
-                .any(|e| {
-                    e.seq <= manifest.applied_seq
-                        && e.node_id.as_ref() == Some(&nid)
-                        && e.kind == "cleanup.structured_finished"
-                });
+                .map_err(|e| unverifiable(e.to_string()))?;
+        let settled = quiescent
+            && if manifest.kind == taskfleet_core::Kind::Conversation {
+                attempt.is_some_and(|a| {
+                    a.candidate.trust_policy == taskfleet_core::structured::PI_CONVERSATION_TRUST
+                }) && manifest.conversation.as_ref().is_some_and(|c| {
+                    c.phase == taskfleet_core::conversation::Phase::Ended
+                        && c.revision <= manifest.applied_seq
+                })
+            } else {
+                attempt.is_some_and(|a| {
+                    a.candidate.trust_policy == taskfleet_core::structured::PI_WORKER_TRUST
+                }) && taskfleet_core::read_all_events(&paths.events())
+                    .map_err(from_core)?
+                    .iter()
+                    .any(|e| {
+                        e.seq <= manifest.applied_seq
+                            && e.node_id.as_ref() == Some(&nid)
+                            && e.kind == "cleanup.structured_finished"
+                    })
+            };
         if let (Some(n), true) = (finished, settled) {
             return Ok(RunFacts {
                 terminal: true,

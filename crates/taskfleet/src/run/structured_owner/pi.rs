@@ -29,7 +29,7 @@ const RELEASE_DIGEST: &str = "751cbf0ae60a3783a90c9490798cfdd79fa2e49fda1125ea8a
 #[cfg(not(target_arch = "x86_64"))]
 const RELEASE_DIGEST: &str = "";
 
-const CHAT: &str = "pi-rpc-manual-conversation-v1";
+const CHAT: &str = taskfleet_core::structured::PI_CONVERSATION_TRUST;
 const CHAT_CAPS: &[&str] = &[
     "interactive",
     "resume",
@@ -457,6 +457,20 @@ pub(super) fn frame(value: &Value) -> Result<Vec<u8>, CliError> {
 
 pub(super) fn decode(bytes: &[u8]) -> Result<Value, CliError> {
     serde_json::from_slice(bytes).map_err(|_| error("invalid Pi RPC record"))
+}
+
+/// Conversations never accept authorizations for a blank or partial action.
+pub(super) fn complete_dialog(record: &Value, answer: Answer) -> bool {
+    let nonblank = |value: &Value| value.as_str().is_some_and(|s| !s.trim().is_empty());
+    nonblank(&record["title"])
+        && match answer {
+            Answer::Confirm => nonblank(&record["message"]),
+            Answer::Select { .. } => record["options"]
+                .as_array()
+                .is_some_and(|a| a.iter().all(nonblank)),
+            Answer::Text => true,
+            Answer::Questions => false,
+        }
 }
 
 pub(super) enum Incoming {

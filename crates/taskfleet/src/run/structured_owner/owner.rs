@@ -1326,6 +1326,11 @@ impl Pipes {
                     return Err(error("duplicate Pi dialog identity"));
                 }
                 if let Some(c) = s.chat() {
+                    if !pi::complete_dialog(record, dialog.answer) {
+                        return Err(error(
+                            "incomplete Pi dialog details; no decision authorized",
+                        ));
+                    }
                     if matches!(c.phase, Chat::Stopping { .. }) {
                         return Err(error("Pi requested another dialog during stop"));
                     }

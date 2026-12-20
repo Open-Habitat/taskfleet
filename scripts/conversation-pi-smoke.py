@@ -13,6 +13,7 @@ import json
 import os
 from pathlib import Path
 import runpy
+import select
 import shutil
 import subprocess
 import tempfile
@@ -128,6 +129,7 @@ def main():
         assert idle["native_sign_in"] == "present"
         reader = subprocess.Popen([binary, "run", "conversation", rid, "--follow", "--output", "jsonl"],
                                   cwd=workspace, env=env, stdout=subprocess.PIPE)
+        assert select.select([reader.stdout], [], [], 5)[0], "initial follower snapshot timed out"
         assert json.loads(reader.stdout.readline())["event"] == "snapshot"
         reader.terminate()
         reader.wait(3)
@@ -190,6 +192,8 @@ def main():
         assert refusal["history"] == "unsafe" and not refusal["entries"]
         source.unlink()
         moved.rename(source)
+        wait(lambda: not (record / "supervisor.pid").exists(), "ended supervisor exited")
+        call(binary, "run", "upgrade-lock", "--wait-secs", "2", "--command-timeout-secs", "2", "--json", "--", "/usr/bin/true")
         print(json.dumps({"native_session_count": 1, "supervisor_restart": True, "parked_resume": True,
                           "raced_send_reply_stop": True, "revocation": True, "ended_without_git": True,
                           "profile_sign_in": preview["native_sign_in"], "loopback_model_requests": server.requests}))

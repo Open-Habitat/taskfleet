@@ -152,6 +152,16 @@ pub(crate) fn create(args: &crate::run::create::Args<'_>) -> Result<(), CliError
     let workspace =
         BorrowedWorkspace::capture(&std::env::current_dir().map_err(error)?).map_err(from_core)?;
     let root = crate::home::root_dir()?;
+    if !(args.dry_run
+        || crate::store::active().is_some_and(|stores| {
+            stores.native_selected() && stores.root(crate::store::Owner::Native) == root
+        }))
+    {
+        return Err(CliError::user(
+            "conversation_requires_isolated_store",
+            "activate the isolated format-5 writer before creating a conversation",
+        ));
+    }
     let view = |paths: &RunPaths, phase, replay| {
         emit(
             &json!({"run_id": paths.run_id, "dir": paths.root, "kind": "conversation", "lifecycle": "interactive", "transport": "structured", "node_id": node_id(), "phase": phase, "idempotent_replay": replay}),
@@ -627,7 +637,10 @@ pub(crate) use history::history;
 pub(super) use live::Live;
 
 pub(crate) fn require_person(origin: Option<&str>) -> Result<(), CliError> {
-    if origin == Some("person") {
+    if origin == Some("person")
+        && std::env::var_os("TASKFLEET_STRUCTURED_WORKER").is_none()
+        && std::env::var_os("TASKFLEET_INTERNAL_WORKER_STATE_ROOT").is_none()
+    {
         Ok(())
     } else {
         Err(denied(
