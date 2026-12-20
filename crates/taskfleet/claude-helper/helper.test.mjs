@@ -158,6 +158,20 @@ test('task bookends and empty level after a result do not prove queue drain', as
   c.close();
 });
 
+test('native mode drift denies a displayed action and closes the session', async () => {
+  const r = rig();
+  const c = await r.start();
+  await r.begin(c);
+  await r.hook('Read', { path: 'example.txt' }, 'tool');
+  const response = r.callback('Read', { path: 'example.txt' }, 'tool');
+  const d = r.frames.at(-1);
+  r.event({ type: 'system', subtype: 'status', permissionMode: 'bypassPermissions' });
+  await tick();
+  assert.equal((await response).behavior, 'deny');
+  assert.throws(() => r.respond(c, d, { allow: true }));
+  assert.equal(r.seen.lost, true);
+});
+
 test('interrupt fences pending approvals; the control ack is not settlement', async () => {
   const r = rig();
   const c = await r.start();

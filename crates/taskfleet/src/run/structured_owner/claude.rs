@@ -3,6 +3,7 @@
 //! Only disposable fixtures can construct a candidate until both role gates
 //! pass. This does not change the legacy Claude launcher or transcript reader.
 
+use std::collections::BTreeSet;
 use std::time::Duration;
 
 use serde::Deserialize;
@@ -144,7 +145,7 @@ impl Detail {
                         .and_then(Value::as_array)
                         .filter(|v| !v.is_empty() && (q.multiple || v.len() == 1))
                         .ok_or_else(invalid)?;
-                    let mut unique = std::collections::BTreeSet::new();
+                    let mut unique = BTreeSet::new();
                     for c in choices {
                         if !c.as_str().is_some_and(|s| {
                             !s.contains(',') && q.options.iter().any(|o| o == s) && unique.insert(s)
@@ -155,7 +156,7 @@ impl Detail {
                 }
                 Ok(value)
             }
-            _ => Err(invalid()),
+            Self::Permission { .. } => Err(invalid()),
         }
     }
 }
@@ -187,7 +188,7 @@ pub(super) struct Adapter {
     turn: Option<Uuid>,
     accepted: bool,
     // One callback can be resolved once and only on its original turn.
-    dialogs: std::collections::BTreeSet<Uuid>,
+    dialogs: BTreeSet<Uuid>,
 }
 
 impl Adapter {
@@ -211,7 +212,7 @@ impl Adapter {
             ready: false,
             turn: None,
             accepted: false,
-            dialogs: Default::default(),
+            dialogs: BTreeSet::new(),
         })
     }
 

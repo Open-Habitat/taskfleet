@@ -4,7 +4,7 @@ use std::process::Command;
 use super::tests::{fixture_with_candidate, register_child, wait_for};
 use super::*;
 
-const PEER: &str = r#"
+const PEER: &str = r"
 import json, os, sys, uuid
 assert os.read(0, 1) == b'X'
 def read(t):
@@ -35,7 +35,7 @@ assert reply['answer'] == {'answers':{'Color?':['red']}}
 emit('resolved', turn=turn, dialog=dialog)
 emit('ack', id=turn)
 emit('settled', turn=turn, outcome='success')
-"#;
+";
 
 #[test]
 fn claude_sdk_fixture_dialog_precedes_ack_and_native_settlement_is_not_done() {

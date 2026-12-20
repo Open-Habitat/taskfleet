@@ -826,7 +826,7 @@ impl Pipes {
                 match native.as_mut() {
                     Some(Native::Pi(pi)) if pi.can_abort() => self.abort_pi(),
                     Some(Native::Codex(codex)) => {
-                        self.abort_harness(codex.interrupt(Uuid::new_v4()))
+                        self.abort_harness(codex.interrupt(Uuid::new_v4()));
                     }
                     Some(Native::Claude(claude)) => self.abort_harness(claude.interrupt()),
                     _ => (),

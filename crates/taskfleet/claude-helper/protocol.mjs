@@ -158,10 +158,13 @@ export async function connect({ sdk, launch, start, emit, stop, mcpServers }) {
   function observe(m) {
     if ((m.type === 'system' && m.subtype === 'init' &&
         (m.permissionMode !== VERSION_MODE || m.session_id !== session)) ||
-        (m.type === 'status' && m.permissionMode && m.permissionMode !== VERSION_MODE)) throw Error('policy drift');
-    if (['conversation_reset', 'session_writes_lost'].includes(m.type)) throw Error('session lost');
-    if (!turn) return;
+        (m.type === 'system' && m.subtype === 'status' && m.permissionMode &&
+          m.permissionMode !== VERSION_MODE)) throw Error('policy drift');
+    if (m.type === 'conversation_reset' || (m.type === 'system' && m.subtype === 'session_writes_lost')) {
+      throw Error('session lost');
+    }
     if (m.session_id && m.session_id !== session) throw Error('session drift');
+    if (!turn) return;
     if (m.type === 'assistant' || m.type === 'user') {
       const blocks = m.message?.content;
       if (Array.isArray(blocks)) for (const block of blocks) {
