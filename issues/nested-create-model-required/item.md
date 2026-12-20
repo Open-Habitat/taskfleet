@@ -3,7 +3,7 @@ created: 2026-12-20
 updated: 2026-12-20
 type: bug
 reporter: conductor
-status: open
+status: testing
 priority: normal
 preparation: ready
 ---

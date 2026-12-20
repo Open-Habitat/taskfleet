@@ -26,19 +26,24 @@ impl Fixture {
             (
                 "resolve",
                 r#"#!/bin/sh
-/bin/pwd -P >> "$HOME/cwd"
-printf '%s\0' "${ANTHROPIC_BASE_URL-<unset>}" "${CLAUDE_CONFIG_DIR-<unset>}" >> "$HOME/resolver-route"
-/bin/cat >> "$HOME/requests"
-exec /bin/cat "$HOME/reply"
+/bin/pwd -P >> "$RESOLVER_FIXTURE/cwd"
+printf '%s\0' "${ANTHROPIC_BASE_URL-<unset>}" "${CLAUDE_CONFIG_DIR-<unset>}" >> "$RESOLVER_FIXTURE/resolver-route"
+/bin/cat >> "$RESOLVER_FIXTURE/requests"
+if [ -e "$RESOLVER_FIXTURE/reject-agent-dir" ] && [ -n "${PI_CODING_AGENT_DIR:-}" ]; then
+  printf '%s\n' '{"code":"worker_model_required","message":"Cannot verify an alternate Pi agent directory."}'
+  exit 0
+fi
+exec /bin/cat "$RESOLVER_FIXTURE/reply"
 "#,
             ),
             (
                 "worker",
                 r#"#!/bin/sh
 name=$(/usr/bin/basename "$PWD")
-printf '%s\0' "${ANTHROPIC_BASE_URL-<unset>}" "${CLAUDE_CONFIG_DIR-<unset>}" > "$HOME/worker-route-$name"
-printf '%s\0' "$TASKFLEET_MODEL_RESOLVER" "$@" > "$HOME/argv-$name"
-while [ ! -e "$HOME/crash" ]; do /bin/sleep 0.05; done
+printf '%s\0' "${ANTHROPIC_BASE_URL-<unset>}" "${CLAUDE_CONFIG_DIR-<unset>}" > "$RESOLVER_FIXTURE/worker-route-$name"
+printf '%s\0' "$TASKFLEET_MODEL_RESOLVER" "$@" > "$RESOLVER_FIXTURE/argv-$name"
+printf '%s' "${PI_CODING_AGENT_DIR-<unset>}" > "$RESOLVER_FIXTURE/agent-dir-$name"
+while [ ! -e "$RESOLVER_FIXTURE/crash" ]; do /bin/sleep 0.05; done
 case "$PWD" in *-retry) exec /bin/sleep 120;; esac
 # Hard-kill only our own Taskfleet shim to exercise the crash backstop.
 case "$(/bin/ps -o args= -p "$PPID")" in
@@ -80,6 +85,7 @@ default="fixture"
         command
             .env("TASKFLEET_HOME", self.home.path())
             .env("HOME", self.home.path())
+            .env("RESOLVER_FIXTURE", self.home.path())
             .env("TASKFLEET_LOG", "info")
             .env_remove("TASKFLEET_MODEL_RESOLVER")
             .env_remove("TASKFLEET_CREATOR_SESSION")
@@ -329,6 +335,105 @@ fn create_checks_worktree_and_child_inherits_resolver_without_a_child_edge_on_re
         f.list_row(started["run_id"].as_str().unwrap())["model"],
         "fixture/child"
     );
+}
+
+#[test]
+fn pi_worker_can_create_with_an_explicit_profile_and_the_native_agent_dir() {
+    let f = Fixture::new();
+    std::fs::write(f.home.path().join("reject-agent-dir"), "").unwrap();
+    f.reply(&allowed("fixture/requested"));
+    let creator = "12345678-1234-1234-1234-123456789abc";
+    let parent = data(
+        f.create(&f.tools, &f.worktree)
+            .args(["--pi-trust-default", "approve"])
+            .env("TASKFLEET_CREATOR_SESSION", format!("pi:{creator}"))
+            .env("TASKFLEET_MODEL_RESOLVER", f.resolver())
+            .output()
+            .unwrap(),
+    );
+    let parent_id = parent["run_id"].as_str().unwrap();
+    assert_eq!(
+        f.show(parent_id)["created_by_session"]["session_id"],
+        creator
+    );
+
+    let isolated_default = f.home.path().join(".pi/agent");
+    let parent_dir = f.home.path().join("agent-dir-worker");
+    wait(|| {
+        std::fs::read_to_string(&parent_dir).is_ok_and(|s| s == isolated_default.to_str().unwrap())
+    });
+
+    // Tilde expansion with HOME unset independently gets the account home.
+    // Use it as an input string only: keep state, Git config, resolver output,
+    // and worker output isolated, and skip reading a real Pi trust store.
+    let account = Command::new("/bin/bash")
+        .args(["--noprofile", "--norc", "-c", "printf '%s' ~"])
+        .env_remove("HOME")
+        .env_remove("BASH_ENV")
+        .output()
+        .unwrap();
+    assert!(account.status.success());
+    let account_home = Path::new(std::str::from_utf8(&account.stdout).unwrap());
+    assert!(account_home.is_absolute());
+    let default = account_home.join(".pi/agent");
+    f.reply(&json!({"model": "fixture/requested", "args": ["--model", "fixture/requested", "--no-approve"]}));
+
+    let child_tools = NativeSpawnTools::new();
+    let child_checkout = child_tools.worktree("child");
+    let create_from_worker = |home: &Path, dir: &Path| {
+        f.create(&child_tools, &child_checkout)
+            .current_dir(&f.worktree)
+            .env("HOME", home)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("XDG_CONFIG_HOME", f.home.path().join("xdg"))
+            .env("NATIVE_TEST_REPO", f.tools.repo_path())
+            .args([
+                "--profile",
+                "fixture",
+                "--model-fallback",
+                "fixture/fallback",
+            ])
+            .env("TASKFLEET_RUN_ID", parent_id)
+            .env("TASKFLEET_NODE_ID", "n-0001")
+            .env("TASKFLEET_ATTEMPT", "0")
+            .env("TASKFLEET_MODEL_RESOLVER", f.resolver())
+            .env("PI_CODING_AGENT_DIR", dir)
+            .env("NATIVE_TEST_SERVER_PI_AGENT_DIR", "/stale-agent-dir")
+            .output()
+            .unwrap()
+    };
+    let alternate = f.home.path().join("alternate-pi-agent");
+    for (home, dir) in [
+        (account_home, &alternate),
+        (f.home.path(), &isolated_default),
+    ] {
+        assert_eq!(
+            error(create_from_worker(home, dir), 1)["code"],
+            "worker_model_required"
+        );
+        assert!(!child_checkout.exists());
+    }
+
+    let started = data(create_from_worker(account_home, &default));
+    let child = f.show(started["run_id"].as_str().unwrap());
+    assert_eq!(child["created_by_run_id"], parent_id);
+    assert!(child["created_by_session"].is_null());
+    assert_eq!(child["manifest"]["model"], "fixture/requested");
+    let requests = f.requests();
+    assert_eq!(requests[1], requests[3]);
+    assert_eq!(requests[2], requests[3]);
+    assert_eq!(requests[3]["profile"], "fixture");
+    assert_eq!(
+        requests[3]["args"],
+        json!([
+            "--model",
+            "fixture/requested",
+            "--provider=fixture",
+            "--no-tools"
+        ])
+    );
+    let dir = f.home.path().join("agent-dir-child");
+    wait(|| std::fs::read_to_string(&dir).is_ok_and(|s| s == default.to_str().unwrap()));
 }
 
 fn assert_refusal(recorded: &Value, reply: &Value, launch: Value, model_args: Value) {

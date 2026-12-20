@@ -21,8 +21,17 @@ and resident resume capture these inputs from the invoking process; automatic
 retry captures them from its supervisor. Taskfleet does not change the shared
 tmux environment or add these values to the resolver JSON or public run state.
 The worker does not start if it cannot apply the private handoff. This binds
-only these two inputs, not other variables, credentials, or the contents of
-settings files.
+these inputs, not credentials or the contents of settings files.
+
+For Pi, a caller may already export `PI_CODING_AGENT_DIR` as the exact
+absolute default, `$HOME/.pi/agent`, as a running Pi worker can. When `$HOME`
+also matches the effective Unix account's home, Taskfleet presents that
+spelling as an unset override to the resolver and pins the same absolute
+directory in the private pane handoff. A different directory or an alternate
+`$HOME` does not qualify: a resolver may derive the home from the account
+rather than the caller's environment. If a separately recorded trust directory
+would override the checked default at launch, Taskfleet stops instead of
+launching against a different directory.
 
 ## Wire contract (version 1)
 

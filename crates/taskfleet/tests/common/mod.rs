@@ -162,6 +162,9 @@ case "$1" in
     if [ "${NATIVE_TEST_STALE_ROUTE:-}" = 1 ]; then
       export ANTHROPIC_BASE_URL=https://stale.example.invalid CLAUDE_CONFIG_DIR=/stale-config
     fi
+    if [ -n "${NATIVE_TEST_SERVER_PI_AGENT_DIR:-}" ]; then
+      export PI_CODING_AGENT_DIR="$NATIVE_TEST_SERVER_PI_AGENT_DIR"
+    fi
     cd "$NATIVE_TEST_WORKTREE" || exit 1
     : > "$NATIVE_TEST_TMUX_STATE"
     # Workmux may open a pane successfully while shell init drops its input.

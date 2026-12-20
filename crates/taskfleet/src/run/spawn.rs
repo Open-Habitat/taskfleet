@@ -536,12 +536,25 @@ pub fn write_agent_launcher_with(
                 .as_deref()
                 .filter(|dir| Path::new(dir).is_absolute())
             {
-                writeln!(
-                    inner_body,
-                    "export PI_CODING_AGENT_DIR={}",
-                    shell_literal(dir)
-                )
-                .unwrap();
+                if let Some(checked_dir) = options
+                    .route
+                    .as_ref()
+                    .and_then(|route| route.pi_default_dir())
+                {
+                    if checked_dir != dir {
+                        return Err(CliError::user(
+                            "pi_agent_dir_mismatch",
+                            "The recorded Pi trust directory differs from the native default checked by the model resolver; set PI_CODING_AGENT_DIR to the recorded directory before retrying.",
+                        ));
+                    }
+                } else {
+                    writeln!(
+                        inner_body,
+                        "export PI_CODING_AGENT_DIR={}",
+                        shell_literal(dir)
+                    )
+                    .unwrap();
+                }
             }
         }
         inner_body.extend_from_slice(b"# Pi project trust: ");

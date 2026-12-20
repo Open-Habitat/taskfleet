@@ -1,9 +1,10 @@
 //! Same-user model selection for Taskfleet-owned launches. This is a trusted
 //! operator callback, not code selected by the repository or by a profile.
 
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::io::{Seek as _, Write as _};
-use std::path::Path;
+use std::os::unix::ffi::OsStrExt as _;
+use std::path::{Component, Path};
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
@@ -163,22 +164,79 @@ impl Rejected {
     }
 }
 
-/// The two supported Claude route inputs, not a copy of the caller's
-/// environment. Capture absence as well as bytes: a tmux pane can inherit a
-/// value even when the resolver ran with that variable unset.
-pub(crate) struct RouteEnvironment([Option<OsString>; 2]);
+/// A resolver may use the account database instead of trusting `$HOME`.
+/// If we cannot establish that both homes agree, keep the override visible.
+fn is_account_home(home: &OsStr) -> bool {
+    let mut entry = std::mem::MaybeUninit::<libc::passwd>::uninit();
+    let mut found = std::ptr::null_mut();
+    let mut buf = [0; 16 * 1024];
+    // getpwuid_r borrows the buffer for the returned strings, which we only
+    // inspect on success, before the buffer goes out of scope.
+    unsafe {
+        libc::getpwuid_r(
+            libc::geteuid(),
+            entry.as_mut_ptr(),
+            buf.as_mut_ptr(),
+            buf.len(),
+            &raw mut found,
+        ) == 0
+            && !found.is_null()
+            && !(*found).pw_dir.is_null()
+            && std::ffi::CStr::from_ptr((*found).pw_dir).to_bytes() == home.as_bytes()
+    }
+}
+
+/// The supported route inputs, not a copy of the caller's environment. A
+/// tmux pane can inherit a different environment from the resolver process.
+pub(crate) struct RouteEnvironment {
+    claude: [Option<OsString>; 2],
+    pi_default_dir: Option<OsString>,
+}
 
 impl RouteEnvironment {
     pub(crate) const KEYS: [&str; 2] = ["ANTHROPIC_BASE_URL", "CLAUDE_CONFIG_DIR"];
 
-    fn capture() -> Self {
-        Self(Self::KEYS.map(std::env::var_os))
+    const PI_AGENT_DIR: &str = "PI_CODING_AGENT_DIR";
+
+    fn capture(harness: &str) -> Self {
+        let pi_default_dir = match (
+            harness,
+            std::env::var_os("HOME"),
+            std::env::var_os(Self::PI_AGENT_DIR),
+        ) {
+            ("pi", Some(home), Some(dir))
+                if Path::new(&home).is_absolute()
+                    && !Path::new(&home)
+                        .components()
+                        .any(|c| c == Component::ParentDir)
+                    && Path::new(&home).join(".pi/agent").as_os_str() == dir
+                    && is_account_home(&home) =>
+            {
+                Some(dir)
+            }
+            _ => None,
+        };
+        Self {
+            claude: Self::KEYS.map(std::env::var_os),
+            pi_default_dir,
+        }
     }
 
-    pub(crate) fn entries(&self) -> impl Iterator<Item = (&'static str, Option<&std::ffi::OsStr>)> {
+    pub(crate) fn pi_default_dir(&self) -> Option<&OsStr> {
+        self.pi_default_dir.as_deref()
+    }
+
+    fn claude_entries(&self) -> impl Iterator<Item = (&'static str, Option<&OsStr>)> {
         Self::KEYS
             .into_iter()
-            .zip(self.0.iter().map(Option::as_deref))
+            .zip(self.claude.iter().map(Option::as_deref))
+    }
+
+    pub(crate) fn entries(&self) -> impl Iterator<Item = (&'static str, Option<&OsStr>)> {
+        self.claude_entries().chain(
+            self.pi_default_dir()
+                .map(|dir| (Self::PI_AGENT_DIR, Some(dir))),
+        )
     }
 }
 
@@ -224,15 +282,22 @@ pub(crate) fn resolve(
     stdin.write_all(&input).map_err(|e| failed(e.to_string()))?;
     stdin.rewind().map_err(|e| failed(e.to_string()))?;
 
-    let route = RouteEnvironment::capture();
+    let route = RouteEnvironment::capture(&selection.selected.harness);
     let mut command = Command::new(resolver);
     command.current_dir(cwd);
-    for (key, value) in route.entries() {
+    for (key, value) in route.claude_entries() {
         if let Some(value) = value {
             command.env(key, value);
         } else {
             command.env_remove(key);
         }
+    }
+    // A Pi worker can export the standard directory explicitly. That is
+    // not an alternate configuration: present it as the native default to
+    // the resolver, but pin the equivalent path in the pane handoff. Never
+    // hide a different directory from the policy check.
+    if route.pi_default_dir().is_some() {
+        command.env_remove(RouteEnvironment::PI_AGENT_DIR);
     }
     let bytes = match run_with_timeout_input(command, TIMEOUT, MAX_REPLY, Stdio::from(stdin)) {
         TimedOutcome::Exited { status, .. } if !status.success() => {
