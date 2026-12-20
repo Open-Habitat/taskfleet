@@ -147,6 +147,11 @@ pub struct ConversationPolicy {
     pub manual_model: String,
     /// Existing private native profile directory for Codex Settings.
     pub codex_home: Option<String>,
+    /// Existing private HOME used by Antigravity Settings and the ACP peer.
+    pub agy_home: Option<String>,
+    /// Deployment attestation: the profile is for one private owner only.
+    #[serde(default)]
+    pub private_owner_only: bool,
     #[serde(default = "conversation_idle_seconds")]
     pub idle_seconds: u32,
 }
@@ -569,13 +574,22 @@ fn validate_profiles(path: &std::path::Path, config: &Config) -> Result<(), CliE
                     .conversation
                     .get(name)
                     .is_some_and(|p| p.codex_home.is_some());
+            let manual_acp = candidate.harness == "agy"
+                && profile.agents.len() == 1
+                && config
+                    .conversation
+                    .get(name)
+                    .is_some_and(|p| p.agy_home.is_some() && p.private_owner_only);
             if !manual_codex
+                && !manual_acp
                 && !crate::harness::KNOWN_HARNESSES.contains(&candidate.harness.as_str())
             {
                 return Err(CliError::user(
                     "invalid_profile",
                     if candidate.harness == "codex" {
                         format!("profile '{name}': Codex requires a dedicated conversation profile with codex_home")
+                    } else if candidate.harness == "agy" {
+                        format!("profile '{name}': Antigravity requires a dedicated private_owner_only conversation profile with agy_home")
                     } else {
                         format!("profile '{name}' candidate {index} has unknown harness '{}'; expected pi or claude", candidate.harness)
                     },

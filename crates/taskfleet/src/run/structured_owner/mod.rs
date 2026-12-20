@@ -2,6 +2,7 @@
 //! A published structured attempt never reaches the terminal watchdog. The run
 //! supervisor settles work; only the separate owner touches the harness pipes.
 
+mod acp;
 mod claude;
 mod codex;
 pub(crate) mod conversation;
@@ -450,6 +451,7 @@ fn is_fixture(a: &StructuredAttempt) -> bool {
         || pi::native(c)
         || codex::qualified(c)
         || codex::conversation(c)
+        || acp::recorded(c)
         || claude::qualified(c)
         || (matches!(c.adapter_revision.as_str(), ADAPTER | delivery::FIXTURE)
             && c.harness == c.adapter_revision
@@ -624,7 +626,8 @@ fn read_state(paths: &RunPaths, root: &Path, include_closed: bool) -> Result<Sta
     let a = state.attempt()?;
     if a.epoch.state_home_digest != home_digest(root)
         || !is_fixture(a)
-        || (codex::conversation(&a.candidate) && state.chat().is_none())
+        || ((codex::conversation(&a.candidate) || acp::recorded(&a.candidate))
+            && state.chat().is_none())
     {
         return Err(error("no qualified fixture attempt for this state home"));
     }
@@ -755,7 +758,7 @@ fn request_launch(paths: &RunPaths) -> Result<(), CliError> {
         // Intent without proof of a claim is ambiguous, including when the
         // start client times out. Never issue StartTransientUnit twice.
         if let Err(e) = manager::start(&root, &unit, &attempt.epoch) {
-            if !pi::native(&attempt.candidate) && !codex::conversation(&attempt.candidate) {
+            if !conversation::recorded(&attempt.candidate) && !pi::native(&attempt.candidate) {
                 return Err(e);
             }
             // A client error is not proof the request failed. Surface the

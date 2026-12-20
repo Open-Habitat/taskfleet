@@ -455,6 +455,17 @@ pub enum RunAction {
         #[arg(long)]
         target: String,
     },
+    /// Adopt a drained Antigravity conversation without sending a prompt.
+    AdoptConversation {
+        #[arg(long)]
+        profile: String,
+        /// Private v1 binding JSON; the command's cwd is the borrowed workspace.
+        #[arg(long)]
+        binding_file: PathBuf,
+        /// Declared origin (person).
+        #[arg(long)]
+        origin: String,
+    },
     /// Read a private native conversation window or follow its replacements as JSONL.
     Conversation {
         run: String,
@@ -1140,6 +1151,14 @@ pub fn dispatch(action: RunAction, spec: &OutputSpec, warnings: &[String]) -> Re
             structured_owner::conversation::resume(&run, &target, spec, warnings)
         }
         #[cfg(target_os = "linux")]
+        RunAction::AdoptConversation {
+            profile,
+            binding_file,
+            origin,
+        } => {
+            structured_owner::conversation::adopt(&profile, &binding_file, &origin, spec, warnings)
+        }
+        #[cfg(target_os = "linux")]
         RunAction::Conversation { run, follow } => {
             structured_owner::conversation::history(&run, follow, spec, warnings)
         }
@@ -1152,6 +1171,7 @@ pub fn dispatch(action: RunAction, spec: &OutputSpec, warnings: &[String]) -> Re
         | RunAction::Dialog { .. }
         | RunAction::Reply { .. }
         | RunAction::ResumeConversation { .. }
+        | RunAction::AdoptConversation { .. }
         | RunAction::Conversation { .. }
         | RunAction::Capabilities { .. } => Err(CliError::user(
             "structured_controls_unsupported",

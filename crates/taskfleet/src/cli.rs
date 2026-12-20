@@ -551,6 +551,7 @@ fn route_command(command: &Command, bound_worker: bool) -> Result<(), CliError> 
                 });
             }
             Run::Capabilities { .. }
+            | Run::AdoptConversation { .. }
             | Run::InitIsolated { .. }
             | Run::UpgradeLock { .. }
             | Run::List { .. }
@@ -670,6 +671,7 @@ fn command_writes_state(command: &Command) -> bool {
             | crate::run::RunAction::Message { .. }
             | crate::run::RunAction::Reply { .. }
             | crate::run::RunAction::ResumeConversation { .. }
+            | crate::run::RunAction::AdoptConversation { .. }
             | crate::run::RunAction::Answer { .. }
             | crate::run::RunAction::Escalate { .. }
             | crate::run::RunAction::Reattach { .. }

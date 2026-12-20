@@ -115,6 +115,124 @@ codex_home = {native:?}
 }
 
 #[test]
+fn acp_manual_only_policy_and_import_refusals() {
+    let home = common::TestHome::new();
+    let root = home.path().canonicalize().unwrap();
+    let native = root.join("agy-native");
+    common::create_private_dir_all(&native);
+    let config = |transport, private_only| {
+        fs::write(
+            root.join("config.toml"),
+            format!(
+                r#"
+[profiles.chat]
+description = "Antigravity manual profile"
+capability = "fast"
+residency = "local"
+transport = "{transport}"
+[[profiles.chat.agents]]
+harness = "agy"
+command = ["/example/pinned/agy"]
+[conversation.chat]
+manual_model = "native-default"
+agy_home = {native:?}
+private_owner_only = {private_only}
+"#
+            ),
+        )
+        .unwrap()
+    };
+    let execute = |args: &[&str], worker: bool| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_taskfleet"));
+        cmd.env_clear()
+            .env("HOME", &root)
+            .env("TASKFLEET_HOME", &root)
+            .env("PATH", "/usr/bin:/bin")
+            .current_dir(&root);
+        if worker {
+            cmd.env("TASKFLEET_RUN_ID", "example-worker");
+        }
+        cmd.args(args).arg("--json").output().unwrap()
+    };
+    let denied = |args: &[&str], worker, code| {
+        let out = execute(args, worker);
+        assert!(!out.status.success(), "{args:?}");
+        let data: Value = serde_json::from_slice(&out.stderr).unwrap();
+        assert_eq!(data["error"]["code"], code, "{data}");
+    };
+    config("structured", true);
+    let preview = execute(&["run", "capabilities", "--profile", "chat"], false);
+    assert!(preview.status.success());
+    let data: Value = serde_json::from_slice(&preview.stdout).unwrap();
+    for flag in ["interactive", "worker", "automated_input"] {
+        assert_eq!(data["data"][flag], false);
+    }
+    let new = [
+        "run",
+        "create",
+        "--kind",
+        "conversation",
+        "--interactive",
+        "--profile",
+        "chat",
+        "--title",
+        "Manual chat",
+        "--idempotency-key",
+        "chat",
+        "--dry-run",
+    ];
+    denied(&new, false, "conversation_inactive");
+    denied(&new, true, "conversation_policy_denied");
+    let private = root.join("adoption");
+    common::create_private_dir_all(&private);
+    let file = private.join("binding.json");
+    let mut request: Value = serde_json::from_str(include_str!(
+        "../../../contracts/acp-conversation-v1/import.json"
+    ))
+    .unwrap();
+    request["owner_uid"] = json!(unsafe { libc::geteuid() });
+    request["drained"] = json!(false);
+    common::write_private_file(&file, request.to_string());
+    let adopt = [
+        "run",
+        "adopt-conversation",
+        "--profile",
+        "chat",
+        "--binding-file",
+        file.to_str().unwrap(),
+        "--origin",
+        "person",
+    ];
+    denied(&adopt, true, "conversation_policy_denied");
+    denied(&adopt, false, "invalid_conversation_import");
+    request["drained"] = json!(true);
+    common::write_private_file(&file, request.to_string());
+    assert!(execute(&["run", "init-isolated"], false).status.success());
+    denied(&adopt, false, "conversation_inactive");
+    for transport in ["structured", "terminal"] {
+        config(transport, true);
+        denied(
+            &[
+                "run",
+                "create",
+                "--kind",
+                "spinoff",
+                "--interactive",
+                "--profile",
+                "chat",
+                "--title",
+                "Not a worker",
+                "--dry-run",
+            ],
+            false,
+            "conversation_policy_denied",
+        );
+    }
+    config("structured", false);
+    denied(&new, false, "invalid_profile");
+}
+
+#[test]
 fn dormant_conversation_has_no_worker_or_checkout_authority() {
     let home = common::TestHome::new();
     let root = home.path().canonicalize().unwrap();

@@ -103,6 +103,13 @@ pub fn verify_binding(paths: &crate::RunPaths, binding: &NativeBinding) -> Resul
     admission::verify_binding(paths, binding)
 }
 
+/// Reserve an imported native identity before the first load is requested.
+/// The reservation names the staged run and survives its publication; a
+/// successful load must still append the normal `Bind` transition.
+pub fn reserve_import(paths: &crate::RunPaths, binding: &NativeBinding) -> Result<()> {
+    admission::reserve_import(paths, binding)
+}
+
 /// Exact native binding, independent of the current attempt and profile name.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

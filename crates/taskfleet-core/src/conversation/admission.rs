@@ -160,6 +160,14 @@ fn ensure_claim(
 
 use std::os::unix::fs::OpenOptionsExt as _;
 
+pub(super) fn reserve_import(paths: &RunPaths, binding: &NativeBinding) -> Result<()> {
+    if binding.harness != "agy" || !binding.valid() {
+        return Err(invalid(&paths.root, "invalid ACP import binding"));
+    }
+    let (home, _) = store(paths, true)?;
+    ensure_claim(home, paths, binding, true)
+}
+
 pub(super) fn verify_binding(paths: &RunPaths, binding: &NativeBinding) -> Result<()> {
     let (home, _) = store(paths, false)?;
     ensure_claim(home, paths, binding, false)

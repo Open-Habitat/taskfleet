@@ -1,7 +1,7 @@
 # Private conversation reads and controls (version 1)
 
 `run conversation <run-id> --json` returns an owner-checked, bounded window from
-native Pi history or the bound Codex adapter's normalized fallback.
+native Pi history or a bound adapter's normalized display fallback.
 `--follow --output jsonl` sends a `snapshot` record and
 then `replace` records. Both carry a complete window, not raw RPC frames; no
 history or dialog detail appears in `event tail`. The generic file sink is
@@ -80,6 +80,59 @@ question IDs to answer strings. The bounded Codex display fallback reads
 normalized entries from validated epochs of the same thread, without loading
 or copying the rollout or replaying prompts on resume. It is not a native
 history locator, and does not authorize control.
+
+### Antigravity ACP qualification (input and import disabled)
+
+The Linux x86-64 status pin is Antigravity CLI 1.5.28, ACP wire version 1.
+A dedicated `transport = "structured"`, `residency = "local"` profile has one
+`harness = "agy"` candidate with only the pinned absolute executable in
+`command`. Its `[conversation.<profile>]` has `manual_model = "native-default"`,
+`agy_home` (the same absolute private HOME as the product's native Settings
+route), and `private_owner_only = true`. This is a deployment attestation, not
+proof of a person's identity. Shared deployments must not configure the route.
+The profile can report `native_sign_in` from native `login --status` without
+admitting input or driving login. Workers and automated input are not supported.
+
+ACP v1 has no prompt-start acknowledgement. Only the matching final result
+can resolve the original delivery; chunks, tool updates and permission requests
+are not acknowledgements. A lost result leaves the run unavailable for new
+input. The bounded window replaces replay on each generation; ACP's chunks
+have no durable entry IDs, so discard earlier generations rather than
+appending duplicates. Tool updates merge provided fields without treating an
+omission as deletion. Denial uses the offered `reject_once` option. Only exact,
+fully displayed supported actions can use `allow_once`; missing details are
+decline-only, and action changes close the decision without consent. Neither
+always choice is exposed. Stop sends `session/cancel` and cancels an outstanding
+native decision. A timed-out Stop or unproven exit does not imply settlement.
+
+#### Product cutover from a drained native binding
+
+The product must first durably fence the old route against new work and verify
+that its old writer and dependent work have drained and exited. It keeps that
+fence across restarts, including while it reconciles ambiguous responses. As the
+binding's Unix owner and from its verified workspace, run
+`run adopt-conversation --profile <name> --binding-file <private-file> --origin person --json`.
+The [v1 import fixture](../contracts/acp-conversation-v1/import.json) shows the whole
+0600 request (in a private directory). `conversation_id` is the stable product
+key; do not generate a new key on retry. `drained: true` is the product's evidence
+assertion, not a way for Taskfleet to inspect an arbitrary legacy process.
+
+Taskfleet reserves the native store/session for one run before launching the
+attempt owner. A matching published retry yields the same full run ID; a
+changed request for the same key conflicts. `conversation_reserved` means the
+original record is not yet published: keep the old route unavailable and
+reconcile the same key. Publication or supervisor confirmation is **not**
+permission to switch. Use `run show` and `run conversation` as illustrated in
+the [cutover fixture](../contracts/acp-conversation-v1/cutover.json). Switch only
+when the same run has permitted manual input and is idle with positively loaded
+history on the requested session. Crash before switch: keep the legacy fence,
+recover the run ID with the same request, and recheck those conditions before
+committing the product's binding update. Missing history, an unqualified role,
+or an uncertain launch is unavailable, not a signal to use `session/new`,
+create another run, or restart the legacy writer. The normal `session/load`
+path also verifies the same profile and session when resuming after restart.
+Native history stays in place. The [dialog fixture](../contracts/acp-conversation-v1/dialog.json)
+shows the private detail and the two typed reply bodies.
 
 ### Sending and stopping
 

@@ -1,0 +1,14 @@
+{
+  "detail": {
+    "kind": "confirm",
+    "action": {
+      "toolCallId": "tool-one",
+      "kind": "execute",
+      "title": "Local command",
+      "rawInput": {"command": "printf hello", "cwd": "/example/work"}
+    },
+    "allow_once": {"optionId": "only-once", "name": "Once", "kind": "allow_once"},
+    "deny": {"optionId": "reject-this", "name": "Deny", "kind": "reject_once"}
+  },
+  "reply_bodies": {"allow_once": true, "deny": false}
+}

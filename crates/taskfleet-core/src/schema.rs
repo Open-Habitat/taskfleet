@@ -605,8 +605,7 @@ impl AgentSelection {
         self.validate_for(Kind::Spinoff)
     }
 
-    /// For a borrowed workspace conversation the dedicated manual Codex
-    /// route is a valid selection, not a terminal or worker launcher.
+    /// Dedicated manual native routes are not terminal or worker launchers.
     pub fn validate_for(&self, kind: Kind) -> Result<(), String> {
         if self.schema_version != 1 {
             return Err(format!(
@@ -648,7 +647,7 @@ impl AgentSelection {
         {
             return Err("invalid interaction, capability, or residency".into());
         }
-        let manual_codex = kind == Kind::Conversation
+        let manual_route = kind == Kind::Conversation
             && self.interaction == "explicit-interactive"
             && self.residency == "local"
             && self.selection_source == "cli"
@@ -657,7 +656,7 @@ impl AgentSelection {
             && self.selected.candidate_index == 0
             && self.selected.command.len() == 1
             && std::path::Path::new(&self.selected.command[0]).is_absolute();
-        validate_selected_candidate(&self.selected, manual_codex)?;
+        validate_selected_candidate(&self.selected, manual_route)?;
         if self.interaction == "autonomous"
             && !((self.selected.harness == "pi"
                 && self.selected.telemetry.as_deref() == Some("worker-v1"))
@@ -704,10 +703,10 @@ impl AgentSelection {
 
 fn validate_selected_candidate(
     candidate: &SelectedAgentCandidate,
-    manual_codex: bool,
+    manual_route: bool,
 ) -> Result<(), String> {
     if !(matches!(candidate.harness.as_str(), "pi" | "claude")
-        || (manual_codex && candidate.harness == "codex"))
+        || (manual_route && matches!(candidate.harness.as_str(), "codex" | "agy")))
         || candidate.command.is_empty()
         || candidate.command.len() > 32
         || candidate

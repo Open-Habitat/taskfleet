@@ -1,0 +1,48 @@
+{
+  "schema_version": 1,
+  "publication": {
+    "data": {
+      "run_id": "01a00000000000000000000000",
+      "dir": "/home/alice/.taskfleet/formats/5/records/01a00000000000000000000000",
+      "kind": "conversation",
+      "lifecycle": "interactive",
+      "transport": "structured",
+      "node_id": "n-0001",
+      "phase": "supervisor-confirmed",
+      "idempotent_replay": false
+    },
+    "switch": false
+  },
+  "retry_after_publication": {
+    "data": {
+      "run_id": "01a00000000000000000000000",
+      "dir": "/home/alice/.taskfleet/formats/5/records/01a00000000000000000000000",
+      "kind": "conversation",
+      "lifecycle": "interactive",
+      "transport": "structured",
+      "node_id": "n-0001",
+      "phase": "published",
+      "idempotent_replay": true
+    },
+    "switch": false
+  },
+  "loaded": {
+    "capabilities": {
+      "profile": "chat",
+      "policy": "permitted",
+      "native_sign_in": "present",
+      "state": {"phase": "idle"},
+      "features": {"interactive": true, "worker": false, "automated_input": false}
+    },
+    "history": {"session_id": "native-chat-17", "history": "available"},
+    "switch": true
+  },
+  "missing": {
+    "capabilities": {"profile": "chat", "state": {"phase": "starting"}},
+    "history": {"history": "missing", "entries": []},
+    "switch": false
+  },
+  "pending_error_code": "conversation_reserved",
+  "conflict_error_code": "idempotency_key_conflict",
+  "unqualified_error_code": "conversation_inactive"
+}

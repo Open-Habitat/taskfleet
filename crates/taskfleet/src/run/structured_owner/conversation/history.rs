@@ -11,7 +11,7 @@ use serde_json::{json, Value};
 use taskfleet_core::{conversation::Phase, RunLock, RunPaths};
 
 use super::{
-    codex, emit, error, from_core, home_digest, node_id, outbox, pi, verify_codex_binding,
+    acp, codex, emit, error, from_core, home_digest, node_id, outbox, pi, verify_codex_binding,
 };
 use crate::error::CliError;
 use crate::output::{OutputFormat, OutputSpec};
@@ -109,6 +109,17 @@ fn snapshot_locked(paths: &RunPaths) -> Result<(Value, bool), CliError> {
         || binding.is_some_and(|b| taskfleet_core::conversation::verify_binding(paths, b).is_err())
     {
         view["history"] = json!("unsafe");
+        return Ok((view, terminal));
+    }
+    if acp::recorded(&a.candidate) {
+        let binding = binding.expect("bound conversation checked above");
+        if !acp::binding(&a.candidate, &expected.session_id).is_ok_and(|b| b == *binding)
+            || chat.is_none_or(|c| c.workspace.verify().is_err())
+        {
+            view["history"] = json!("unsafe");
+        } else {
+            acp::read_history(paths, a, &expected.session_id, cwd, &mut view)?;
+        }
         return Ok((view, terminal));
     }
     if let Some(chat) = chat.filter(|_| codex::conversation(&a.candidate)) {

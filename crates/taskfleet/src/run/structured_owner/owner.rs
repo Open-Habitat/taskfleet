@@ -25,8 +25,8 @@ use taskfleet_core::RunPaths;
 use uuid::Uuid;
 
 use super::{
-    append, claude, codex, digest, duplex, error, locked, manager, outbox, pi, request, transition,
-    uid, writer_fence, Dispatch, Fact,
+    acp, append, claude, codex, digest, duplex, error, locked, manager, outbox, pi, request,
+    transition, uid, writer_fence, Dispatch, Fact,
 };
 use crate::error::CliError;
 use crate::run::transcripts::codex_history::History;
@@ -572,6 +572,72 @@ impl ChatProgress {
         }
     }
 
+    fn advance_acp(
+        &mut self,
+        paths: &RunPaths,
+        w: &taskfleet_core::LockedRun<'_>,
+        s: &super::State,
+        adapter: &mut acp::Adapter,
+        writer: &mut duplex::Writer,
+    ) -> Result<bool, CliError> {
+        let c = s
+            .chat()
+            .ok_or_else(|| error("ACP requires conversation authority"))?;
+        let stopping = matches!(c.phase, Chat::Stopping { .. });
+        if matches!(
+            c.phase,
+            Chat::Busy { dialog: None, .. } | Chat::Stopping { .. }
+        ) && !writer.writing()
+            && !conversation::outstanding(s, Phase::Sending)
+        {
+            if let Some(outcome) = adapter.outcome() {
+                self.stop = None;
+                self.stop_sent = false;
+                self.idle = None;
+                conversation::state_change(paths, w, s, ChatChange::Finished { outcome })?;
+                return Ok(true);
+            }
+        }
+        if stopping {
+            let (_, since) = self
+                .stop
+                .get_or_insert_with(|| (c.revision, Instant::now()));
+            if since.elapsed() >= Duration::from_secs(8) {
+                return Err(error(
+                    "ACP Stop did not drain; preserving uncertain delivery",
+                ));
+            }
+            if !self.stop_sent && !writer.writing() {
+                if let Some(d) = s.ledger.dialogs.values().find(|d| {
+                    d.epoch == s.attempt().expect("ACP attempt").epoch && s.ledger.active_dialog(d)
+                }) {
+                    if let Some(id) = d
+                        .reply
+                        .filter(|id| s.ledger.receipts[id].phase == Phase::Unsent)
+                    {
+                        s.delivery(paths, w, Delivery::Withdraw { id })?;
+                    }
+                    s.delivery(paths, w, Delivery::DismissDialog { id: d.dialog.id })?;
+                }
+                writer.install_frame(
+                    Uuid::nil(),
+                    Uuid::nil(),
+                    adapter.interrupt()?,
+                    Instant::now(),
+                    false,
+                );
+                self.stop_sent = true;
+            }
+            return Ok(true);
+        }
+        if adapter.can_park() {
+            self.park(paths, w, s, writer)
+        } else {
+            self.idle = None;
+            Ok(false)
+        }
+    }
+
     fn park(
         &mut self,
         paths: &RunPaths,
@@ -748,6 +814,15 @@ pub(super) fn held_exec(paths: &RunPaths, generation: Uuid) -> Result<(), CliErr
         codex::check_version(probe)?;
         verify_executable()?;
         codex::configure(&mut cmd, &native_home);
+    } else if acp::recorded(&candidate) {
+        unsafe { libc::umask(0o077) };
+        acp::verify_release(&candidate)?;
+        let chat = chat
+            .as_ref()
+            .ok_or_else(|| error("ACP cannot launch for a worker"))?;
+        acp_session(paths, &candidate, chat, attempt)?;
+        acp::configure(&mut cmd, acp::native_home(&candidate)?);
+        cmd.arg("acp");
     } else if let Some(home) = std::env::var_os("HOME") {
         cmd.env("HOME", home);
     }
@@ -755,6 +830,32 @@ pub(super) fn held_exec(paths: &RunPaths, generation: Uuid) -> Result<(), CliErr
         conversation::checked_cwd(chat)?;
     }
     Err(error(cmd.exec()))
+}
+
+fn acp_session<'a>(
+    paths: &RunPaths,
+    candidate: &'a taskfleet_core::structured::AttemptCandidate,
+    chat: &'a taskfleet_core::conversation::Conversation,
+    attempt: u32,
+) -> Result<Option<&'a str>, CliError> {
+    let imported = acp::import_session(candidate);
+    let session = if let Some(binding) = &chat.binding {
+        let session = binding.session.session_id.as_str();
+        if imported.is_some_and(|id| id != session) || *binding != acp::binding(candidate, session)?
+        {
+            return Err(error("ACP binding changed"));
+        }
+        Some(session)
+    } else if attempt == 0 {
+        imported
+    } else {
+        return Err(error("ACP resume has no native binding"));
+    };
+    if let Some(session) = session {
+        let binding = acp::binding(candidate, session)?;
+        taskfleet_core::conversation::verify_binding(paths, &binding).map_err(super::from_core)?;
+    }
+    Ok(session)
 }
 
 fn nonblock<T: AsRawFd>(fd: &T) -> Result<(), CliError> {
@@ -789,6 +890,7 @@ enum Native {
     Pi(Box<pi::Adapter>),
     Codex(Box<codex::Adapter>),
     Claude(claude::Adapter),
+    Acp(Box<acp::Adapter>),
 }
 
 impl Native {
@@ -797,6 +899,7 @@ impl Native {
             Self::Pi(p) => p.can_encode(target),
             Self::Codex(c) => c.can_encode(target),
             Self::Claude(c) => c.can_encode(target),
+            Self::Acp(a) => a.can_encode(target),
         }
     }
 }
@@ -837,6 +940,15 @@ impl Pipes {
         if before_exec.cancelled || before_exec.chat_closing() {
             return Err(error("cancelled before exec"));
         }
+        let a = before_exec.attempt()?;
+        let acp = if acp::recorded(&a.candidate) {
+            let chat = before_exec
+                .chat()
+                .ok_or_else(|| error("ACP cannot launch for a worker"))?;
+            Some(acp_session(paths, &a.candidate, chat, a.epoch.attempt)?)
+        } else {
+            None
+        };
         self.input.write_all(&[EXEC]).map_err(error)?;
         let startup = Instant::now() + Duration::from_secs(8);
         let mut closing_since = None;
@@ -873,6 +985,12 @@ impl Pipes {
                 binding,
                 &mut writer,
                 role,
+            )?)))
+        } else if let Some(session) = acp {
+            Some(Native::Acp(Box::new(acp::Adapter::start(
+                checkout,
+                session,
+                &mut writer,
             )?)))
         } else if self.claude {
             Some(Native::Claude(claude::Adapter::start(
@@ -966,6 +1084,11 @@ impl Pipes {
                             }
                             return Ok(());
                         }
+                        Some(Native::Acp(adapter)) => {
+                            let row = serde_json::from_slice(bytes)
+                                .map_err(|_| error("malformed ACP frame"))?;
+                            return Self::incoming_acp(paths, w, &s, &mut writer, adapter, &row);
+                        }
                         Some(Native::Claude(claude)) => {
                             return Self::incoming_claude(
                                 paths,
@@ -1048,6 +1171,10 @@ impl Pipes {
                     Some(Native::Claude(c)) if !c.drained() => {
                         return Err(error("Claude helper exited without settlement"))
                     }
+                    Some(Native::Acp(adapter)) => locked(paths, |paths, _, s| {
+                        current(&s, epoch, claim)?;
+                        adapter.publish(paths, epoch)
+                    })?,
                     Some(Native::Claude(_)) | None => (),
                 }
                 return Ok(status);
@@ -1088,6 +1215,17 @@ impl Pipes {
                             return Ok(());
                         }
                     }
+                    if let Some(Native::Acp(adapter)) = native.as_mut() {
+                        adapter.publish(paths, epoch)?;
+                        if chat_progress.advance_acp(paths, w, &s, adapter, &mut writer)? {
+                            return Ok(());
+                        }
+                        // Process any remaining complete observations before
+                        // claiming consent on a just-observed action.
+                        if drain == Drain::Progress {
+                            return Ok(());
+                        }
+                    }
                     if s.finishing() {
                         Ok(())
                     } else {
@@ -1101,6 +1239,9 @@ impl Pipes {
                     super::direct::crash_at("delivery-written");
                 }
                 if let Some(id) = write_only.filter(|id| !id.is_nil()) {
+                    if let Some(Native::Acp(adapter)) = native.as_mut() {
+                        adapter.reply_written();
+                    }
                     locked(paths, |paths, w, s| {
                         current(&s, epoch, claim)?;
                         if s.fenced() {
@@ -1153,6 +1294,9 @@ impl Pipes {
                         self.abort_harness(codex.interrupt(Uuid::new_v4()));
                     }
                     Some(Native::Claude(claude)) => self.abort_harness(claude.interrupt()),
+                    Some(Native::Acp(adapter)) if adapter.turn_id().is_some() => {
+                        self.abort_harness(adapter.interrupt().map(Some));
+                    }
                     _ => (),
                 }
             }
@@ -1231,6 +1375,7 @@ impl Pipes {
                 Native::Pi(pi) => pi.encode(native, r.target, detail, &body)?,
                 Native::Codex(codex) => codex.encode(native, r.target, detail, &body)?,
                 Native::Claude(claude) => claude.encode(native, r.target, detail, &body)?,
+                Native::Acp(adapter) => adapter.encode(native, r.target, detail, &body)?,
             }
         } else {
             duplex::encode(native, r.target, dialog, &body)?
@@ -1472,6 +1617,106 @@ impl Pipes {
             }
         }
         Ok(())
+    }
+
+    fn incoming_acp(
+        paths: &RunPaths,
+        w: &taskfleet_core::LockedRun<'_>,
+        s: &super::State,
+        writer: &mut duplex::Writer,
+        adapter: &mut acp::Adapter,
+        row: &serde_json::Value,
+    ) -> Result<(), CliError> {
+        let a = s.attempt()?;
+        let chat = s
+            .chat()
+            .ok_or_else(|| error("ACP requires conversation authority"))?;
+        match adapter.receive(row, writer)? {
+            acp::Incoming::None => Ok(()),
+            acp::Incoming::SignInRequired => {
+                append(
+                    paths,
+                    w,
+                    "node.structured_auth_required",
+                    json!({"generation":a.epoch.generation}),
+                )?;
+                Err(error(
+                    "native Antigravity profile requires sign-in in Settings",
+                ))
+            }
+            acp::Incoming::Bound(session) => {
+                adapter.publish(paths, &a.epoch)?;
+                transition(
+                    paths,
+                    w,
+                    &a.epoch,
+                    AttemptChange::SessionBound {
+                        observation: observe(a)?,
+                        session,
+                    },
+                )
+            }
+            acp::Incoming::Ack {
+                id: native,
+                accepted,
+            } => {
+                let id = writer
+                    .ack(native, Instant::now())
+                    .ok_or_else(|| error("late ACP prompt result"))?;
+                if !matches!(chat.phase, Chat::Busy { instruction, dialog: None, .. } | Chat::Stopping { instruction } if instruction == id)
+                {
+                    return Err(error("ACP result did not match the active instruction"));
+                }
+                super::direct::crash_at("delivery-ack-received");
+                s.delivery(
+                    paths,
+                    w,
+                    Delivery::Ack {
+                        id,
+                        native,
+                        accepted,
+                    },
+                )?;
+                super::direct::crash_at("delivery-ack-committed");
+                Ok(())
+            }
+            acp::Incoming::Dialog(dialog, detail) => {
+                if matches!(chat.phase, Chat::Stopping { .. }) {
+                    return Ok(());
+                }
+                let Some(turn) = adapter.turn_id().map(|id| id.to_string()) else {
+                    return Err(error("ACP permission without a live prompt"));
+                };
+                match &chat.phase {
+                    Chat::Busy {
+                        turn: None,
+                        dialog: None,
+                        ..
+                    } => {
+                        conversation::state_change(paths, w, s, ChatChange::Turn { turn })?;
+                    }
+                    Chat::Busy {
+                        turn: Some(current),
+                        dialog: None,
+                        ..
+                    } if current == &turn => (),
+                    _ => return Err(error("ACP permission outside the active instruction")),
+                }
+                let current = super::read_state(paths, super::outbox::root(paths), false)?;
+                conversation::state_change(
+                    paths,
+                    w,
+                    &current,
+                    ChatChange::Dialog {
+                        dialog: taskfleet_core::conversation::Dialog {
+                            request: dialog.id.to_string(),
+                            expires_at: dialog.deadline,
+                        },
+                    },
+                )?;
+                outbox::pending_dialog(paths, w, s, dialog, &detail)
+            }
+        }
     }
 
     fn incoming_codex(

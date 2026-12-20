@@ -321,6 +321,13 @@ fn resolve_with(
         ));
     }
 
+    if profile.agents.iter().any(|a| a.harness == "agy") {
+        return Err(CliError::user(
+            "conversation_policy_denied",
+            "Antigravity profiles are for private manual conversations, not workers",
+        ));
+    }
+
     let structured = if profile.transport.is_terminal() {
         vec![]
     } else {

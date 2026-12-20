@@ -377,6 +377,8 @@ pub(super) fn queue_checked(
                 super::claude::validate_reply(&dialog_detail(paths, dialog)?, bytes)?;
             } else if a.candidate.adapter_revision == delivery::CODEX_RPC {
                 super::codex::validate_reply(&dialog_detail(paths, dialog)?, bytes)?;
+            } else if a.candidate.adapter_revision == delivery::AGY_ACP {
+                super::acp::validate_reply(&dialog_detail(paths, dialog)?, bytes)?;
             } else {
                 validate_answer(state.ledger.dialogs[&dialog].dialog.answer, bytes)?;
             }
@@ -461,10 +463,10 @@ pub(super) fn pending_dialog(
     dialog: Dialog,
     detail: &[u8],
 ) -> Result<(), CliError> {
-    let limit = if s.attempt()?.candidate.adapter_revision == delivery::CLAUDE_SDK {
-        CLAUDE_DIALOG_LIMIT
-    } else {
-        4096
+    let limit = match s.attempt()?.candidate.adapter_revision.as_str() {
+        delivery::CLAUDE_SDK => CLAUDE_DIALOG_LIMIT,
+        delivery::AGY_ACP => super::acp::MAX_DETAIL,
+        _ => 4096,
     };
     if detail.len() > limit {
         return Err(error("dialog detail exceeds its bound"));

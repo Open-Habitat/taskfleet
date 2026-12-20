@@ -23,8 +23,8 @@ use taskfleet_core::{
 };
 
 use super::{
-    admission, append, codex, error, exact, from_core, home_digest, locked, locked_inner, manager,
-    node_id, outbox, pi, read_state, request_launch, supervisor_spawn, tick, transition,
+    acp, admission, append, codex, error, exact, from_core, home_digest, locked, locked_inner,
+    manager, node_id, outbox, pi, read_state, request_launch, supervisor_spawn, tick, transition,
     writer_fence, State, POLL,
 };
 use crate::config::{Config, ConversationPolicy, ProfileResidency};
@@ -63,17 +63,32 @@ fn profile<'a>(
     };
     let route = match candidate.harness.as_str() {
         "pi" => {
-            policy.codex_home.is_none() && candidate.command.get(4) == Some(&policy.manual_model)
+            policy.codex_home.is_none()
+                && policy.agy_home.is_none()
+                && candidate.command.get(4) == Some(&policy.manual_model)
         }
         "codex" => {
-            policy
-                .codex_home
-                .as_deref()
-                .is_some_and(|s| Path::new(s).is_absolute())
+            policy.agy_home.is_none()
+                && policy
+                    .codex_home
+                    .as_deref()
+                    .is_some_and(|s| Path::new(s).is_absolute())
                 && candidate.command.len() == 1
                 && Path::new(&candidate.command[0]).is_absolute()
                 && candidate.telemetry.is_none()
                 && codex::model_name(&policy.manual_model)
+        }
+        "agy" => {
+            policy.private_owner_only
+                && policy.codex_home.is_none()
+                && policy
+                    .agy_home
+                    .as_deref()
+                    .is_some_and(|s| Path::new(s).is_absolute())
+                && policy.manual_model == "native-default"
+                && candidate.command.len() == 1
+                && Path::new(&candidate.command[0]).is_absolute()
+                && candidate.telemetry.is_none()
         }
         _ => false,
     };
@@ -127,17 +142,26 @@ pub(super) fn policy(m: &Manifest, c: &AttemptCandidate) -> Result<Duration, Cli
             ));
         }
         codex::native_home(c)?;
+    } else if acp::recorded(c) {
+        if !acp::allowed(c) || policy.agy_home.as_deref() != Some(&c.settings_sources[0]) {
+            return Err(denied(
+                "recorded ACP conversation route is unavailable or changed",
+            ));
+        }
+        acp::native_home(c)?;
     }
     Ok(Duration::from_secs(u64::from(policy.idle_seconds)))
 }
 
 pub(super) fn recorded(c: &AttemptCandidate) -> bool {
-    pi::conversation(c) || codex::conversation(c)
+    pi::conversation(c) || codex::conversation(c) || acp::recorded(c)
 }
 
 pub(super) fn verify_release(c: &AttemptCandidate) -> Result<(), CliError> {
     if codex::conversation(c) {
         codex::verify_conversation(c)
+    } else if acp::recorded(c) {
+        acp::verify_release(c)
     } else {
         pi::verify_release(c)
     }
@@ -152,6 +176,9 @@ fn candidate(config: &Config, name: &str) -> Result<AttemptCandidate, CliError> 
             &policy.manual_model,
         )?;
         codex::qualify_conversation(c)
+    } else if let Some(home) = policy.agy_home.as_deref() {
+        require_person(Some("person"))?;
+        acp::qualify(acp::candidate(&selection.selected.command[0], home)?)
     } else {
         pi::qualify_conversation(&config.profiles[name].agents[0])
     }
@@ -197,10 +224,74 @@ pub(crate) fn create(args: &crate::run::create::Args<'_>) -> Result<(), CliError
             )
         })?;
     let title = crate::run::require_nonempty(&args.title, "title")?;
+    create_run(
+        name,
+        key,
+        &title,
+        None,
+        args.dry_run,
+        args.spec,
+        args.warnings,
+    )
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Import {
+    schema_version: u32,
+    conversation_id: String,
+    owner_uid: u32,
+    native_session_id: String,
+    drained: bool,
+}
+
+pub(crate) fn adopt(
+    profile: &str,
+    file: &Path,
+    origin: &str,
+    spec: &OutputSpec,
+    warnings: &[String],
+) -> Result<(), CliError> {
+    require_person(Some(origin))?;
+    let bytes = super::parent::read_private_input(file, 4096)?;
+    let invalid = || {
+        CliError::user("invalid_conversation_import", "expected a v1 private binding with owner UID, drained writer, conversation ID and native session ID")
+    };
+    let import: Import = serde_json::from_slice(&bytes).map_err(|_| invalid())?;
+    let label =
+        |s: &str| !s.trim().is_empty() && s.len() <= 256 && !s.chars().any(char::is_control);
+    if import.schema_version != 1
+        || import.owner_uid != unsafe { libc::geteuid() }
+        || !import.drained
+        || !label(&import.conversation_id)
+        || !label(&import.native_session_id)
+    {
+        return Err(invalid());
+    }
+    create_run(
+        profile,
+        &import.conversation_id,
+        "Imported Antigravity conversation",
+        Some(&import.native_session_id),
+        false,
+        spec,
+        warnings,
+    )
+}
+
+fn create_run(
+    name: &str,
+    key: &str,
+    title: &str,
+    import: Option<&str>,
+    dry_run: bool,
+    spec: &OutputSpec,
+    warnings: &[String],
+) -> Result<(), CliError> {
     let workspace =
         BorrowedWorkspace::capture(&std::env::current_dir().map_err(error)?).map_err(from_core)?;
     let root = crate::home::root_dir()?;
-    if !(args.dry_run
+    if !(dry_run
         || crate::store::active().is_some_and(|stores| {
             stores.native_selected() && stores.root(crate::store::Owner::Native) == root
         }))
@@ -213,31 +304,79 @@ pub(crate) fn create(args: &crate::run::create::Args<'_>) -> Result<(), CliError
     let view = |paths: &RunPaths, phase, replay| {
         emit(
             &json!({"run_id": paths.run_id, "dir": paths.root, "kind": "conversation", "lifecycle": "interactive", "transport": "structured", "node_id": node_id(), "phase": phase, "idempotent_replay": replay}),
-            args.spec,
-            args.warnings,
+            spec,
+            warnings,
         )
     };
-    if args.dry_run {
+    if dry_run {
         let config = Config::load()?;
         profile(&config, name)?;
         candidate(&config, name)?;
         return emit(
             &json!({"kind":"conversation","profile":name,"workspace":workspace.cwd(),"dry_run":true}),
-            args.spec,
-            args.warnings,
+            spec,
+            warnings,
         );
     }
     let admission = admission::admit(&root)?;
     writer_fence::preflight(&root)?;
-    let keys = root.join(".conversation-keys");
+    let (public, replay) = materialize(&root, name, key, title, import, &workspace, || {
+        let config = Config::load()?;
+        let (selection, _) = profile(&config, name)?;
+        if import.is_some() && selection.selected.harness != "agy" {
+            return Err(denied(
+                "only a private Antigravity profile can adopt a drained ACP binding",
+            ));
+        }
+        let candidate = candidate(&config, name)?;
+        manager::preflight()?;
+        Ok((selection, candidate))
+    })?;
+    drop(admission);
+    let phase = if !replay
+        && matches!(
+            supervisor_spawn::spawn_for_run(&public, public.run_id.as_str()),
+            Ok(supervisor_spawn::SupervisorSpawn::Confirmed { .. })
+        ) {
+        "supervisor-confirmed"
+    } else {
+        "published"
+    };
+    view(&public, phase, replay)
+}
+
+// Claim before publication; only published records may launch a supervisor.
+// A same-key retry returns that record, not another native load or writer.
+fn materialize(
+    root: &Path,
+    name: &str,
+    key: &str,
+    title: &str,
+    import: Option<&str>,
+    workspace: &BorrowedWorkspace,
+    prepare: impl FnOnce() -> Result<(AgentSelection, AttemptCandidate), CliError>,
+) -> Result<(RunPaths, bool), CliError> {
+    let paths = |id: &str| crate::run::run_paths_exact(root, &id.parse().map_err(error)?);
+    let keys = root.join(if import.is_some() {
+        ".conversation-import-keys"
+    } else {
+        ".conversation-keys"
+    });
     writer_fence::open_directory(&keys, 2, true).map_err(error)?;
     let secret = outbox::create_shared_secret(&keys)?;
-    let sig = outbox::mac(
-        &secret,
-        &("conversation-create-v1", name, &title, &workspace),
-    )?;
+    let sig = if let Some(session) = import {
+        outbox::mac(
+            &secret,
+            &("conversation-import-v1", name, session, &workspace),
+        )?
+    } else {
+        outbox::mac(
+            &secret,
+            &("conversation-create-v1", name, &title, &workspace),
+        )?
+    };
     let proposed = taskfleet_core::new_run_id();
-    let lease = MaterializerLease::acquire(&root, &proposed)?;
+    let lease = MaterializerLease::acquire(root, &proposed)?;
     let mut record = ReservationRecord::new(
         &proposed,
         CreatorLease {
@@ -249,43 +388,49 @@ pub(crate) fn create(args: &crate::run::create::Args<'_>) -> Result<(), CliError
     );
     record.structured_request = Some(sig.clone());
     let lookup = idempotency::lookup_in(&keys, None, None, key)?;
-    let existing = |prior: ReservationRecord| -> Result<(), CliError> {
+    let existing = |prior: ReservationRecord| -> Result<(RunPaths, bool), CliError> {
         if prior.structured_request.as_ref() != Some(&sig) {
             return Err(CliError::user(
                 "idempotency_key_conflict",
                 "conversation key already identifies another operation",
             ));
         }
-        let paths = exact(&prior.run_id)?;
+        let paths = paths(&prior.run_id)?;
         if !paths.manifest().is_file() {
-            return Err(error(format!(
-                "conversation {} reserved but unpublished; preserve its staging evidence",
+            return Err(CliError::user("conversation_reserved", format!(
+                "conversation {} is reserved but unpublished; retry with the same key and preserve any staging evidence",
                 paths.run_id
             )));
         }
-        view(&paths, "published", true)
+        Ok((paths, true))
     };
     if let Some(prior) = lookup {
         return existing(prior);
     }
-    let config = Config::load()?;
-    let (selection, _) = profile(&config, name)?;
+    let (selection, mut candidate) = prepare()?;
     selection
         .validate_for(taskfleet_core::Kind::Conversation)
         .map_err(error)?;
-    let candidate = candidate(&config, name)?;
-    manager::preflight()?;
+    let imported_binding = import
+        .map(|session| acp::binding(&candidate, session))
+        .transpose()?;
+    if let Some(session) = import {
+        candidate.settings_sources.push(session.into());
+    }
     if let Reservation::AlreadyReserved(prior) =
         idempotency::reserve_in(&keys, None, None, key, &record)?
     {
         return existing(prior);
     }
-    let public = exact(&proposed)?;
-    let dir = taskfleet_core::runs_dir(&taskfleet_core::staging_dir(&root)).join(&proposed);
+    let public = paths(&proposed)?;
+    let dir = taskfleet_core::runs_dir(&taskfleet_core::staging_dir(root)).join(&proposed);
     writer_fence::open_directory(&dir, 4, true).map_err(error)?;
     let stage = RunPaths::from_validated(&dir, public.run_id.clone()).map_err(from_core)?;
+    if let Some(binding) = imported_binding {
+        taskfleet_core::conversation::reserve_import(&stage, &binding).map_err(from_core)?;
+    }
     let epoch = AttemptEpoch {
-        state_home_digest: home_digest(&root),
+        state_home_digest: home_digest(root),
         run_id: public.run_id.clone(),
         node_id: node_id(),
         attempt: 0,
@@ -305,12 +450,7 @@ pub(crate) fn create(args: &crate::run::create::Args<'_>) -> Result<(), CliError
             .and_then(|f| f.sync_all())
             .map_err(error)?;
     }
-    drop(admission);
-    let phase = match supervisor_spawn::spawn_for_run(&public, &proposed) {
-        Ok(supervisor_spawn::SupervisorSpawn::Confirmed { .. }) => "supervisor-confirmed",
-        _ => "published",
-    };
-    view(&public, phase, false)
+    Ok((public, false))
 }
 
 pub(super) fn state_change(
@@ -368,16 +508,21 @@ pub(super) fn activate(paths: &RunPaths, w: &LockedRun<'_>, s: &State) -> Result
         // Pi owns a distinct native file in this canonical state store.
         outbox::root(paths)
     };
-    let binding = NativeBinding {
-        harness: a.candidate.harness.clone(),
-        store: store
-            .to_str()
-            .ok_or_else(|| error("invalid native store"))?
-            .into(),
-        session: a
-            .session
-            .clone()
-            .ok_or_else(|| error("missing native session"))?,
+    let session = a
+        .session
+        .as_ref()
+        .ok_or_else(|| error("missing native session"))?;
+    let binding = if acp::recorded(&a.candidate) {
+        acp::binding(&a.candidate, &session.session_id)?
+    } else {
+        NativeBinding {
+            harness: a.candidate.harness.clone(),
+            store: store
+                .to_str()
+                .ok_or_else(|| error("invalid native store"))?
+                .into(),
+            session: session.clone(),
+        }
     };
     match c.phase {
         Phase::Starting => state_change(paths, w, s, Change::Bind { binding }),
@@ -609,6 +754,9 @@ pub(super) fn queue_gate(
     let valid = if codex::conversation(&a.candidate) {
         verify_codex_binding(&a.candidate, binding)?;
         a.session.as_ref() == Some(&binding.session)
+    } else if acp::recorded(&a.candidate) {
+        *binding == acp::binding(&a.candidate, &binding.session.session_id)?
+            && a.session.as_ref() == Some(&binding.session)
     } else {
         let cwd = s.cwd().ok_or_else(|| error("no bound workspace"))?;
         pi::verify_session(paths, cwd)? == binding.session
@@ -683,8 +831,12 @@ fn features(a: &AttemptCandidate, allowed: bool, negotiated: bool) -> serde_json
         "automated_input": !chat && negotiated, "resume": chat && allowed && negotiated,
         "history": negotiated, "tools": negotiated, "questions": negotiated && allowed,
         "interrupt": negotiated, "steer": !chat && negotiated, "follow_up": !chat && negotiated});
-    if codex::conversation(a) {
+    if codex::conversation(a) || acp::recorded(a) {
         view["approve_once"] = json!(allowed && negotiated);
+    }
+    if acp::recorded(a) {
+        view["questions"] = json!(false);
+        view["thinking"] = json!(negotiated);
     }
     view
 }
@@ -703,6 +855,9 @@ pub(crate) fn preview(name: &str, spec: &OutputSpec, warnings: &[String]) -> Res
         codex::conversation_candidate(&selection.selected.command[0], home, &policy.manual_model)
             .ok()
     });
+    let acp_route = profile(&config, name).ok().and_then(|(selection, policy)| {
+        acp::candidate(&selection.selected.command[0], policy.agy_home.as_deref()?).ok()
+    });
     let worker = (p.transport == WorkerTransport::Structured && !p.agents.is_empty())
         .then(|| {
             p.agents
@@ -713,9 +868,15 @@ pub(crate) fn preview(name: &str, spec: &OutputSpec, warnings: &[String]) -> Res
         })
         .and_then(Result::ok);
     let worker = worker.as_ref().and_then(|list| list.first());
-    let selected = chat.as_ref().or(worker).or(codex_route.as_ref());
+    let selected = chat
+        .as_ref()
+        .or(worker)
+        .or(codex_route.as_ref())
+        .or(acp_route.as_ref());
     let sign_in = if let Some(c) = codex_route.as_ref() {
         codex::probe_sign_in(c)
+    } else if let Some(c) = acp_route.as_ref() {
+        acp::probe_sign_in(c)
     } else {
         selected.map_or("unknown", pi::probe_sign_in)
     };
@@ -732,12 +893,15 @@ pub(crate) fn preview(name: &str, spec: &OutputSpec, warnings: &[String]) -> Res
 }
 
 mod history;
+#[cfg(test)]
+mod import_tests;
 mod live;
 pub(crate) use history::history;
 pub(super) use live::Live;
 
 pub(crate) fn require_person(origin: Option<&str>) -> Result<(), CliError> {
     if origin == Some("person")
+        && std::env::var_os("TASKFLEET_RUN_ID").is_none()
         && std::env::var_os("TASKFLEET_STRUCTURED_WORKER").is_none()
         && std::env::var_os("TASKFLEET_INTERNAL_WORKER_STATE_ROOT").is_none()
     {
