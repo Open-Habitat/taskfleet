@@ -79,7 +79,9 @@ pub fn run(args: Args<'_>) -> Result<(), CliError> {
         )
         .with_invalid_value(paths.run_id.to_string())
     })?;
-    crate::run::require_writer_fence(&manifest)?;
+    if cfg!(not(target_os = "linux")) || manifest.transport.is_terminal() {
+        crate::run::require_writer_fence(&manifest)?;
+    }
     let source = manifest.source_branch.clone().ok_or_else(|| {
         CliError::user(
             "no_source_branch",
@@ -94,6 +96,10 @@ pub fn run(args: Args<'_>) -> Result<(), CliError> {
     // Re-read under the resident lock: a resume that finished before we took it
     // has started a new attempt, and the worker is running again.
     let (_, node) = resident::await_worker_exit(&paths, &node_id, Duration::ZERO)?;
+    #[cfg(target_os = "linux")]
+    if !manifest.transport.is_terminal() {
+        super::structured_owner::worker_authority(&paths, &node_id, true)?;
+    }
     let run_id = paths.run_id.to_string();
     let branch = node
         .branch
@@ -153,6 +159,10 @@ pub fn run(args: Args<'_>) -> Result<(), CliError> {
         .clone()
         .ok_or_else(|| CliError::user("no_worktree", format!("node {node_id} has no worktree")))?;
     let wt = Path::new(&worktree);
+    #[cfg(target_os = "linux")]
+    if !manifest.transport.is_terminal() {
+        super::structured_owner::verify_worker_checkout(&paths, &worktree)?;
+    }
     if !wt.is_dir() {
         return Err(CliError::user(
             "worktree_missing",
@@ -238,6 +248,11 @@ pub fn run(args: Args<'_>) -> Result<(), CliError> {
         OnRebaseConflict::LeaveForWorker,
         || Ok(()),
         |oid| {
+            if !manifest.transport.is_terminal() {
+                append_and_apply_event(&paths, "merge.native_prepared", Some(&node_id), None, json!({
+                    "op_id":start.op_id,"worker_oid":start.worker_oid,"expected_source_oid":start.expected_source_oid,"integrated_oid":oid,
+                })).map_err(from_core)?;
+            }
             let _ = integrated.set(oid.to_string());
             Ok(())
         },

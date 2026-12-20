@@ -127,12 +127,14 @@ fn submit(
     emit(&receipt, spec, warnings)
 }
 
+#[allow(clippy::too_many_arguments)] // shared CLI output plus resident exit bound
 pub(crate) fn message(
     paths: &RunPaths,
     node: &taskfleet_core::NodeId,
     key: Option<&str>,
     follow_up: bool,
     text: &str,
+    wait_exit: std::time::Duration,
     spec: &OutputSpec,
     warnings: &[String],
 ) -> Result<(), CliError> {
@@ -143,6 +145,28 @@ pub(crate) fn message(
         ));
     }
     let key = key.ok_or_else(|| CliError::user("delivery_key_required", "structured messages require --idempotency-key; reuse it only to look up this logical message"))?;
+    let (prior, resume) = locked_inner(paths, true, |paths, _, s| {
+        if !super::pi::released(&s.attempt()?.candidate) {
+            return Ok((None, false));
+        }
+        Ok((
+            outbox::replay_message(paths, &s, key, follow_up, text.as_bytes())?,
+            s.finishing() && !s.node.status.is_terminal(),
+        ))
+    })?;
+    if let Some(prior) = prior {
+        return emit(&prior, spec, warnings);
+    }
+    if resume {
+        if follow_up {
+            return Err(CliError::user(
+                "resident_round_waiting",
+                "start the next round without --follow-up",
+            ));
+        }
+        let id = super::worker::resume_round(paths, node, key, text, wait_exit)?;
+        return emit(&get_receipt(paths, id)?, spec, warnings);
+    }
     let target = if follow_up {
         Target::FollowUp
     } else {

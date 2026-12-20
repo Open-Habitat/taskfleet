@@ -125,7 +125,7 @@ fn scripted_pi_drains_dialog_before_ack_retries_usage_and_clears_native_queue_be
     std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600)).unwrap();
     listener.socket.set_nonblocking(true).unwrap();
     let mut pipes = Pipes::take(&mut child.0);
-    pipes.pi_session = Some(session.clone());
+    pipes.pi_session = Some((session.clone(), "fixture/model".into(), false));
     let post = |key: &str, target, bytes: &[u8]| {
         locked(&paths, |paths, w, state| {
             outbox::queue(paths, w, &state, key, target, bytes)

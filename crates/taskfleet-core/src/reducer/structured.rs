@@ -35,11 +35,50 @@ pub(super) fn guard_transport(paths: &RunPaths, ev: &Event) -> Result<()> {
                 crate::structured::ATTEMPT_CONTROL | delivery::EVENT
             )
         {
-            return Err(corrupt(
-                &paths.events(),
-                ev,
-                "event has no authority on dormant structured transport",
-            ));
+            // Public event injection remains forbidden on this transport. These
+            // facts come from the dedicated commands and the run supervisor.
+            let known = read_node_opt(
+                paths,
+                &crate::NodeId::parse_str("n-0001").expect("default node"),
+            )?
+            .and_then(|n| n.structured_attempt)
+            .is_some_and(|a| {
+                a.candidate.adapter_revision == delivery::PI_RPC
+                    && a.candidate.trust_policy == crate::structured::PI_WORKER_TRUST
+            });
+            if !known
+                || !matches!(
+                    ev.kind.as_str(),
+                    "run.status"
+                        | "node.status"
+                        | "node.report"
+                        | "run.notified"
+                        | "run.round_notified"
+                        | "node.round_reported"
+                        | "node.resumed"
+                        | "node.structured_retry"
+                        | "node.structured_auth_required"
+                        | "node.round_landed"
+                        | "node.resident_dormant"
+                        | "node.resident_attention"
+                        | "node.asked"
+                        | "node.answered"
+                        | "node.ask_escalated"
+                        | "node.ask_timed_out"
+                        | "merge.started"
+                        | "merge.aborted"
+                        | "merge.native_prepared"
+                        | "cleanup.structured_finished"
+                        | "cleanup.branch_preserved"
+                        | "node.death_observed"
+                )
+            {
+                return Err(corrupt(
+                    &paths.events(),
+                    ev,
+                    "event has no authority on this structured transport",
+                ));
+            }
         }
     }
     Ok(())
@@ -330,7 +369,13 @@ pub(super) fn reduce_delivery(paths: &RunPaths, ev: &Event) -> Result<Vec<Projec
         {
             return Err(fail("stale delivery epoch or invocation"));
         }
+        let round_closed = node
+            .resident
+            .as_deref()
+            .and_then(crate::ResidentState::open_round)
+            .is_some_and(|round| round.attempt == a.epoch.attempt);
         let live = !a.contained
+            && !round_closed
             && node.worker_exit.is_none()
             && !fenced
             && !manifest.status.is_terminal()
@@ -370,11 +415,17 @@ pub(super) fn reduce_transition(paths: &RunPaths, ev: &Event) -> Result<Vec<Proj
     let manifest = read_manifest_opt(paths)?
         .filter(|m| m.transport == WorkerTransport::Structured && !m.status.is_terminal())
         .ok_or_else(|| fail("no live structured run"))?;
-    let mut node = read_node_opt(paths, &node_id)?
-        .filter(|n| !n.status.is_terminal())
-        .ok_or_else(|| fail("no live structured node"))?;
     let transition: AttemptTransition = serde_json::from_value(ev.data.clone())
         .map_err(|error| corrupt(&path, ev, &format!("invalid attempt transition: {error}")))?;
+    let mut node = read_node_opt(paths, &node_id)?
+        .filter(|n| {
+            !n.status.is_terminal()
+                || (matches!(transition.change, AttemptChange::Contained { .. })
+                    && n.structured_attempt.as_deref().is_some_and(|a| {
+                        a.candidate.trust_policy == crate::structured::PI_WORKER_TRUST
+                    }))
+        })
+        .ok_or_else(|| fail("no live structured node"))?;
     let epoch = &transition.epoch;
     if epoch.run_id != manifest.run_id
         || epoch.node_id != node_id

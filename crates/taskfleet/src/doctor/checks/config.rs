@@ -82,10 +82,55 @@ pub fn check(ctx: &Ctx) -> Vec<CheckResult> {
         )];
     }
 
-    vec![CheckResult::ok(
+    let mut checks = vec![CheckResult::ok(
         ID,
         format!("{} is a writable directory", root.display()),
-    )]
+    )];
+    if let Ok(config) = crate::config::Config::load() {
+        let structured = config
+            .profiles
+            .iter()
+            .filter(|(_, profile)| !profile.transport.is_terminal())
+            .collect::<Vec<_>>();
+        if structured.is_empty() {
+            return checks;
+        }
+        #[cfg(not(target_os = "linux"))]
+        checks.push(CheckResult::fail(
+            "config.structured",
+            "structured profiles require Linux",
+            "select a terminal profile",
+        ));
+        #[cfg(target_os = "linux")]
+        {
+            use crate::run::structured_owner;
+            checks.push(match structured_owner::manager_ready() {
+                Ok(()) => CheckResult::ok(
+                    "config.structured.manager",
+                    "Linux user manager is reachable",
+                ),
+                Err(error) => CheckResult::fail(
+                    "config.structured.manager",
+                    error.message,
+                    "start the supported user manager or select a terminal profile",
+                ),
+            });
+            for (name, profile) in structured {
+                let id = format!("config.structured.profile.{name}");
+                let bad = profile
+                    .agents
+                    .iter()
+                    .enumerate()
+                    .find_map(|(i, candidate)| structured_owner::qualify_pi(i, candidate).err());
+                checks.push(if let Some(error) = bad {
+                    CheckResult::fail(id, error.message, "use a qualifying pinned Pi candidate or select a terminal profile")
+                } else {
+                    CheckResult::ok(id, "every Pi candidate is pinned; native model availability is checked before submission")
+                });
+            }
+        }
+    }
+    checks
 }
 
 /// Writability probe that does not mutate the filesystem (doctor's

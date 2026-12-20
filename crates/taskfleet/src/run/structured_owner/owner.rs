@@ -266,7 +266,7 @@ fn observe(a: &StructuredAttempt) -> Result<OwnerObservation, CliError> {
 
 pub(super) fn run(paths: &RunPaths, generation: Uuid) -> Result<(), CliError> {
     let _writer = attempt_lock(&paths.root, 3, "structured-n-0001.lock")?;
-    let (epoch, checkout, is_pi, is_codex, is_claude) = locked(paths, |_, _, s| {
+    let (epoch, checkout, pi_candidate, is_codex, is_claude) = locked(paths, |_, _, s| {
         let a = s.attempt()?;
         if a.epoch.generation != generation || a.claim.is_some() || a.contained {
             return Err(error("generation cannot be claimed"));
@@ -277,7 +277,8 @@ pub(super) fn run(paths: &RunPaths, generation: Uuid) -> Result<(), CliError> {
                 .worktree_path
                 .clone()
                 .ok_or_else(|| error("no prepared checkout"))?,
-            pi::qualified(&a.candidate),
+            (pi::qualified(&a.candidate) || pi::released(&a.candidate))
+                .then(|| a.candidate.clone()),
             codex::qualified(&a.candidate),
             claude::qualified(&a.candidate),
         ))
@@ -311,7 +312,7 @@ pub(super) fn run(paths: &RunPaths, generation: Uuid) -> Result<(), CliError> {
     let listener = Listener::bind(generation)?;
     let home = crate::home::root_dir()?;
     let session_dir = crate::linux_lifetime::private_dir()?;
-    let session_identity = if is_pi {
+    let session_identity = if pi_candidate.is_some() {
         pi::session_path(paths)
     } else if is_codex {
         // Every start/resume in this isolated store takes the same lease.
@@ -321,7 +322,22 @@ pub(super) fn run(paths: &RunPaths, generation: Uuid) -> Result<(), CliError> {
     };
     let session_key = format!("session-{}.lock", super::home_digest(&session_identity));
     let _session = attempt_lock(&session_dir, 2, &session_key)?;
-    let pi_session = is_pi.then(|| pi::prepare(paths, &checkout)).transpose()?;
+    let pi_session = pi_candidate
+        .map(|candidate| {
+            Ok((
+                if pi::released(&candidate)
+                    && epoch.attempt > 0
+                    && super::check_transport(paths)?.resident.is_some()
+                {
+                    pi::verify_session(paths, &checkout)?
+                } else {
+                    pi::prepare(paths, &checkout)?
+                },
+                candidate.model.clone(),
+                pi::released(&candidate),
+            ))
+        })
+        .transpose()?;
     if is_codex {
         codex::prepare(paths)?;
     }
@@ -366,10 +382,11 @@ pub(super) fn run(paths: &RunPaths, generation: Uuid) -> Result<(), CliError> {
         // transport-loss fact is distinct from a reaped child's status.
         let cancelled = locked(paths, |paths, w, s| {
             current(&s, &epoch, &claim)?;
-            if !s.lost && !s.cancelled {
+            let finishing = s.finishing();
+            if !s.lost && !s.cancelled && !s.auth_required && !finishing {
                 s.control(paths, w, Fact::TransportLost)?;
             }
-            Ok(s.cancelled)
+            Ok(s.cancelled || finishing)
         })
         .unwrap_or(false);
         if cancelled {
@@ -451,7 +468,16 @@ pub(super) fn held_exec(paths: &RunPaths, generation: Uuid) -> Result<(), CliErr
             a.epoch.attempt,
         ))
     })?;
-    super::direct::verify_structured(&paths.root, paths.run_id.as_str(), attempt, &checkout)?;
+    // A resumed resident is still the original registered checkout. Verify
+    // against its preparation, not the current attempt's generation.
+    let prepared = if pi::released(&candidate) { 0 } else { attempt };
+    super::direct::verify_structured(
+        &paths.root,
+        paths.run_id.as_str(),
+        prepared,
+        &checkout,
+        attempt == 0 || !pi::released(&candidate),
+    )?;
     let path = Path::new(&candidate.executable);
     let verify_executable = || {
         if path.canonicalize().map_err(error)? != path
@@ -466,7 +492,7 @@ pub(super) fn held_exec(paths: &RunPaths, generation: Uuid) -> Result<(), CliErr
     cmd.current_dir(&checkout)
         .env_clear()
         .env("PATH", "/usr/bin:/bin");
-    if pi::qualified(&candidate) {
+    if pi::qualified(&candidate) || pi::released(&candidate) {
         // This is the single-threaded held-exec shim, not the owner process.
         unsafe { libc::umask(0o077) };
         let expected = pi::verify_session(paths, &checkout)?;
@@ -480,7 +506,24 @@ pub(super) fn held_exec(paths: &RunPaths, generation: Uuid) -> Result<(), CliErr
         pi::check_version(probe)?;
         verify_executable()?;
         cmd.env("HOME", &paths.root);
-        pi::configure(&mut cmd, paths, &expected);
+        if pi::released(&candidate) {
+            pi::verify_release(&candidate)?;
+            let root = super::outbox::root(paths);
+            let bin = crate::run::spawn::bound_cli_dir(
+                root,
+                &crate::self_exec::executable().map_err(error)?,
+            )?;
+            let path =
+                std::env::join_paths([bin.as_path(), Path::new("/usr/bin"), Path::new("/bin")])
+                    .map_err(error)?;
+            cmd.env("PATH", path)
+                .env("TASKFLEET_HOME", crate::home::logical_root()?)
+                .env(
+                    "TASKFLEET_STRUCTURED_WORKER",
+                    format!("{}:{generation}", paths.run_id),
+                );
+        }
+        pi::configure(&mut cmd, paths, &expected, &candidate);
     } else if codex::qualified(&candidate) {
         unsafe { libc::umask(0o077) };
         let mut probe = Command::new(path);
@@ -523,7 +566,7 @@ struct Pipes {
     stderr: ChildStderr,
     frame: duplex::Frames,
     stderr_tail: duplex::StderrTail,
-    pi_session: Option<AttemptSession>,
+    pi_session: Option<(AttemptSession, String, bool)>,
     codex: bool,
     claude: bool,
 }
@@ -584,10 +627,12 @@ impl Pipes {
         let mut closing_since = None;
         let mut last_progress = Instant::now();
         let mut writer = duplex::Writer::default();
-        let mut native = if let Some(session) = self.pi_session.take() {
-            Some(Native::Pi(Box::new(pi::Adapter::start(
+        let mut native = if let Some((session, model, require_available)) = self.pi_session.take() {
+            Some(Native::Pi(Box::new(pi::Adapter::start_with_model(
                 session,
                 &mut writer,
+                model,
+                require_available,
             )?)))
         } else if self.codex {
             Some(Native::Codex(Box::new(codex::Adapter::start(
@@ -607,12 +652,18 @@ impl Pipes {
         };
         let mut history = None;
         let mut next_maintenance = Instant::now();
+        let mut reported_at = None;
         let result = (|| loop {
             let s = snapshot()?;
             if s.cancelled {
                 return Err(error("cancelled"));
             }
             let a = s.attempt()?;
+            if s.finishing()
+                && reported_at.get_or_insert_with(Instant::now).elapsed() >= Duration::from_secs(1)
+            {
+                return Err(error("worker reported"));
+            }
             if s.v2() && Instant::now() >= next_maintenance {
                 let _ = super::maintain_outbox(paths);
                 next_maintenance = Instant::now() + Duration::from_secs(1);
@@ -789,7 +840,11 @@ impl Pipes {
                     if let Some(Native::Pi(pi)) = native.as_mut() {
                         Self::publish_pi(paths, w, &s, pi, false)?;
                     }
-                    Self::next_write(paths, w, &s, &mut writer, native.as_mut())
+                    if s.finishing() {
+                        Ok(())
+                    } else {
+                        Self::next_write(paths, w, &s, &mut writer, native.as_mut())
+                    }
                 });
                 progress?;
                 let was_writing = writer.writing();
@@ -822,7 +877,7 @@ impl Pipes {
                     history.close(paths, w, true)
                 });
             }
-            if !writer.writing() && snapshot().is_ok_and(|s| s.cancelled) {
+            if !writer.writing() && snapshot().is_ok_and(|s| s.cancelled || s.finishing()) {
                 match native.as_mut() {
                     Some(Native::Pi(pi)) if pi.can_abort() => self.abort_pi(),
                     Some(Native::Codex(codex)) => {
@@ -1019,6 +1074,15 @@ impl Pipes {
         }
         match pi.receive(&record, writer, s.ledger.began(&a.epoch))? {
             pi::Incoming::None => (),
+            pi::Incoming::SignInRequired => {
+                append(
+                    paths,
+                    w,
+                    "node.structured_auth_required",
+                    json!({"generation":a.epoch.generation}),
+                )?;
+                return Err(error("native Pi model requires sign-in or configuration"));
+            }
             pi::Incoming::Bound(session) => {
                 if session != pi::verify_session(paths, checkout)? {
                     return Err(error("Pi session changed during readiness"));

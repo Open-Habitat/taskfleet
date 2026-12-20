@@ -104,12 +104,31 @@ pub fn run(args: Args<'_>) -> Result<(), CliError> {
     let node_id = parse_node_id(&args.node_id)?;
     let root = crate::home::root_dir()?;
     let paths = run_paths_from_cli_arg(&root, &args.run_id)?;
+    #[cfg(target_os = "linux")]
+    let _operation = if read_manifest_opt(&paths)
+        .map_err(from_core)?
+        .is_some_and(|m| !m.transport.is_terminal())
+    {
+        Some(crate::run::resident::ResidentLock::acquire(
+            &paths,
+            std::time::Duration::from_secs(30),
+        )?)
+    } else {
+        None
+    };
     let guard = RunLock::acquire_existing(&paths.lock()).map_err(from_core)?;
     let manifest = read_manifest_opt(&paths)
         .map_err(from_core)?
         .ok_or_else(|| {
             CliError::user("run_not_found", format!("run {} not found", paths.run_id))
         })?;
+    #[cfg(target_os = "linux")]
+    if !manifest.transport.is_terminal() {
+        crate::run::structured_owner::worker_active(&paths, &node_id)?;
+    } else {
+        crate::run::require_terminal_transport(&manifest)?;
+    }
+    #[cfg(not(target_os = "linux"))]
     crate::run::require_terminal_transport(&manifest)?;
     let policy = manifest.resident.clone().ok_or_else(|| {
         CliError::user(
@@ -163,7 +182,7 @@ pub fn run(args: Args<'_>) -> Result<(), CliError> {
     }
     drop(guard);
     let mut warnings = args.warnings.to_vec();
-    if !args.dry_run {
+    if !args.dry_run && manifest.transport.is_terminal() {
         // The told fact is the event above. The marker only lets the bundled
         // Pi adapter end the process at its next settled boundary; without it
         // a Pi worker stays up and the parent's next message waits for it.

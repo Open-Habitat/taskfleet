@@ -232,6 +232,48 @@ pub(super) fn stage(
     Ok(())
 }
 
+/// Resolve a message operation before deciding whether it belongs to a live
+/// turn or to the next resident round. The key cannot cross that boundary twice.
+pub(super) fn replay_message(
+    paths: &RunPaths,
+    state: &State,
+    key: &str,
+    follow_up: bool,
+    bytes: &[u8],
+) -> Result<Option<Receipt>, CliError> {
+    let secret = read_key(&dir(paths, false, false)?)?;
+    let a = state.attempt()?;
+    let r = request(&secret, &a.epoch, ("client", key), Target::Message, bytes)?;
+    let Some(prior) = state.ledger.lookup(&r.key) else {
+        return Ok(None);
+    };
+    let compatible = if follow_up {
+        prior.target == Target::FollowUp
+    } else {
+        matches!(prior.target, Target::Initial | Target::Message)
+    };
+    if !compatible || body_digest(&secret, prior.target, bytes)? != prior.digest {
+        return Err(CliError::user(
+            "delivery_key_conflict",
+            "delivery key already binds different input",
+        ));
+    }
+    sync_journal(paths)?;
+    Ok(Some(prior.clone()))
+}
+
+pub(super) fn build_next(
+    paths: &RunPaths,
+    epoch: &AttemptEpoch,
+    caller: (&str, &str),
+    body: &[u8],
+) -> Result<Request, CliError> {
+    let fd = dir(paths, false, false)?;
+    let r = request(&read_key(&fd)?, epoch, caller, Target::Initial, body)?;
+    write_private(&fd, &body_name(r.id), body, true)?;
+    Ok(r)
+}
+
 pub(super) fn queue(
     paths: &RunPaths,
     w: &LockedRun<'_>,
@@ -478,7 +520,10 @@ pub(super) fn maintain(paths: &RunPaths, w: &LockedRun<'_>, s: &State) -> Result
     let mut closed_here = BTreeSet::new();
     for r in s.ledger.receipts.values() {
         let fenced = r.epoch == a.epoch && s.fenced();
-        if fenced && r.phase == Phase::Unsent {
+        if fenced
+            && r.phase == Phase::Unsent
+            && !(r.target == Target::Initial && super::worker::retryable(paths, s))
+        {
             s.delivery(paths, w, Fact::Withdraw { id: r.id })?;
             closed_here.insert(r.id);
             continue;

@@ -360,6 +360,17 @@ pub fn run(mut args: Args<'_>) -> Result<(), CliError> {
         args.harness.as_deref(),
         args.source_repo.as_deref(),
     )?;
+    let structured = !resolution.structured.is_empty();
+    if structured
+        && (!args.kind.is_autonomous_single_node_worker()
+            || args.tmux_session.is_some()
+            || args.layout.is_some()
+            || args.worker_launch == Some(crate::config::WorkerLaunch::Workmux)
+            || args.pi_trust_default == Some(taskfleet_core::schema::PiTrustDefault::Approve)
+            || model_fallback.is_some())
+    {
+        return Err(CliError::user("structured_placement_unsupported", "structured Pi requires an autonomous single worker, no tmux placement, no blanket trust and its own pinned model"));
+    }
     let harness = &resolution.harness;
     // Native launch always has an exact candidate, including the built-in
     // no-profile compatibility path. Record it so retries never re-resolve from
@@ -398,8 +409,9 @@ pub fn run(mut args: Args<'_>) -> Result<(), CliError> {
     // opt-in user config. Explicit interactive runs keep their current tmux
     // session unless the caller names one; compatibility defaults are unchanged.
     let tmux_config = crate::config::Config::load()?.tmux;
-    let direct = args.worker_launch.unwrap_or(tmux_config.worker_launch)
-        == crate::config::WorkerLaunch::Direct;
+    let direct = !structured
+        && args.worker_launch.unwrap_or(tmux_config.worker_launch)
+            == crate::config::WorkerLaunch::Direct;
     let direct_launch = direct.then_some(taskfleet_core::schema::DirectLaunch {
         no_hooks: args.no_hooks,
     });
@@ -409,13 +421,18 @@ pub fn run(mut args: Args<'_>) -> Result<(), CliError> {
             "--layout requires --worker-launch workmux",
         ));
     }
-    let parent_session = resolve_parent_session(
-        args.headless,
-        args.tmux_session.as_deref(),
-        lifecycle,
-        tmux_config.default_session.as_deref(),
-    )?;
-    let uses_persistent_autonomous_session = lifecycle == Lifecycle::Autonomous
+    let parent_session = if structured {
+        None
+    } else {
+        resolve_parent_session(
+            args.headless,
+            args.tmux_session.as_deref(),
+            lifecycle,
+            tmux_config.default_session.as_deref(),
+        )?
+    };
+    let uses_persistent_autonomous_session = !structured
+        && lifecycle == Lifecycle::Autonomous
         && (args.tmux_session.is_some() || !args.headless)
         && parent_session.as_deref() == tmux_config.default_session.as_deref();
     let tmux_retention = if uses_persistent_autonomous_session {
@@ -454,7 +471,13 @@ pub fn run(mut args: Args<'_>) -> Result<(), CliError> {
         )?)
     };
 
-    if direct
+    if structured && skip_materialize {
+        return Err(CliError::user(
+            "structured_placement_unsupported",
+            "structured Pi requires direct checkout preparation",
+        ));
+    }
+    if (direct || structured)
         && prompt_source
             .as_deref()
             .is_some_and(|prompt| prompt.contains('\0'))
@@ -469,11 +492,12 @@ pub fn run(mut args: Args<'_>) -> Result<(), CliError> {
     // not in the caller's server. Record it as managed so both cleanup and
     // retries retain the exact placement even if the caller's server exits.
     #[cfg(target_os = "linux")]
-    let parent_session = if !skip_materialize && !args.dry_run && parent_session.is_none() {
-        Some(spawn::current_tmux_session_name()?)
-    } else {
-        parent_session
-    };
+    let parent_session =
+        if !structured && !skip_materialize && !args.dry_run && parent_session.is_none() {
+            Some(spawn::current_tmux_session_name()?)
+        } else {
+            parent_session
+        };
 
     if is_child && args.dry_run {
         return Err(CliError::user(
@@ -515,6 +539,10 @@ pub fn run(mut args: Args<'_>) -> Result<(), CliError> {
         }
     }
     let created_by_session = crate::home::creator_session()?;
+    if structured && !args.dry_run {
+        #[cfg(target_os = "linux")]
+        super::structured_owner::preflight_worker(&root)?;
+    }
 
     let run_id = new_run_id();
     // Validate the freshly generated id (infallible in practice) so run_dir
@@ -849,6 +877,12 @@ pub fn run(mut args: Args<'_>) -> Result<(), CliError> {
     } else {
         super::model_resolver::for_create(&root, parent_run_id_typed.as_ref())?
     };
+    if structured && resolver.is_some() {
+        return Err(CliError::user(
+            "structured_model_resolver_unsupported",
+            "structured Pi uses the pinned native profile model, not an external resolver",
+        ));
+    }
     let staging_dir = taskfleet_core::run_dir(&staging_root, &run_id_typed);
     std::fs::create_dir_all(&staging_dir).map_err(|e| {
         CliError::system(
@@ -873,6 +907,7 @@ pub fn run(mut args: Args<'_>) -> Result<(), CliError> {
     // Add the exact run context and issue-filing boundary to every worker.
     // Harnesses that need translation (currently pi research) receive that note
     // in the same generated preamble.
+    let mut private_prompt = None;
     let prompt_path = match prompt_source {
         Some(src) => {
             let decider = if args.no_parent {
@@ -893,7 +928,20 @@ pub fn run(mut args: Args<'_>) -> Result<(), CliError> {
                     &run_id,
                 );
             }
-            Some(write_worker_prompt(&staging_dir, &src, &preamble)?)
+            if structured {
+                let prompt = format!("{preamble}\n\n{src}");
+                #[cfg(target_os = "linux")]
+                if prompt.len() > taskfleet_core::structured::delivery::MAX_BODY {
+                    return Err(CliError::user(
+                        "structured_input_too_large",
+                        "worker brief and generated preamble exceed the structured input limit",
+                    ));
+                }
+                private_prompt = Some(prompt);
+                None
+            } else {
+                Some(write_worker_prompt(&staging_dir, &src, &preamble)?)
+            }
         }
         None => None,
     };
@@ -919,7 +967,7 @@ pub fn run(mut args: Args<'_>) -> Result<(), CliError> {
             .and_then(|path| path.canonicalize().ok().or(Some(path)))
             .and_then(|path| path.to_str().map(str::to_owned))
     });
-    if let Some(mode) = direct_launch {
+    if direct || structured {
         if let Some(repo) = materialization_repo.as_mut() {
             let canonical = Path::new(&repo).canonicalize().map_err(|e| {
                 CliError::user("invalid_source_repo", format!("resolve {repo}: {e}"))
@@ -928,7 +976,12 @@ pub fn run(mut args: Args<'_>) -> Result<(), CliError> {
                 CliError::user("invalid_source_repo", "source repository path is not UTF-8")
             })?;
         }
+    }
+    if let Some(mode) = direct_launch {
         data.insert("direct_launch".into(), json!(mode));
+    }
+    if structured {
+        data.insert("transport".into(), json!("structured"));
     }
     if let Some(v) = materialization_repo.as_deref() {
         data.insert("source_repo".into(), Value::String(v.into()));
@@ -985,8 +1038,10 @@ pub fn run(mut args: Args<'_>) -> Result<(), CliError> {
         data.insert("pi_trust_default".into(), json!(value));
         data.insert("pi_trust_agent_dir".into(), json!(pi_trust_agent_dir));
     }
-    if let Some(v) = args.task.as_deref() {
-        data.insert("task".into(), Value::String(v.into()));
+    if !structured {
+        if let Some(v) = args.task.as_deref() {
+            data.insert("task".into(), Value::String(v.into()));
+        }
     }
     if let Some(creator) = created_by_run_id.as_ref() {
         data.insert(
@@ -1102,6 +1157,75 @@ pub fn run(mut args: Args<'_>) -> Result<(), CliError> {
         });
     }
 
+    if let Some(prompt) = private_prompt {
+        #[cfg(not(target_os = "linux"))]
+        unreachable!(
+            "non-Linux profile selection rejects structured transport: {} bytes",
+            prompt.len()
+        );
+        #[cfg(target_os = "linux")]
+        {
+            let repo = materialization_repo
+                .as_deref()
+                .map(Path::new)
+                .ok_or_else(|| {
+                    CliError::user(
+                        "invalid_source_repo",
+                        "structured Pi requires a canonical source repo",
+                    )
+                })?;
+            let branch = derive_branch_name(args.kind, &run_id_typed, &title);
+            let candidate = resolution
+                .structured
+                .into_iter()
+                .find(|c| c.candidate_index == recorded_selection.selected.candidate_index)
+                .expect("selected structured candidate was qualified");
+            if let Some(reservation) = reservation.as_mut() {
+                // From here a failed preparation can have run a Git hook.
+                reservation.disarm();
+            }
+            let (branch, worktree_path) = super::structured_owner::prepare_worker(
+                &paths,
+                repo,
+                args.source_branch.as_deref(),
+                &branch,
+                candidate,
+                args.no_hooks,
+                args.kind,
+                prompt.as_bytes(),
+            )
+            .map_err(|error| {
+                error.with_details(
+                    json!({"run_id":run_id,"staging_dir":staging_dir,"retry_safe":false}),
+                )
+            })?;
+            publish_staging_run(&staging_dir, &child_dir)?;
+            emit_child_spawned()?;
+            let paths = taskfleet_core::RunPaths::from_validated(&child_dir, run_id_typed)
+                .map_err(from_core)?;
+            let supervisor_pid = match supervisor_spawn::spawn_for_run(&paths, &run_id) {
+                Ok(supervisor_spawn::SupervisorSpawn::Confirmed { pid }) => Some(pid),
+                _ => None,
+            };
+            if args.spec.format == OutputFormat::Text {
+                println!("run-id: {run_id}\nbranch: {branch}\npath:   {worktree_path}\ntransport: structured (no terminal attachment)");
+                if supervisor_pid.is_none() {
+                    println!("supervisor not confirmed: taskfleet run reattach {run_id}");
+                }
+                return Ok(());
+            }
+            return output::emit_envelope(
+                &json!({"run_id":run_id,"node_id":"n-0001","dir":child_dir,
+                    "kind":kind_kebab(args.kind),"lifecycle":"autonomous","transport":"structured",
+                    "selection":recorded_selection,"branch":branch,"worktree_path":worktree_path,
+                    "supervisor": supervisor_pid,"parent_run_id":parent_run_id,"parent_node_id":parent_node_id,
+                    "attach":super::attach::read(&paths)?,
+                }),
+                args.spec,
+                args.warnings,
+            );
+        }
+    }
     let prompt_path = prompt_path.expect("non-skip path resolves prompt source");
     let build_launcher = |selection: &taskfleet_core::AgentSelection, route| {
         spawn::write_agent_launcher_with(

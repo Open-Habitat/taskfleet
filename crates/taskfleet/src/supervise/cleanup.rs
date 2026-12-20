@@ -1116,6 +1116,20 @@ pub(crate) fn remove_landed_resident_worktree(
     {
         return Err(reason);
     }
+    if let Some(attempt) = n.structured_attempt.as_deref() {
+        if !attempt.contained
+            || attempt.candidate.trust_policy != taskfleet_core::structured::PI_WORKER_TRUST
+        {
+            return Err("structured worker containment is not verified");
+        }
+        // Neither the native history nor a tmux pane lives in this checkout.
+        // Never use force on a structured checkout, even with a merge report.
+        return if remove_worktree(repo, worktree_path, git, false) {
+            Ok(())
+        } else {
+            Err("structured worktree not cleanly removable (dirty/locked)")
+        };
+    }
     // The display goes away with dormancy; keep its history for the terminal
     // evidence a later cancel or merge captures.
     crate::supervise::evidence::save_dormant_pane(paths, n, tmux)

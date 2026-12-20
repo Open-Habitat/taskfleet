@@ -1,6 +1,5 @@
-//! Pi 1.10 RPC dialect. The fixture admission is deliberately not a support
-//! matrix: a disposable caller can supply a scripted peer, but no profile can
-//! launch a real Pi installation until the release qualification step.
+//! Pinned Pi RPC dialect. Scripted peers and production packages have
+//! separate qualification policies; fixture injection grants no production authority.
 
 use std::collections::BTreeSet;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -21,6 +20,141 @@ use crate::error::CliError;
 const VERSION: &str = "1.10.0";
 const POLICY: &str = "fixture-only-no-project-config";
 const MODEL: &str = "fixture/model";
+const RELEASE: &str = taskfleet_core::structured::PI_WORKER_TRUST;
+
+// Standalone executable from the Pi v1.10.0 Linux x64 release archive.
+// This is an executable pin, not a version check or a PATH lookup.
+#[cfg(target_arch = "x86_64")]
+const RELEASE_DIGEST: &str = "751cbf0ae60a3783a90c9490798cfdd79fa2e49fda1125ea8a87658af6a1b4f2";
+#[cfg(not(target_arch = "x86_64"))]
+const RELEASE_DIGEST: &str = "";
+
+pub(super) fn released(c: &AttemptCandidate) -> bool {
+    c.harness == "pi"
+        && c.version == VERSION
+        && c.adapter_revision == PI_RPC
+        && c.trust_policy == RELEASE
+        && c.executable_digest == RELEASE_DIGEST
+        && !RELEASE_DIGEST.is_empty()
+        && matches!(c.settings_sources.len(), 1 | 3)
+        && std::path::Path::new(&c.settings_sources[0]).is_absolute()
+        && (c.settings_sources.len() == 1
+            || (std::path::Path::new(&c.settings_sources[1]).is_absolute()
+                && valid_digest(&c.settings_sources[2])))
+        && c.capabilities
+            .iter()
+            .map(String::as_str)
+            .eq(CAPS.iter().copied())
+        && parse_model(&c.model).is_some()
+}
+
+fn parse_model(value: &str) -> Option<(&str, &str)> {
+    let (provider, model) = value.split_once('/')?;
+    [provider, model]
+        .into_iter()
+        .all(|s| {
+            !s.is_empty()
+                && s.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+        })
+        .then_some((provider, model))
+}
+
+fn valid_digest(text: &str) -> bool {
+    text.len() == 64
+        && text
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+pub(crate) fn qualify_pi(
+    index: usize,
+    profile: &crate::config::AgentCandidate,
+) -> Result<AttemptCandidate, CliError> {
+    let reject = |why: &str| {
+        CliError::user(
+            "structured_candidate_unqualified",
+            format!("structured candidate {index}: {why}"),
+        )
+    };
+    let [exe, agent_flag, agent_dir, model_flag, model, remaining @ ..] =
+        profile.command.as_slice()
+    else {
+        return Err(reject("require argv [absolute Pi, --agent-dir, private native agent directory, --model, provider/model]"));
+    };
+    if profile.harness != "pi"
+        || profile.telemetry.as_deref() != Some("worker-v1")
+        || agent_flag != "--agent-dir"
+        || model_flag != "--model"
+        || parse_model(model).is_none()
+    {
+        return Err(reject(
+            "require Pi, worker-v1, a native agent directory and an explicit provider/model",
+        ));
+    }
+    let mut c = candidate(exe, RELEASE_DIGEST.into());
+    c.candidate_index = u8::try_from(index).map_err(error)?;
+    c.trust_policy = RELEASE.into();
+    c.settings_sources = vec![agent_dir.clone()];
+    match remaining {
+        [] => (),
+        [flag, path, digest_flag, digest]
+            if flag == "--extension" && digest_flag == "--extension-sha256" =>
+        {
+            c.settings_sources.extend([path.clone(), digest.clone()]);
+        }
+        _ => {
+            return Err(reject(
+                "extra arguments are forbidden except one explicitly pinned extension",
+            ))
+        }
+    }
+    c.model.clone_from(model);
+    if !released(&c) {
+        return Err(reject(
+            "this executable tuple is not supported on this platform",
+        ));
+    }
+    verify_release(&c).map_err(|_| reject("cannot verify the pinned standalone Pi executable or the private native agent directory"))?;
+    Ok(c)
+}
+
+pub(super) fn verify_release(c: &AttemptCandidate) -> Result<(), CliError> {
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::Path;
+    let path = Path::new(&c.executable);
+    let dir = Path::new(&c.settings_sources[0]);
+    writer_fence::open_directory(dir, 1, false).map_err(error)?;
+    if !path.is_absolute()
+        || path.canonicalize().map_err(error)? != path
+        || !path
+            .metadata()
+            .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+        || super::digest(&mut std::fs::File::open(path).map_err(error)?)? != c.executable_digest
+    {
+        return Err(error("Pi executable differs from its reviewed pin"));
+    }
+    if let [_, extension, pin] = c.settings_sources.as_slice() {
+        let ext = Path::new(extension);
+        let parent = ext
+            .parent()
+            .ok_or_else(|| error("no extension parent directory"))?;
+        let fd = writer_fence::open_directory(parent, 1, false).map_err(error)?;
+        let name = ext
+            .file_name()
+            .and_then(|n| n.to_str())
+            .ok_or_else(|| error("invalid extension filename"))?;
+        if ext.extension().and_then(|e| e.to_str()) != Some("ts") {
+            return Err(error("expected one pinned .ts extension file"));
+        }
+        let mut file = writer_fence::open_at(&fd, name, libc::O_RDONLY | libc::O_NONBLOCK, 0)?;
+        ensure_private_file(&file)?;
+        if super::digest(&mut file)? != *pin {
+            return Err(error("Pi extension differs from its recorded pin"));
+        }
+    }
+    Ok(())
+}
 use crate::run::transcripts::STRUCTURED_PI_FILE as SESSION;
 const CONFIG: &str = "pi-rpc-config";
 const CAPS: &[&str] = &["correlated-delivery", "typed-dialog", "worker-v1"];
@@ -107,25 +241,38 @@ pub(super) fn verify_session(paths: &RunPaths, checkout: &str) -> Result<Attempt
     })
 }
 
-pub(super) fn configure(cmd: &mut Command, paths: &RunPaths, expected: &AttemptSession) {
+pub(super) fn configure(
+    cmd: &mut Command,
+    paths: &RunPaths,
+    expected: &AttemptSession,
+    c: &AttemptCandidate,
+) {
+    let (provider, model) = parse_model(&c.model).expect("qualified Pi model");
     cmd.args([
         "--mode",
         "rpc",
         "--session",
         &expected.resume_handle,
         "--provider",
-        "fixture",
+        provider,
         "--model",
-        "model",
+        model,
         "--no-approve",
         "--no-extensions",
-        "--no-context-files",
+        "--no-mcp",
         "--no-prompt-templates",
         "--no-skills",
         "--no-themes",
     ])
-    .arg("--agent-dir")
-    .arg(paths.root.join(CONFIG));
+    .arg("--agent-dir");
+    if released(c) {
+        cmd.arg(&c.settings_sources[0]);
+        if let [_, extension, _] = c.settings_sources.as_slice() {
+            cmd.args(["--extension", extension]);
+        }
+    } else {
+        cmd.arg(paths.root.join(CONFIG)).arg("--no-context-files");
+    }
 }
 
 pub(super) fn check_version(cmd: Command) -> Result<(), CliError> {
@@ -177,6 +324,7 @@ pub(super) fn decode(bytes: &[u8]) -> Result<Value, CliError> {
 pub(super) enum Incoming {
     None,
     Bound(AttemptSession),
+    SignInRequired,
     Ack {
         id: Uuid,
         accepted: bool,
@@ -192,7 +340,10 @@ pub(super) enum Incoming {
 #[allow(clippy::struct_excessive_bools)]
 pub(super) struct Adapter {
     expected: AttemptSession,
+    model: String,
     startup: Uuid,
+    require_available_model: bool,
+    model_probe: Option<Uuid>,
     bound: bool,
     command: Option<(Uuid, &'static str)>,
     run: RunActivity,
@@ -235,9 +386,19 @@ impl RunActivity {
 }
 
 impl Adapter {
+    #[cfg(test)]
     pub(super) fn start(
         expected: AttemptSession,
         writer: &mut duplex::Writer,
+    ) -> Result<Self, CliError> {
+        Self::start_with_model(expected, writer, MODEL.into(), false)
+    }
+
+    pub(super) fn start_with_model(
+        expected: AttemptSession,
+        writer: &mut duplex::Writer,
+        model: String,
+        require_available_model: bool,
     ) -> Result<Self, CliError> {
         let startup = Uuid::new_v4();
         writer.install(
@@ -248,7 +409,10 @@ impl Adapter {
         );
         Ok(Self {
             expected,
+            model,
             startup,
+            require_available_model,
+            model_probe: None,
             bound: false,
             command: None,
             run: RunActivity::Idle,
@@ -348,19 +512,51 @@ impl Adapter {
             let accepted = boolean(&record["success"])?;
             if !self.bound {
                 let state = &record["data"];
+                let (provider, model) = parse_model(&self.model).expect("qualified Pi model");
+                if let Some(probe) = self.model_probe {
+                    if id != probe
+                        || command != "get_available_models"
+                        || !accepted
+                        || writer.ack(id, Instant::now()) != Some(id)
+                    {
+                        return Err(error("Pi model availability handshake failed"));
+                    }
+                    let models = state["models"]
+                        .as_array()
+                        .ok_or_else(|| error("invalid model availability response"))?;
+                    if !models
+                        .iter()
+                        .any(|m| m["provider"] == provider && m["id"] == model)
+                    {
+                        return Ok(Incoming::SignInRequired);
+                    }
+                    self.bound = true;
+                    return Ok(Incoming::Bound(self.expected.clone()));
+                }
                 if id != self.startup
                     || command != "get_state"
                     || !accepted
                     || writer.ack(id, Instant::now()) != Some(id)
                     || state["sessionFile"] != self.expected.resume_handle
                     || state["sessionId"] != self.expected.session_id
-                    || state["model"]["provider"] != "fixture"
-                    || state["model"]["id"] != "model"
+                    || state["model"]["provider"] != provider
+                    || state["model"]["id"] != model
                     || boolean(&state["isStreaming"])?
                     || boolean(&state["isCompacting"])?
                     || state["pendingMessageCount"].as_u64() != Some(0)
                 {
                     return Err(error("Pi startup identity, model, or idle state mismatch"));
+                }
+                if self.require_available_model {
+                    let id = Uuid::new_v4();
+                    self.model_probe = Some(id);
+                    writer.install(
+                        id,
+                        id,
+                        frame(&json!({"type":"get_available_models","id":id}))?,
+                        Instant::now(),
+                    );
+                    return Ok(Incoming::None);
                 }
                 self.bound = true;
                 return Ok(Incoming::Bound(self.expected.clone()));

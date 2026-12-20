@@ -422,16 +422,28 @@ pub(crate) fn recover_run(paths: &RunPaths, git: &str) {
 /// under the exclusive lock after re-verifying the transaction is unchanged.
 pub(crate) fn recover_node(paths: &RunPaths, node_id: &NodeId, git: &str) -> Recovery {
     let owner = RunLock::with_shared_lock(&paths.lock(), || {
-        Ok(read_manifest_opt(paths)?
-            .filter(|m| m.transport.is_terminal())
-            .map(|m| m.agent_owner))
+        let Some(m) = read_manifest_opt(paths)? else {
+            return Ok(None);
+        };
+        let structured = !m.transport.is_terminal();
+        if structured
+            && (m.kind == taskfleet_core::Kind::Conversation
+                || !read_node_opt(paths, node_id)?
+                    .and_then(|n| n.structured_attempt)
+                    .is_some_and(|a| {
+                        a.candidate.adapter_revision == taskfleet_core::structured::delivery::PI_RPC
+                            && a.candidate.trust_policy
+                                == taskfleet_core::structured::PI_WORKER_TRUST
+                    }))
+        {
+            return Ok(None);
+        }
+        Ok(Some((m.agent_owner, structured)))
     });
-    let caller = match owner {
-        Ok(Some(taskfleet_core::AgentOwner::Caller)) => true,
-        Ok(Some(taskfleet_core::AgentOwner::Taskfleet)) => false,
-        _ => return Recovery::CannotVerify,
+    let Ok(Some((owner, structured))) = owner else {
+        return Recovery::CannotVerify;
     };
-    if caller {
+    if owner == taskfleet_core::AgentOwner::Caller {
         return recover_caller_node(paths, node_id, git);
     }
     // 1. Read the transaction + the repo to probe, under the shared lock.
@@ -479,6 +491,13 @@ pub(crate) fn recover_node(paths: &RunPaths, node_id: &NodeId, git: &str) -> Rec
         worktree_path.as_deref(),
         git,
     );
+
+    // New structured writers always record the exact post-rebase tip. Unlike
+    // old terminal records, a patch-equivalent ref move alone never justifies
+    // recovering one of their merges.
+    if structured && matches!(verdict, Verdict::Complete) && integrated_oid.is_none() {
+        return Recovery::CannotVerify;
+    }
 
     // 4. Append the resolving event under the exclusive lock, re-verifying the
     //    transaction is still the exact one we classified (a concurrent retry may

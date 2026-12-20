@@ -29,14 +29,21 @@ const DEPS: &[(&str, &str)] = &[
 ];
 
 pub fn check(_ctx: &Ctx) -> Vec<CheckResult> {
-    let direct = crate::config::Config::load()
-        .is_ok_and(|config| config.tmux.worker_launch == crate::config::WorkerLaunch::Direct);
+    let config = crate::config::Config::load().ok();
+    let direct = config
+        .as_ref()
+        .is_some_and(|c| c.tmux.worker_launch == crate::config::WorkerLaunch::Direct);
+    let structured = config
+        .as_ref()
+        .is_some_and(|c| c.profiles.values().any(|p| !p.transport.is_terminal()));
     DEPS.iter()
         .filter(|(bin, _)| !direct || *bin != "workmux")
         .map(|(bin, hint)| {
             let id = format!("dep.{bin}");
             match find_on_path(bin) {
                 Some(path) => CheckResult::ok(id, format!("{bin} on PATH at {}", path.display())),
+                None if structured && matches!(*bin, "tmux" | "workmux") => CheckResult::warn(id,
+                    format!("{bin} not found on PATH; structured Pi does not use it, but terminal workers may require it"), *hint),
                 None => CheckResult::fail(id, format!("{bin} not found on PATH"), *hint),
             }
         })

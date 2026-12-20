@@ -3145,7 +3145,7 @@ const DEATH_GRACE: Duration = Duration::from_secs(5);
 const DEATH_GRACE_ENV: &str = "TASKFLEET_DEATH_GRACE_SECS";
 
 /// The effective post-death grace, honoring [`DEATH_GRACE_ENV`].
-fn death_grace() -> Duration {
+pub(crate) fn death_grace() -> Duration {
     match std::env::var(DEATH_GRACE_ENV) {
         Ok(v) => v
             .trim()

@@ -77,10 +77,12 @@ pub fn run(
     // A resident (ADR 0003) is cancelled outside any in-flight resume, land,
     // or idle expiry, so no worker is started after the run settles.
     let _resident_lock = match read_manifest_opt(&paths) {
-        Ok(Some(m)) if m.resident.is_some() => Some(crate::run::resident::ResidentLock::acquire(
-            &paths,
-            std::time::Duration::from_secs(150),
-        )?),
+        Ok(Some(m)) if m.resident.is_some() || !m.transport.is_terminal() => {
+            Some(crate::run::resident::ResidentLock::acquire(
+                &paths,
+                std::time::Duration::from_secs(150),
+            )?)
+        }
         _ => None,
     };
     match read_manifest_opt(&paths).map_err(from_core)? {
@@ -105,6 +107,27 @@ pub fn run(
                     "invalid_settlement_key",
                     "--settlement-key is only for caller-owned runs",
                 ));
+            }
+            #[cfg(target_os = "linux")]
+            if !m.transport.is_terminal() {
+                let nid = node_id.unwrap_or_else(|| parse_node_id("n-0001").expect("default node"));
+                let settled = crate::run::structured_owner::worker_cancel(&paths, &nid, note)?;
+                if spec.format == OutputFormat::Text {
+                    println!(
+                        "run {run_id}: {}; worktree preserved",
+                        if settled {
+                            "cancelled"
+                        } else {
+                            "cancellation recorded; waiting for verified shutdown"
+                        }
+                    );
+                    return Ok(());
+                }
+                return output::emit_envelope(
+                    &json!({"run_id":run_id,"node_id":nid,"cancelled":settled,"cancellation_requested":true,"preserved_work":true}),
+                    spec,
+                    warnings,
+                );
             }
             crate::run::require_writer_fence(&m)?;
         }

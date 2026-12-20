@@ -261,6 +261,21 @@ fn real_directory(path: &Path) -> Result<(), CliError> {
 }
 
 fn verify(plan: &Plan) -> Result<(), CliError> {
+    verify_registration(plan)?;
+    if git(
+        Path::new(&plan.checkout),
+        &["rev-parse", "--verify", "HEAD"],
+    )? != plan.base
+    {
+        return Err(CliError::system(
+            "direct_checkout_unverified",
+            "checkout HEAD differs from the recorded base",
+        ));
+    }
+    Ok(())
+}
+
+fn verify_registration(plan: &Plan) -> Result<(), CliError> {
     let expected = format!("refs/heads/{}", plan.branch);
     let checkout = Path::new(&plan.checkout);
     if checkout.canonicalize().ok().as_deref() != Some(checkout)
@@ -271,7 +286,6 @@ fn verify(plan: &Plan) -> Result<(), CliError> {
                     .any(|r| r.path == plan.checkout && r.branch.as_deref() == Some(&plan.branch))
             })
         || git(checkout, &["symbolic-ref", "HEAD"])? != expected
-        || git(checkout, &["rev-parse", "--verify", "HEAD"])? != plan.base
     {
         return Err(CliError::system(
             "direct_checkout_unverified",
@@ -445,12 +459,12 @@ fn plan_checkout(
 #[cfg(target_os = "linux")]
 pub(super) fn prepare_structured(
     repo: &Path,
-    source: &str,
+    source: Option<&str>,
     branch: &str,
     dir: &Path,
     no_hooks: bool,
 ) -> Result<Plan, CliError> {
-    let (plan, preparation) = plan_checkout(repo, Some(source), branch, dir, 0)?;
+    let (plan, preparation) = plan_checkout(repo, source, branch, dir, 0)?;
     prepare_checkout(&plan, &intent(dir, 0), &preparation, no_hooks)?;
     Ok(plan)
 }
@@ -461,6 +475,7 @@ pub(super) fn verify_structured(
     run_id: &str,
     attempt: u32,
     checkout: &str,
+    initial: bool,
 ) -> Result<(), CliError> {
     let ledger = intent(dir, attempt);
     let plan: Plan =
@@ -472,7 +487,11 @@ pub(super) fn verify_structured(
             "checkout does not match the journaled preparation",
         ));
     }
-    verify(&plan)
+    if initial {
+        verify(&plan)
+    } else {
+        verify_registration(&plan)
+    }
 }
 
 struct Preparation {

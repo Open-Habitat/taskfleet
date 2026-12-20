@@ -166,7 +166,7 @@ fn remove_unlaunched_checkout(repo: &Path, worktree: &Path, branch: &str) -> Res
 }
 
 /// Rebase the worker branch onto the source tip, leaving conflicts in place.
-fn rebase_onto_source(
+pub(super) fn rebase_onto_source(
     worktree: &Path,
     branch: &str,
     source: &str,

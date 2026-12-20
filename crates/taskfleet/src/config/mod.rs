@@ -239,6 +239,8 @@ pub struct AgentProfile {
     pub description: String,
     pub capability: ProfileCapability,
     pub residency: ProfileResidency,
+    #[serde(default)]
+    pub transport: taskfleet_core::structured::WorkerTransport,
     pub agents: Vec<AgentCandidate>,
 }
 

@@ -548,7 +548,22 @@ fn execute_with(args: &Args<'_>, on_conflict: OnRebaseConflict) -> Result<MergeO
     // any merge/append so we never rewrite its manifest (and destroy its
     // provenance) or self-merge a legacy human-reviewed `code` run.
     crate::run::reject_legacy_kind(manifest.kind, &run_id)?;
-    crate::run::require_writer_fence(&manifest)?;
+    let structured = cfg!(target_os = "linux") && !manifest.transport.is_terminal();
+    let _operation = if structured || (manifest.resident.is_some() && !args.dry_run) {
+        Some(crate::run::resident::ResidentLock::acquire(
+            &paths,
+            Duration::from_secs(150),
+        )?)
+    } else {
+        None
+    };
+    if !structured {
+        crate::run::require_writer_fence(&manifest)?;
+    }
+    #[cfg(target_os = "linux")]
+    if structured {
+        crate::run::structured_owner::worker_authority(&paths, &node_id, true)?;
+    }
 
     let node = read_node_opt(&paths, &node_id)
         .map_err(from_core)?
@@ -570,6 +585,19 @@ fn execute_with(args: &Args<'_>, on_conflict: OnRebaseConflict) -> Result<MergeO
         )
         .with_invalid_value(node_id.as_str())
     })?;
+    #[cfg(target_os = "linux")]
+    if structured {
+        super::structured_owner::verify_worker_checkout(&paths, worktree_path)?;
+        if source
+            .as_deref()
+            .is_some_and(|s| Some(s) != manifest.source_branch.as_deref())
+        {
+            return Err(CliError::user(
+                "structured_merge_source_mismatch",
+                "structured workers merge into their recorded source branch",
+            ));
+        }
+    }
     let branch = branch_for(&node).ok_or_else(|| {
         CliError::user(
             "no_branch",
@@ -735,18 +763,6 @@ fn execute_with(args: &Args<'_>, on_conflict: OnRebaseConflict) -> Result<MergeO
             report_advisory_warnings: advisory_warnings,
         });
     }
-
-    // A resident (ADR 0003) merges outside any in-flight resume, land, or idle
-    // expiry: a resume launches its worker before recording it, and a merge in
-    // that window would settle and tear down under a live, unrecorded writer.
-    let _resident_lock = if manifest.resident.is_some() {
-        Some(crate::run::resident::ResidentLock::acquire(
-            &paths,
-            Duration::from_secs(150),
-        )?)
-    } else {
-        None
-    };
 
     let git = git_bin();
 

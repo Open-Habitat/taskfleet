@@ -461,7 +461,7 @@ pub struct ResidentView {
 #[must_use]
 pub fn idle_deadline(policy: &ResidentPolicy, node: &Node) -> Option<Timestamp> {
     let state = node.resident.as_deref()?;
-    if state.dormant_since.is_some() || node.worker_exit.is_none() {
+    if state.dormant_since.is_some() || !round_worker_gone(node) {
         return None;
     }
     let open = state.open_round()?;
@@ -469,6 +469,12 @@ pub fn idle_deadline(policy: &ResidentPolicy, node: &Node) -> Option<Timestamp> 
     open.reported_at
         .checked_add(jiff::SignedDuration::from_secs(secs))
         .ok()
+}
+
+fn round_worker_gone(node: &Node) -> bool {
+    node.structured_attempt
+        .as_deref()
+        .map_or_else(|| node.worker_exit.is_some(), |a| a.contained)
 }
 
 /// Build the resident read view for a run, or `None` for an ordinary run.
@@ -486,7 +492,7 @@ pub fn view(manifest: &Manifest, node: Option<&Node>) -> Option<ResidentView> {
             round_state(state)
         },
         rounds_reported: state.map_or(0, |s| s.rounds_reported),
-        worker_running: node.is_some_and(|n| n.worker_exit.is_none() && !n.status.is_terminal()),
+        worker_running: node.is_some_and(|n| !round_worker_gone(n) && !n.status.is_terminal()),
         idle_expiry_secs: policy.idle_expiry_secs,
         idle_expires_at: node.and_then(|n| idle_deadline(policy, n)),
         expiry_attention_at: state.and_then(|s| s.expiry_attention_at),
@@ -537,7 +543,6 @@ pub(crate) fn await_worker_exit(
         let manifest = manifest.ok_or_else(|| {
             CliError::user("run_not_found", format!("run {} not found", paths.run_id))
         })?;
-        super::require_terminal_transport(&manifest)?;
         let node = node.ok_or_else(|| {
             CliError::user("node_not_found", format!("node {node_id} not found"))
                 .with_invalid_value(node_id.as_str())
@@ -558,14 +563,26 @@ pub(crate) fn await_worker_exit(
         // positively live. After a told round report, a recorded worker that is
         // provably gone (its shim lost to a hard kill or a host restart) has
         // ended the round too; an unverifiable one is waited for.
-        match crate::run::worker::classify_worker(&node) {
-            crate::run::worker::WorkerState::Exited => return Ok((manifest, node)),
-            crate::run::worker::WorkerState::Gone | crate::run::worker::WorkerState::NoPid
-                if reported =>
-            {
+        if manifest.transport.is_terminal() {
+            super::require_terminal_transport(&manifest)?;
+            match crate::run::worker::classify_worker(&node) {
+                crate::run::worker::WorkerState::Exited => return Ok((manifest, node)),
+                crate::run::worker::WorkerState::Gone | crate::run::worker::WorkerState::NoPid
+                    if reported =>
+                {
+                    return Ok((manifest, node))
+                }
+                _ => {}
+            }
+        } else {
+            if !node.structured_attempt.as_deref().is_some_and(|a| {
+                a.candidate.trust_policy == taskfleet_core::structured::PI_WORKER_TRUST
+            }) {
+                super::require_terminal_transport(&manifest)?;
+            }
+            if reported && round_worker_gone(&node) {
                 return Ok((manifest, node));
             }
-            _ => {}
         }
         if !reported {
             return Err(CliError::user(
@@ -583,7 +600,7 @@ pub(crate) fn await_worker_exit(
                 "worker_still_running",
                 format!(
                     "run {} reported its round but its process has not exited after {}s; retry \
-                     shortly (inspect it with `taskfleet run attach {}`)",
+                     shortly (inspect it with `taskfleet run show {}`)",
                     paths.run_id,
                     wait.as_secs(),
                     paths.run_id

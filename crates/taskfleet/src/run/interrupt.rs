@@ -217,7 +217,9 @@ pub fn run(args: Args<'_>) -> Result<(), CliError> {
             )
             .with_invalid_value(&run_id));
         }
-        crate::run::require_writer_fence(&manifest)?;
+        if cfg!(not(target_os = "linux")) || manifest.transport.is_terminal() {
+            crate::run::require_writer_fence(&manifest)?;
+        }
     }
 
     let resident_lock = ResidentLock::acquire(&paths, Duration::from_secs(30))?;
@@ -264,6 +266,51 @@ pub fn run(args: Args<'_>) -> Result<(), CliError> {
         ),
         dry_run: args.dry_run.then_some(true),
     };
+
+    #[cfg(target_os = "linux")]
+    if !manifest.transport.is_terminal() {
+        let structured = node
+            .structured_attempt
+            .as_deref()
+            .filter(|a| a.candidate.trust_policy == taskfleet_core::structured::PI_WORKER_TRUST)
+            .ok_or_else(|| {
+                CliError::user(
+                    "structured_transport_inactive",
+                    "no admitted Pi resident attempt",
+                )
+            })?;
+        payload.round = open.as_ref().map(|r| r.round);
+        if structured.contained || node.worker_exit.is_some() {
+            payload.outcome = "between-rounds";
+        } else if open.is_some() {
+            payload.outcome = "round-reported";
+        } else {
+            payload.round = Some(
+                node.resident
+                    .as_deref()
+                    .map_or(0, |s| s.rounds_reported)
+                    .saturating_add(1),
+            );
+            if args.dry_run {
+                payload.outcome = "would-interrupt";
+            } else {
+                payload.event_seq = Some(
+                    append_and_apply_unlocked(
+                        &guard.witness(),
+                        &paths,
+                        "node.round_reported",
+                        Some(&node_id),
+                        None,
+                        json!({"attempt":attempt,"summary":INTERRUPTED_SUMMARY,"interrupted":true}),
+                    )
+                    .map_err(from_core)?,
+                );
+                payload.outcome = "interrupt-recorded";
+                payload.next = "The owner is draining; wait for verified shutdown before land or the next message.".into();
+            }
+        }
+        return emit(&payload, args.spec, args.warnings);
+    }
 
     // Nothing to stop: the current attempt has exited, or the worker ended its
     // own round and is shutting down by itself.

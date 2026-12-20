@@ -106,7 +106,23 @@ pub fn run(args: Args<'_>) -> Result<(), CliError> {
             CliError::user("run_not_found", format!("no run with id {run_id}"))
                 .with_invalid_value(&run_id)
         })?;
+    #[cfg(target_os = "linux")]
+    let structured_guard = if !manifest.transport.is_terminal() {
+        let operation = crate::run::resident::ResidentLock::acquire(
+            &paths,
+            std::time::Duration::from_secs(30),
+        )?;
+        crate::run::structured_owner::worker_authority(&paths, &node_id, false)?;
+        Some(operation)
+    } else {
+        None
+    };
+    #[cfg(not(target_os = "linux"))]
     crate::run::require_terminal_transport(&manifest)?;
+    #[cfg(target_os = "linux")]
+    if structured_guard.is_none() {
+        crate::run::require_terminal_transport(&manifest)?;
+    }
     if read_node_opt(&paths, &node_id)
         .map_err(from_core)?
         .is_none()

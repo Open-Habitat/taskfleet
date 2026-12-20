@@ -23,6 +23,7 @@ pub struct Resolution {
     /// `None` is the deliberate no-profile compatibility mode. It preserves the
     /// old launcher and is rendered as `legacy-unrecorded` on read surfaces.
     pub selection: Option<AgentSelection>,
+    pub structured: Vec<taskfleet_core::structured::AttemptCandidate>,
 }
 
 #[derive(Clone, Copy)]
@@ -127,6 +128,7 @@ fn legacy_harness(
     Ok(Resolution {
         harness: crate::harness::select::resolve_with(kind, flag, env, &Config::default())?,
         selection: None,
+        structured: vec![],
     })
 }
 
@@ -244,6 +246,7 @@ fn resolve_with(
         return Ok(Resolution {
             harness,
             selection: None,
+            structured: vec![],
         });
     } else {
         return Err(CliError::user(
@@ -260,6 +263,7 @@ fn resolve_with(
         return Ok(Resolution {
             harness,
             selection: None,
+            structured: vec![],
         });
     }
 
@@ -306,6 +310,28 @@ fn resolve_with(
         .with_invalid_value(requested.name));
     }
 
+    let structured = if profile.transport.is_terminal() {
+        vec![]
+    } else {
+        if lifecycle != Lifecycle::Autonomous {
+            return Err(CliError::user(
+                "structured_interactive_unsupported",
+                "select a terminal profile for interactive work",
+            ));
+        }
+        #[cfg(not(target_os = "linux"))]
+        return Err(CliError::user(
+            "structured_platform_unsupported",
+            "structured profiles require Linux",
+        ));
+        #[cfg(target_os = "linux")]
+        profile
+            .agents
+            .iter()
+            .enumerate()
+            .map(|(index, candidate)| crate::run::structured_owner::qualify_pi(index, candidate))
+            .collect::<Result<Vec<_>, _>>()?
+    };
     let mut fallback = Vec::new();
     let mut selected = None;
     for (index, candidate) in profile.agents.iter().enumerate() {
@@ -374,6 +400,7 @@ fn resolve_with(
     };
     Ok(Resolution {
         harness,
+        structured,
         selection: Some(AgentSelection {
             schema_version: 1,
             profile: requested.name.to_string(),
@@ -526,6 +553,7 @@ mod tests {
                     description: "General work".into(),
                     capability: ProfileCapability::Capable,
                     residency: ProfileResidency::Remote,
+                    transport: Default::default(),
                     agents,
                 },
             )]),
@@ -633,6 +661,7 @@ mod tests {
                 description: "Local".into(),
                 capability: ProfileCapability::Fast,
                 residency: ProfileResidency::Local,
+                transport: Default::default(),
                 agents: vec![candidate("pi", "local-pi", Some("worker-v1"))],
             },
         );

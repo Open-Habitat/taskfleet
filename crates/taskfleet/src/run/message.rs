@@ -177,6 +177,7 @@ pub(super) fn run(args: Args<'_>) -> Result<(), CliError> {
             idempotency_key,
             follow_up,
             &text,
+            wait_exit,
             spec,
             warnings,
         );

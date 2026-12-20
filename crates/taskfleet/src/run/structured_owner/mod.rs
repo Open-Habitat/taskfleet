@@ -10,6 +10,15 @@ mod outbox;
 mod owner;
 pub(super) mod parent;
 mod pi;
+mod worker;
+pub(crate) use pi::qualify_pi;
+pub(crate) fn manager_ready() -> Result<(), CliError> {
+    manager::preflight()
+}
+pub(crate) use worker::{
+    preflight_worker, prepare_worker, verify_worker_checkout, worker_active, worker_authority,
+    worker_cancel,
+};
 
 use std::fs::File;
 use std::io::{self, Read};
@@ -338,8 +347,13 @@ fn create(
         writer_fence::open_directory(&dir, 4, true).map_err(error)?;
         let stage = RunPaths::from_validated(&dir, public.run_id.clone()).map_err(from_core)?;
         direct::crash_at("request");
-        let plan =
-            direct::prepare_structured(&repo, source, &format!("wt/{proposed}"), &dir, no_hooks)?;
+        let plan = direct::prepare_structured(
+            &repo,
+            Some(source),
+            &format!("wt/{proposed}"),
+            &dir,
+            no_hooks,
+        )?;
         let epoch = AttemptEpoch {
             state_home_digest: home_digest(&root),
             run_id: public.run_id.clone(),
@@ -426,6 +440,7 @@ enum Dispatch {
 fn is_fixture(a: &StructuredAttempt) -> bool {
     let c = &a.candidate;
     pi::qualified(c)
+        || pi::released(c)
         || codex::qualified(c)
         || claude::qualified(c)
         || (matches!(c.adapter_revision.as_str(), ADAPTER | delivery::FIXTURE)
@@ -440,11 +455,18 @@ struct State {
     cancelled: bool,
     lost: bool,
     reconnect_unverified: bool,
+    auth_required: bool,
     status: taskfleet_core::Status,
     ledger: Ledger,
 }
 
 impl State {
+    fn finishing(&self) -> bool {
+        self.attempt().is_ok_and(|a| pi::released(&a.candidate))
+            && (self.node.status.is_terminal()
+                || crate::supervise::round_reported_by_current_attempt(&self.node))
+    }
+
     fn attempt(&self) -> Result<&StructuredAttempt, CliError> {
         self.node
             .structured_attempt
@@ -559,6 +581,7 @@ fn read_state(paths: &RunPaths, root: &Path, include_closed: bool) -> Result<Sta
         cancelled: false,
         lost: false,
         reconnect_unverified: false,
+        auth_required: false,
         ledger: Ledger::default(),
     };
     let a = state.attempt()?;
@@ -569,6 +592,11 @@ fn read_state(paths: &RunPaths, root: &Path, include_closed: bool) -> Result<Sta
     for ev in taskfleet_core::read_all_events(&paths.events()).map_err(from_core)? {
         if ev.seq > manifest.applied_seq || ev.node_id.as_ref() != Some(&epoch.node_id) {
             continue;
+        }
+        if ev.kind == "node.structured_auth_required"
+            && ev.data["generation"] == json!(epoch.generation)
+        {
+            state.auth_required = true;
         }
         if ev.kind == delivery::EVENT {
             state
@@ -615,7 +643,14 @@ pub(crate) fn verify_fixture(paths: &RunPaths, manifest: &Manifest) -> Result<()
     if !known {
         return super::require_terminal_transport(manifest);
     }
-    locked(paths, |_, _, _| Ok(()))
+    locked_inner(paths, true, |_, _, state| {
+        if state.status.is_terminal()
+            && !(pi::released(&state.attempt()?.candidate) && state.attempt()?.contained)
+        {
+            return Err(error("not a live structured run"));
+        }
+        Ok(())
+    })
 }
 
 fn request_launch(paths: &RunPaths) -> Result<(), CliError> {
@@ -623,7 +658,7 @@ fn request_launch(paths: &RunPaths) -> Result<(), CliError> {
     let _admission = admission::admit(&root)?;
     let may_request = locked(paths, |_, _, s| {
         let a = s.attempt()?;
-        Ok(a.unit.is_none() && !a.contained && !s.cancelled)
+        Ok(a.unit.is_none() && !a.contained && !s.cancelled && !s.finishing())
     })?;
     if may_request {
         // A missing user bus or unsupported client must not consume the one
@@ -635,7 +670,7 @@ fn request_launch(paths: &RunPaths) -> Result<(), CliError> {
         if a.unit.is_some() || a.contained {
             return Ok(None);
         }
-        if state.cancelled {
+        if state.cancelled || state.finishing() {
             transition(
                 paths,
                 w,
@@ -645,6 +680,18 @@ fn request_launch(paths: &RunPaths) -> Result<(), CliError> {
                 },
             )?;
             return Ok(None);
+        }
+        if pi::released(&a.candidate)
+            && (state.node.retry_attempts != a.epoch.attempt
+                || !state.ledger.receipts.values().any(|r| {
+                    r.epoch == a.epoch
+                        && r.target == Target::Initial
+                        && r.phase == delivery::Phase::Unsent
+                }))
+        {
+            return Err(error(
+                "no private initial input committed for the current Pi attempt",
+            ));
         }
         let unit = manager::unit(&a.epoch);
         transition(
@@ -673,10 +720,36 @@ pub(crate) fn supervise(
     if stop() {
         return Ok(());
     }
-    request_launch(paths)?;
+    let production = locked_inner(paths, true, |_, _, s| {
+        Ok(pi::released(&s.attempt()?.candidate))
+    })?;
+    if !production {
+        request_launch(paths)?;
+    }
     let mut since = Instant::now();
+    let mut round_notified = None;
     for _ in 0..limit.unwrap_or(u32::MAX) {
-        if stop() || tick(paths, &mut since)? {
+        if stop() {
+            return Ok(());
+        }
+        if production {
+            if worker::settle(paths)? {
+                return Ok(());
+            }
+            let (pending, contained) = locked_inner(paths, true, |_, _, s| {
+                let a = s.attempt()?;
+                Ok((a.unit.is_none() && !a.contained, a.contained))
+            })?;
+            if pending {
+                request_launch(paths)?;
+                since = Instant::now();
+            }
+            if contained {
+                crate::supervise::resident::tick(paths, paths.run_id.as_str(), &mut round_notified);
+            } else {
+                tick(paths, &mut since)?;
+            }
+        } else if tick(paths, &mut since)? {
             return Ok(());
         }
         std::thread::sleep(POLL);
@@ -692,11 +765,12 @@ fn tick(paths: &RunPaths, since: &mut Instant) -> Result<bool, CliError> {
     // Payload-store trouble is not authority to leave a cancelled unit alive.
     let _ = maintain_outbox(paths);
     let (a, cgroup, worker_exited, cancelled) = locked(paths, |_, _, s| {
+        let stop_requested = s.cancelled || s.finishing();
         Ok((
             s.attempt()?.clone(),
             s.cgroup,
             s.node.worker_exit.is_some(),
-            s.cancelled,
+            stop_requested,
         ))
     })?;
     if a.contained {
@@ -772,11 +846,33 @@ fn authorize_reconnect(
             s.control(paths, w, Fact::Reconnected)?;
         }
         if current.session.is_some()
+            && !s.fenced()
+            && (!pi::released(&current.candidate)
+                || s.ledger
+                    .receipts
+                    .values()
+                    .any(|r| r.epoch == current.epoch && r.target == Target::Initial))
             && s.node.worker_exit.is_none()
             && s.dispatch == Dispatch::Held
             && !s.cancelled
             && !s.lost
         {
+            if pi::released(&current.candidate) {
+                if s.status == taskfleet_core::Status::Pending {
+                    taskfleet_core::append_and_apply_unlocked(
+                        w,
+                        paths,
+                        "run.status",
+                        None,
+                        None,
+                        json!({"status":"running"}),
+                    )
+                    .map_err(from_core)?;
+                }
+                if s.node.status == taskfleet_core::Status::Pending {
+                    append(paths, w, "node.status", json!({"status":"running"}))?;
+                }
+            }
             s.control(paths, w, Fact::Authorize)?;
             direct::crash_at("authorized");
         }
