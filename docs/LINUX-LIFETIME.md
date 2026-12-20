@@ -1,5 +1,7 @@
 # Linux worker lifetime
 
+[Structured Pi profiles](STRUCTURED-PI.md) use the same user manager but launch an independent RPC owner rather than a tmux pane. The tmux placement and attachment instructions below apply to terminal profiles.
+
 On Linux, Taskfleet-owned workers require a running **systemd user manager**
 (systemd 250 or newer).
 Homebase provisions lingering for browser users; Taskfleet does not enable it,
