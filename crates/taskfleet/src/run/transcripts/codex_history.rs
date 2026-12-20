@@ -240,10 +240,17 @@ mod writer {
 
         fn write(&mut self, mut bytes: Vec<u8>) -> Result<(), CliError> {
             bytes.push(b'\n');
-            self.file
+            if self
+                .file
                 .write_all(&bytes)
                 .and_then(|()| self.file.sync_data())
-                .map_err(|_| error())?;
+                .is_err()
+            {
+                // The failed write may have left a partial line. Appending a
+                // footer there would hide it inside a malformed record.
+                self.closed = true;
+                return Err(error());
+            }
             self.bytes += bytes.len() as u64;
             Ok(())
         }

@@ -34,7 +34,7 @@ pub(super) fn candidate(executable: &str, digest: String) -> AttemptCandidate {
         adapter_revision: CODEX_RPC.into(),
         model: MODEL.into(),
         settings_sources: vec![],
-        trust_policy: "fixture-only-read-only-no-network-user-approval".into(),
+        trust_policy: "fixture-only-read-only-default-one-shot-command-escalation".into(),
         capabilities: [
             "correlated-delivery",
             "typed-dialog",
@@ -272,7 +272,6 @@ struct Turn {
     id: String,
     status: TurnStatus,
     tools: BTreeMap<String, &'static str>,
-    file_changes: BTreeMap<String, Value>,
     retrying: bool,
     // A non-retryable error is published immediately; the final completion
     // determines whether an interruption or recovery supersedes it.
@@ -571,7 +570,6 @@ impl Adapter {
             id: id.into(),
             status: TurnStatus::Running,
             tools: BTreeMap::new(),
-            file_changes: BTreeMap::new(),
             retrying: false,
             failure: None,
         });
@@ -657,8 +655,9 @@ impl Adapter {
                     return Err(error("invalid Codex turn/started status"));
                 }
                 self.started(turn_id)?;
+                return Ok(Incoming::None);
             }
-            return Ok(Incoming::None);
+            return Err(error("Codex started an unrequested turn"));
         }
         let Some(turn) = self.turn.as_mut().filter(|t| t.id == turn_id) else {
             return Ok(Incoming::None);
@@ -711,11 +710,6 @@ impl Adapter {
                 {
                     return Err(error("Codex open tool count or identity mismatch"));
                 }
-                if kind == "fileChange" {
-                    if let Some(changes) = patch_summary(&item["changes"]) {
-                        turn.file_changes.insert(id.into(), changes);
-                    }
-                }
             }
             return Ok(Incoming::None);
         }
@@ -726,7 +720,6 @@ impl Adapter {
         {
             return Err(error("Codex tool completed with a different item type"));
         }
-        turn.file_changes.remove(id);
         Ok(
             Entry::from_item(&turn.id, id, item, p["completedAtMs"].as_i64(), tool)
                 .map_or(Incoming::None, Incoming::Entry),
@@ -782,14 +775,16 @@ impl Adapter {
                     }
                     offered.iter().any(|d| d == "accept")
                 };
-                json!({"command":text(&p["command"])?,"cwd":text(&p["cwd"])?,"reason":p["reason"].as_str(),"can_accept":can_accept})
+                // A plain command approval can permit running outside the
+                // default sandbox. The model's reason is not the warning.
+                json!({"command":text(&p["command"])?,"cwd":text(&p["cwd"])?,"reason":p["reason"].as_str(),
+                    "can_accept":can_accept,"may_run_outside_sandbox":true})
             }
             DialogKind::FileApproval => {
-                // The pinned request supplies an item ID but no patch. A
-                // parent cannot approve a blind write based on model prose.
-                let item = identity(&p["itemId"])?;
-                let changes = self.turn.as_ref().and_then(|t| t.file_changes.get(item));
-                json!({"reason":p["reason"].as_str(),"changes":changes,"can_accept":changes.is_some()})
+                // The request does not bind a patch revision. Item start
+                // and patchUpdated describe mutable display state, not the
+                // exact bytes this approval could authorize.
+                json!({"reason":p["reason"].as_str(),"item_id":identity(&p["itemId"])?,"can_accept":false})
             }
         };
         let deadline = jiff::Timestamp::now()
@@ -884,24 +879,6 @@ fn classify(value: &Value) -> FixtureActivity {
     } else {
         FixtureActivity::CodexModelError
     }
-}
-
-fn patch_summary(value: &Value) -> Option<Value> {
-    let changes = value.as_array().filter(|v| (1..=16).contains(&v.len()))?;
-    let mut result = Vec::new();
-    for change in changes {
-        let path = identity(&change["path"]).ok()?;
-        let kind @ ("add" | "delete" | "update") = change["kind"]["type"].as_str()? else {
-            return None;
-        };
-        let move_path = &change["kind"]["move_path"];
-        if !move_path.is_null() {
-            identity(move_path).ok()?;
-        }
-        result.push(json!({"path":path,"kind":kind,"move_path":move_path}));
-    }
-    let summary = json!(result);
-    (summary.to_string().len() <= 2048).then_some(summary)
 }
 
 fn questions(value: &Value) -> Result<Value, CliError> {

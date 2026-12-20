@@ -71,6 +71,8 @@ turn_notice('turn/started', 'first')
 # Callbacks compete with an unacknowledged turn start. Numeric and string
 # IDs with the same spelling must route to different response types.
 dialog('item/commandExecution/requestApproval', 7, 'first', kind='command', command='command-secret', cwd=checkout)
+item('started','first','fileChange','call',changes=[dict(path='old-secret',kind=dict(type='add'),diff='raw-diff')])
+tell('item/fileChange/patchUpdated',turnId='first',itemId='call',changes=[dict(path='new-secret',kind=dict(type='add'),diff='raw-diff')])
 dialog('item/fileChange/requestApproval', '7', 'first', reason='file-secret')
 dialog('item/tool/requestUserInput', 'question', 'first', isBlocking=True, questions=[dict(
     id='flavor',header='header',question='question-secret',isOther=False,isSecret=False,
@@ -84,6 +86,7 @@ for _ in range(3):
     resolved(r['id'])
 ack(initial, turn=turn('first'))
 ack(initial, turn=turn('first'))
+item('completed','first','fileChange','call',status='declined')
 item('completed','first','userMessage','user',content=[dict(type='text',text=payload)])
 item('started','first','commandExecution','tool')
 item('completed','first','commandExecution','tool',status='completed',aggregatedOutput='tool-secret')
@@ -249,6 +252,7 @@ fn codex_stdio_owner_separates_receipts_turns_and_private_history() {
                 }
                 br#"{"flavor":"one","detail":"answer-secret"}"#.as_slice()
             } else if view["kind"] == "command_approval" {
+                assert_eq!(view["prompt"]["may_run_outside_sandbox"], true);
                 b"true"
             } else {
                 assert_eq!(view["prompt"]["can_accept"], false);
@@ -315,6 +319,9 @@ fn codex_stdio_owner_separates_receipts_turns_and_private_history() {
         "tool-secret",
         "answer-secret",
         "file-secret",
+        "old-secret",
+        "new-secret",
+        "raw-diff",
         "question-secret",
         "command-secret",
         "foreign/native-secret",

@@ -87,6 +87,7 @@ struct Fixture {
     preflight: PathBuf,
     manager_log: PathBuf,
     pi: bool,
+    codex: bool,
 }
 
 impl Fixture {
@@ -163,6 +164,7 @@ with open(os.environ['FAKE_MANAGER_LOG'], 'a') as f:
             preflight,
             manager_log,
             pi: false,
+            codex: false,
         };
         common::create_private_dir_all(&this.root().join("runtime"));
         this
@@ -206,6 +208,8 @@ with open(os.environ['FAKE_MANAGER_LOG'], 'a') as f:
         }
         if self.pi {
             cmd.arg("--pi-rpc-fixture");
+        } else if self.codex {
+            cmd.arg("--codex-rpc-fixture");
         }
         let mut cmd = cmd
             .stdin(Stdio::piped())
@@ -973,9 +977,12 @@ fn shim_requires_release_and_exact_registered_birth_in_a_published_tree() {
         "registered",
         "pi-pinned",
         "pi-incompatible",
+        "codex-pinned",
+        "codex-incompatible",
     ] {
         let mut f = Fixture::new();
         f.pi = behavior.starts_with("pi-");
+        f.codex = behavior.starts_with("codex-");
         if f.pi {
             let version = if behavior == "pi-pinned" {
                 "1.10.0"
@@ -1003,10 +1010,39 @@ open('.entered', 'w').close()
                 ),
             );
         }
+        if f.codex {
+            let version = if behavior == "codex-pinned" {
+                "0.156.1"
+            } else {
+                "9.9.9"
+            };
+            exec_file(
+                &f.executable,
+                &format!(
+                    r"#!/usr/bin/python3
+import os, sys
+args = sys.argv[1:]
+home = os.environ['CODEX_HOME']
+assert home == os.environ['HOME'] and os.path.basename(home) == 'codex-fixture-home'
+assert 'PRIVATE_LEAK_CANARY' not in os.environ and 'TASKFLEET_HOME' not in os.environ
+if args == ['--version']:
+    assert os.getcwd() == os.path.dirname(home)
+    print('codex-cli {version}')
+    sys.exit(0)
+assert args == ['app-server', '--listen', 'stdio://']
+assert os.getcwd() != home and os.getcwd() != os.path.dirname(home)
+open('.entered', 'w').close()
+"
+                ),
+            );
+        }
         let id = f.publish();
         let paths = f.paths(&id);
         let node = f.node(&id);
         let checkout = node.worktree_path.unwrap();
+        if f.codex {
+            common::create_private_dir_all(&paths.root.join("codex-fixture-home"));
+        }
         if f.pi {
             use sha2::{Digest, Sha256};
             let hash = Sha256::digest(format!("taskfleet-pi-session-v1\0{id}"));
@@ -1044,6 +1080,7 @@ open('.entered', 'w').close()
         let mut child = f
             .cmd()
             .args(["attempt", "held-exec", &id, &epoch.generation.to_string()])
+            .env("PRIVATE_LEAK_CANARY", "synthetic-config")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -1072,15 +1109,13 @@ open('.entered', 'w').close()
         }
         drop(input);
         let output = child.wait_with_output().unwrap();
+        let eligible = matches!(behavior, "registered" | "pi-pinned" | "codex-pinned");
         assert_eq!(
             output.status.success(),
-            matches!(behavior, "registered" | "pi-pinned"),
+            eligible,
             "{behavior}: {:?}",
             String::from_utf8_lossy(&output.stderr)
         );
-        assert_eq!(
-            entry.exists(),
-            matches!(behavior, "registered" | "pi-pinned")
-        );
+        assert_eq!(entry.exists(), eligible);
     }
 }
