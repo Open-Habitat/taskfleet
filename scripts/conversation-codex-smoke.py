@@ -153,7 +153,8 @@ stream_max_retries = 0
             return thread["id"]
 
         def prompt(call, find, thread, number):
-            turn = call("turn/start", {"threadId": thread, "input": [{"type": "text", "text": f"fixture {number}", "text_elements": []}]})["turn"]
+            text = f"Taskfleet input (literal text follows):\n\n/fixture {number}"
+            turn = call("turn/start", {"threadId": thread, "input": [{"type": "text", "text": text, "text_elements": []}]})["turn"]
             result = find(lambda r: r.get("method") == "turn/completed")["params"]
             assert result["threadId"] == thread and result["turn"]["id"] == turn["id"]
             assert result["turn"]["status"] == "completed", result["turn"]["status"]
@@ -172,7 +173,8 @@ stream_max_retries = 0
             assert bind(call, "thread/resume", threadId=thread, excludeTurns=True) == thread
             prompt(call, find, thread, 2)
             rows = call("thread/items/list", dict(threadId=thread, limit=20))["data"]
-            assert sum(r["item"]["type"] == "userMessage" for r in rows) == 2
+            prompts = [r["item"]["content"][0]["text"] for r in rows if r["item"]["type"] == "userMessage"]
+            assert [text.split("\n")[-1] for text in prompts] == ["/fixture 1", "/fixture 2"], prompts
             text = [r["item"]["text"] for r in rows if r["item"]["type"] == "agentMessage"]
             assert text == ["loopback reply 1", "loopback reply 2"], text
         assert model.requests == [0, 1]
@@ -186,7 +188,8 @@ def main():
     args = parser.parse_args()
     binary = args.binary.resolve(strict=True)
     with binary.open("rb") as f:
-        assert hashlib.file_digest(f, "sha256").hexdigest() == PIN, "wrong executable pin"
+        if hashlib.file_digest(f, "sha256").hexdigest() != PIN:
+            parser.error("wrong executable pin")
 
     def deadline(*_):
         raise TimeoutError("Codex smoke exceeded its wall-clock cap")

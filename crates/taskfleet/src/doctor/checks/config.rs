@@ -92,10 +92,10 @@ pub fn check(ctx: &Ctx) -> Vec<CheckResult> {
             .iter()
             .filter(|(name, profile)| {
                 !profile.transport.is_terminal()
-                    && !config
+                    && config
                         .conversation
                         .get(*name)
-                        .is_some_and(|p| p.codex_home.is_some())
+                        .is_none_or(|p| p.codex_home.is_none())
             })
             .collect::<Vec<_>>();
         if structured.is_empty() {

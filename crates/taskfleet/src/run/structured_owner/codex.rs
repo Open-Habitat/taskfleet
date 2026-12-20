@@ -114,12 +114,22 @@ pub(super) fn input_qualified(c: &AttemptCandidate) -> bool {
     conversation(c) && CONVERSATION_DIGEST == Some(c.executable_digest.as_str())
 }
 
+fn inactive() -> CliError {
+    CliError::user(
+        "conversation_inactive",
+        "Codex conversation model input is not qualified in this build",
+    )
+}
+
+pub(super) fn qualify_conversation(mut c: AttemptCandidate) -> Result<AttemptCandidate, CliError> {
+    c.executable_digest = CONVERSATION_DIGEST.ok_or_else(inactive)?.into();
+    verify_conversation(&c)?;
+    Ok(c)
+}
+
 pub(super) fn verify_conversation(c: &AttemptCandidate) -> Result<(), CliError> {
     if !input_qualified(c) {
-        return Err(CliError::user(
-            "conversation_inactive",
-            "Codex conversation model input is not qualified in this build",
-        ));
+        return Err(inactive());
     }
     native_home(c)?;
     check_executable(c)
@@ -418,6 +428,9 @@ impl TurnStatus {
 struct Turn {
     id: String,
     status: TurnStatus,
+    // A terminal start response fences replies immediately but only the
+    // correlated terminal notification can finish a conversation turn.
+    terminal_reply: Option<TurnStatus>,
     tools: BTreeMap<String, &'static str>,
     retrying: bool,
     // A non-retryable error is published immediately; the final completion
@@ -554,7 +567,7 @@ impl Adapter {
     fn running(&self) -> Option<&str> {
         self.turn
             .as_ref()
-            .filter(|t| t.status == TurnStatus::Running)
+            .filter(|t| t.status == TurnStatus::Running && t.terminal_reply.is_none())
             .map(|t| t.id.as_str())
     }
 
@@ -584,11 +597,7 @@ impl Adapter {
             return frame(&json!({"id":detail.rpc_id,"result":detail.result(body)?}));
         }
         let text = std::str::from_utf8(body).map_err(|_| error("invalid private Codex input"))?;
-        let literal = if self.conversation {
-            text.into()
-        } else {
-            format!("Taskfleet input (literal text follows):\n\n{text}")
-        };
+        let literal = format!("Taskfleet input (literal text follows):\n\n{text}");
         let mut params = json!({"threadId":self.thread,"input":[{"type":"text",
             "text":literal,"text_elements":[]}]});
         let (method, pending) = if let Some(turn) = self.running() {
@@ -682,29 +691,18 @@ impl Adapter {
                     let turn = identity(&result["turn"]["id"])?;
                     let status = TurnStatus::parse(&result["turn"]["status"])?;
                     self.started(turn)?;
-                    if self.conversation
-                        && status != TurnStatus::Running
-                        && self
-                            .turn
-                            .as_ref()
-                            .is_some_and(|t| t.status != TurnStatus::Running && t.status != status)
-                    {
-                        return Err(error(
-                            "Codex start response contradicts terminal observation",
-                        ));
-                    }
-                    if !self.conversation
-                        && status != TurnStatus::Running
-                        && self
-                            .turn
-                            .as_ref()
-                            .is_some_and(|t| t.status == TurnStatus::Running)
-                    {
-                        finish_turn(
-                            self.turn.as_mut().unwrap(),
-                            status,
-                            &result["turn"]["error"],
-                        )?;
+                    if status != TurnStatus::Running {
+                        let turn = self.turn.as_mut().expect("observed start");
+                        if self.conversation {
+                            if turn.status != TurnStatus::Running && turn.status != status {
+                                return Err(error(
+                                    "Codex start response contradicts terminal observation",
+                                ));
+                            }
+                            turn.terminal_reply = Some(status);
+                        } else if turn.status == TurnStatus::Running {
+                            finish_turn(turn, status, &result["turn"]["error"])?;
+                        }
                     }
                 } else if self.start_observed {
                     return Err(error("Codex refused a turn it already started"));
@@ -822,6 +820,7 @@ impl Adapter {
         self.turn = Some(Turn {
             id: id.into(),
             status: TurnStatus::Running,
+            terminal_reply: None,
             tools: BTreeMap::new(),
             retrying: false,
             failure: None,
@@ -1181,6 +1180,9 @@ fn thread_id(value: &Value) -> Result<Uuid, CliError> {
 
 fn finish_turn(turn: &mut Turn, status: TurnStatus, error_value: &Value) -> Result<(), CliError> {
     if status == TurnStatus::Running
+        || turn
+            .terminal_reply
+            .is_some_and(|expected| expected != status)
         || (turn.status != TurnStatus::Running && turn.status != status)
     {
         return Err(error("invalid or conflicting Codex turn completion"));

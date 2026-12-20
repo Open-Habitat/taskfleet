@@ -13,7 +13,8 @@ same Unix user; knowing a run ID is not a product visibility check.
 Use the record's `schema_version`, `role`, `history`, `session_id`, `entries`,
 `cursor` and optional `live` fields. Replace the whole window on reconnect or
 when `previous_cursor` doesn't match your last cursor. `seq` is the metadata
-watermark, `native_bytes` is the last complete newline cut, and `live_seq` is
+watermark, `native_bytes` is the complete newline cut (summed across the
+retained Codex epochs), and `live_seq` is
 an optional coalesced display counter; they are not interchangeable. The native
 session and entry ID identify final rows across attempts. Live text and tools
 are provisional, keyed by attempt, generation and their local sequence or tool
@@ -68,7 +69,9 @@ the person to Habitat Settings; Taskfleet does not run login or return login
 data. This profile never permits worker creation or automated sends.
 
 The Codex path verifies the bound thread, model, workspace, read-only sandbox
-and user-reviewed approval policy before enabling input. A command may be
+and user-reviewed approval policy before enabling input. An early dialog
+can be displayed, but cannot be sent a reply until the correlated start
+response confirms its turn. A command may be
 eligible for allow-once only when the server offers it and identifies the
 local command and working directory; the private dialog warns that it may
 run outside the sandbox. File requests are decline-only because the server
@@ -95,7 +98,8 @@ Read an open decision with `run dialog`, then `run reply` with its exact
 (or a private `--body-file`). A winning reply closes that decision; it does
 not grant future consent. Stop is `run interrupt --target` against a busy turn;
 it fences subsequent grant claims before asking the current child to abort.
-Already claimed native I/O isn't rolled back. End is `run cancel --target`;
+A reply claimed before Stop won the run lock may still reach the child;
+Stop does not roll back that I/O. End is `run cancel --target`;
 it is not a worker report or a Git operation. On `conversation_target_stale`,
 refresh the view; never reuse an old Stop decision against a different turn.
 Policy withdrawal blocks new

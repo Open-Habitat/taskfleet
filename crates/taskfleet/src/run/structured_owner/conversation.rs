@@ -151,8 +151,7 @@ fn candidate(config: &Config, name: &str) -> Result<AttemptCandidate, CliError> 
             home,
             &policy.manual_model,
         )?;
-        verify_release(&c)?;
-        Ok(c)
+        codex::qualify_conversation(c)
     } else {
         pi::qualify_conversation(&config.profiles[name].agents[0])
     }

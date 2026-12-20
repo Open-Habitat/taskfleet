@@ -61,7 +61,7 @@ if mode=='mismatch': assert not sys.stdin.buffer.readline(); sys.exit(0)
 initial = read('turn/start')
 assert initial['params']['threadId']==thread
 payload = initial['params']['input'][0]['text']
-assert payload.startswith('/') == (chat and mode != 'resume')
+assert payload.startswith('Taskfleet input (literal text follows):\n\n')
 if mode=='resume':
     assert payload.endswith('next round only') and 'fixture payload' not in payload
     ack(initial, turn=turn('resumed'))
@@ -603,7 +603,10 @@ fn codex_conversation_turns_and_decisions_are_independently_correlated() {
     let id = Uuid::new_v4();
     let frame = adapter.encode(id, prompt, None, b"literal prompt").unwrap();
     let request: Value = serde_json::from_slice(&frame).unwrap();
-    assert_eq!(request["params"]["input"][0]["text"], "literal prompt");
+    assert_eq!(
+        request["params"]["input"][0]["text"],
+        "Taskfleet input (literal text follows):\n\nliteral prompt"
+    );
     let turn = |id: &str, status: &str| json!({"threadId":THREAD,"turn":{"id":id,"status":status,"error":null}});
     receive(
         &mut adapter,
@@ -751,6 +754,38 @@ fn codex_conversation_turns_and_decisions_are_independently_correlated() {
     assert!(adapter.outcome().is_none());
     receive(&mut adapter, &mut writer, notify("item/completed", json!({"threadId":THREAD,"turnId":"second","item":{"id":"tool","type":"commandExecution"}}))).unwrap();
     assert_eq!(adapter.outcome(), Some(TurnOutcome::Interrupted));
+
+    let frame = adapter
+        .encode(Uuid::new_v4(), prompt, None, b"third")
+        .unwrap();
+    let request = serde_json::from_slice(&frame).unwrap();
+    receive(
+        &mut adapter,
+        &mut writer,
+        notify("turn/started", turn("third", "inProgress")),
+    )
+    .unwrap();
+    let open = receive(&mut adapter, &mut writer, json!({"id":"terminal", "method":"item/commandExecution/requestApproval", "params":{"threadId":THREAD,"turnId":"third","command":"printf fixture","cwd":checkout,"environmentId":"local","availableDecisions":["accept","decline"]}})).unwrap();
+    let codex::Incoming::Dialog { dialog, .. } = open else {
+        panic!("expected provisional decision")
+    };
+    receive(
+        &mut adapter,
+        &mut writer,
+        respond(&request, turn("third", "failed")),
+    )
+    .unwrap();
+    assert!(!adapter.can_encode(Target::ConversationReply {
+        dialog: dialog.id,
+        revision: 1
+    }));
+    assert!(adapter.outcome().is_none());
+    assert!(receive(
+        &mut adapter,
+        &mut writer,
+        notify("turn/completed", turn("third", "completed"))
+    )
+    .is_err());
 }
 
 fn drive_peer(
