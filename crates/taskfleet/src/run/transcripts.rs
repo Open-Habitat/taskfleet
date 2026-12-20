@@ -262,11 +262,11 @@ pub(crate) fn views(
     if let Some(prefix) = logical_relative(root) {
         for view in &mut views {
             if let Some(path) = &mut view.live.path {
-                *path = prefix
+                prefix
                     .join(&*path)
                     .to_str()
                     .expect("store and recorded path are UTF-8")
-                    .to_owned();
+                    .clone_into(path);
             }
         }
     }
