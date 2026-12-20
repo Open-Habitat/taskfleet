@@ -1,6 +1,6 @@
 # ADR 0007 — One harness adapter for conversations and workers
 
-- **Status:** Proposed. Implementation awaits owner approval.
+- **Status:** Accepted 2026-12-20 with two owner changes (see Owner decision).
 - **Date:** 2026-12-20
 - **Extends:** [ADR 0005](0005-structured-workers.md) and [ADR 0006](0006-state-format-transition.md)
 
@@ -135,3 +135,13 @@ No 0.29.x backport. Proposed 0.30 sequence, each opt-in, no default change:
 through the pinned CLI with visibility checks; (2) consume capabilities, cursors
 and typed decisions in the shared timeline, trial Pi before changing defaults;
 (3) migrate ACP bindings with crash recovery and remove the experimental writer.
+
+## Owner decision (2026-12-20)
+
+Accepted with two changes, which override the text above where they conflict:
+
+1. **Sign-in happens in the product's settings.** The person signs in to each harness from Open Habitat's Settings, which drives that harness's own official sign-in flow under the person's Unix user (relaying only the sign-in address and a one-time code, never storing or logging it). Credentials stay in the harness's native store. Taskfleet does not drive sign-in; it reports per profile whether the native sign-in is present or required, so the product can link the person to Settings.
+2. **Claude uses the same subscription sign-in as the product does today**, not only an API key or cloud route. If the provider objects, the policy changes then. Keep this a per-profile policy flag, as the table intends.
+
+Keep the implementation light, in the spirit of ADR 0006's owner decision.
+

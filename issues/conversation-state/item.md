@@ -8,7 +8,7 @@ provenance: agent
 source_ref: taskfleet:01ma90nrmyaygnec0k9wfex4sz/adr-0007:state
 originating_run: 01ma90nrmyaygnec0k9wfex4sz
 originating_run_kind: technical-decision
-preparation: pending
+preparation: ready
 ---
 
 # Fence borrowed workspaces and conversational sessions in format 5
