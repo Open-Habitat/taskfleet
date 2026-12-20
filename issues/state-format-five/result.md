@@ -5,15 +5,17 @@ active `isolated-4` home. It adds `formats/5` under the logical admission lock
 and durable inhibition, leaving the schema-4 policy and existing run files in
 place. Schema-3 and schema-4 callers continue to create in their own stores.
 The router reads all stores and sends controls and keyed retries to the original
-writer by full ID or reservation version. An empty home can initialize straight
-to schema 5 without a predecessor. The operator contract and rollback limits
+writer by full ID or reservation version. Live transcript paths stay relative
+to the logical home, and partitioned read views expose `run_root` for archive
+paths. An empty home can initialize straight to schema 5 without a predecessor.
+The operator contract and rollback limits
 are in [Upgrade admission](../../docs/UPGRADE-ADMISSION.md).
 
 The focused fixtures use published 0.28.1 and 0.29.1: verify late writers and
 byte preservation, prove older binaries cannot recover a failed schema-5
 activation, and race both keyed create modes on the 4→5 boundary. The caller
-fixture also kills a native create before publication and checks that retries
-recover one worktree. The same-format structured fixture checks that a pending
+fixture also kills a create in each store before publication and checks that
+retries recover the same worktree in the owning store. The same-format structured fixture checks that a pending
 structured start in schema 5 blocks activation even with both overrides.
 
 ## Decisions for later review

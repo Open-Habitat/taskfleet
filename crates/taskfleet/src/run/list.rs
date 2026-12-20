@@ -347,6 +347,7 @@ pub fn run(args: Args<'_>) -> Result<(), CliError> {
         // `kind` / `status` through the `run/mod.rs` helpers rather than
         // round-tripping the enums through `serde_json::to_value`.
         let mut summary = RunSummary::from(&m)
+            .with_run_root(&paths)
             .with_node_transcripts(transcripts)
             .with_worktree_path(worktree_path)
             .with_supervisor(supervisor)

@@ -17,7 +17,7 @@ pre-authorize what you can. Your job is therefore mostly writing: decide that th
 spinoff-shaped, write a brief the worker can finish alone, create the run through
 `taskfleet`, and tell the caller honestly how they will learn the outcome.
 
-`taskfleet` owns the run state under `~/.taskfleet/runs/<run-id>/`. A worktree
+`taskfleet` owns the run state; read it with `run show`, not a guessed path. A worktree
 made by hand, or by calling `workmux` / `create.sh` directly, has no supervisor:
 nothing tears it down, nothing reports it, and `run wait` / `run show` never see
 it. If the run / supervisor / node vocabulary is new to you, read
@@ -585,7 +585,7 @@ What the flags do that `--help` does not tell you:
   "schema_version": 1,
   "data": {
     "run_id": "01HZ...",
-    "dir": "$HOME/.taskfleet/runs/01HZ...",
+    "dir": "/absolute/path/to/the/run-record",
     "supervisor": 12345,
     "kind": "spinoff",
     "lifecycle": "autonomous",

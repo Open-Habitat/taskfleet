@@ -517,12 +517,14 @@ fn published_writers_keep_their_stores_after_failed_activation_and_recovery() {
     let new_path = home.join(STORE).join("records").join(id(&new));
     let new_events = fs::read(new_path.join("events.jsonl")).unwrap();
     for exe in [&three, &four] {
-        assert!(!cmd(exe, &home)
-            .args(["run", "cancel", id(&new)])
-            .output()
-            .unwrap()
-            .status
-            .success());
+        for selected_home in [&home, &home.join(STORE)] {
+            assert!(!cmd(exe, selected_home)
+                .args(["run", "cancel", id(&new)])
+                .output()
+                .unwrap()
+                .status
+                .success());
+        }
         error(
             create(exe, &home, "new").output().unwrap(),
             "idempotency_record_unsupported",
@@ -824,6 +826,34 @@ fn predecessor_key_races_and_unpublished_caller_retry_have_one_owner() {
             .count(),
         3
     );
+    let crashed = caller(&four, "four-interrupted")
+        .env("TASKFLEET_TEST_CALLER_CRASH_AT", "staged")
+        .output()
+        .unwrap();
+    assert!(!crashed.status.success(), "{crashed:?}");
+    let mut staged = fs::read_dir(home.join(STORE4).join(".stage/records")).unwrap();
+    let expected_id = staged.next().unwrap().unwrap().file_name();
+    assert!(staged.next().is_none());
+    let recovered_four = ok(caller(Path::new(NATIVE), "four-interrupted")
+        .output()
+        .unwrap());
+    assert_eq!(id(&recovered_four), expected_id.to_str().unwrap());
+    assert_eq!(
+        schema(
+            &home
+                .join(STORE4)
+                .join("records")
+                .join(expected_id)
+                .join("manifest.json")
+        ),
+        4
+    );
+    assert_eq!(
+        git(&["worktree", "list", "--porcelain"])
+            .matches("worktree ")
+            .count(),
+        4
+    );
     let listed = ok(cmd(NATIVE, &home).args(["run", "list"]).output().unwrap());
-    assert_eq!(listed["runs"].as_array().unwrap().len(), 3);
+    assert_eq!(listed["runs"].as_array().unwrap().len(), 4);
 }

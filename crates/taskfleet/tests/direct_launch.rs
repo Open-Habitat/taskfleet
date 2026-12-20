@@ -373,10 +373,15 @@ fn isolated_launch_and_cleanup_use_the_bound_store() {
         .join(".stage")
         .join(format!("message-{id}.ts"))
         .is_file());
-    assert_eq!(
-        f.run(&["run", "show", id, "--json"])["data"]["manifest"]["run_id"],
-        id
-    );
+    let shown = f.run(&["run", "show", id, "--json"]);
+    assert_eq!(shown["data"]["manifest"]["run_id"], id);
+    assert_eq!(shown["data"]["run_root"], format!("formats/5/records/{id}"));
+    let live = &shown["data"]["node_transcripts"][0]["live"];
+    assert_eq!(live["anchor"], "state-root");
+    assert_eq!(live["availability"], "available");
+    let relative = live["path"].as_str().unwrap();
+    assert!(relative.starts_with("formats/5/.stage/pi-sessions/"));
+    assert!(f.root.path().join(relative).is_file());
     let bin = store.join("bin");
     let saved_bin = store.join("bin-saved");
     std::fs::rename(&bin, &saved_bin).unwrap();

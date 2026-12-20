@@ -396,7 +396,7 @@ not permission to start unrelated services or implement another supervisor.
   "schema_version": 1,
   "data": {
     "run_id": "01HZ...",
-    "dir": "$HOME/.taskfleet/runs/01HZ...",
+    "dir": "/absolute/path/to/the/run-record",
     "supervisor": 12345,
     "kind": "spinoff",
     "lifecycle": "autonomous",

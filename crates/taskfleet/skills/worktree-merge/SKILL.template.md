@@ -24,7 +24,7 @@ exactly this call or `run cancel` and never tears down on its own. If the run /
 supervisor / node vocabulary is new to you, read `taskfleet-overview` first.
 
 This skill is only for a worktree that taskfleet created; a branch with no run
-under `~/.taskfleet/runs/` is ordinary git, and `/git-rebase` plus a normal merge
+in the logical home is ordinary git, and `/git-rebase` plus a normal merge
 is the right tool. A blocked outcome, work you could not finish, is not a merge
 either: it goes through a direct `taskfleet node report` with `success: false`,
 which preserves the branch and worktree for a human. `run merge` refuses a report

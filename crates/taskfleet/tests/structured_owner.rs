@@ -62,6 +62,23 @@ fn isolated_pending_structured_start_blocks_activation_even_with_overrides() {
 }
 const FIXTURE: &str = "#!/bin/sh\nprintf 'worker entered\n' > .entered\nprintf 'READY\n'\n";
 
+#[test]
+fn isolated_structured_transcript_resolves_against_logical_home() {
+    let p = ReadyPi::with_layout(true);
+    let shown = data(p.run("show", &[]));
+    let listed = p.list();
+    let record = format!("formats/5/records/{}", p.id);
+    for row in [shown, listed] {
+        assert_eq!(row["run_root"], record);
+        assert_eq!(
+            row["node_transcripts"][0]["live"],
+            json!({
+                "anchor": "state-root", "availability": "available", "path": format!("{record}/pi-rpc-session.jsonl")
+            })
+        );
+    }
+}
+
 struct Fixture {
     home: common::TestHome,
     repo: PathBuf,
@@ -212,7 +229,14 @@ with open(os.environ['FAKE_MANAGER_LOG'], 'a') as f:
     }
 
     fn paths(&self, id: &str) -> RunPaths {
-        RunPaths::new(self.root().join("runs").join(id), id).unwrap()
+        let root = self.root();
+        let native = root.join("formats/5");
+        let records = if native.is_dir() {
+            native.join("records")
+        } else {
+            root.join("runs")
+        };
+        RunPaths::new(records.join(id), id).unwrap()
     }
 
     fn node(&self, id: &str) -> taskfleet_core::Node {
@@ -381,7 +405,19 @@ struct ReadyPi {
 
 impl ReadyPi {
     fn new() -> Self {
+        Self::with_layout(false)
+    }
+
+    fn with_layout(isolated: bool) -> Self {
         let mut f = Fixture::new();
+        if isolated {
+            checked(
+                f.cmd()
+                    .args(["run", "init-isolated", "--json"])
+                    .output()
+                    .unwrap(),
+            );
+        }
         f.pi = true;
         let id = f.publish();
         let paths = f.paths(&id);

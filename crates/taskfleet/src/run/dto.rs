@@ -275,6 +275,9 @@ pub enum AgentSelectionView<'a> {
 #[derive(Serialize)]
 pub struct RunSummary {
     pub run_id: String,
+    /// Record directory relative to the logical Taskfleet home in a partitioned layout.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub run_root: Option<String>,
     pub kind: String,
     /// How-run state (`autonomous` | `interactive`), from the explicit
     /// `--interactive` flag at create — NOT a progress signal. Surfaced here so an
@@ -442,6 +445,11 @@ impl RunSummary {
     }
 
     #[must_use]
+    pub fn with_run_root(mut self, paths: &taskfleet_core::RunPaths) -> Self {
+        self.run_root = crate::run::transcripts::run_root_locator(paths);
+        self
+    }
+
     pub fn with_node_transcripts(
         mut self,
         views: Vec<crate::run::transcripts::NodeTranscript>,
@@ -610,6 +618,7 @@ impl From<&Manifest> for RunSummary {
             model_refusal: m.model_launch.refusal.clone(),
             model_refusal_history: m.model_launch.refusal_history.clone(),
             node_transcripts: Vec::new(),
+            run_root: None,
             node_count: m.node_count,
             created_by_run_id: m.created_by_run_id.as_ref().map(ToString::to_string),
             created_by_session: m.created_by_session.clone(),

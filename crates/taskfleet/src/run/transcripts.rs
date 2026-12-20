@@ -155,7 +155,7 @@ fn structured_pi(root: &Path, paths: &RunPaths, node: &Node) -> Option<NodeTrans
     let cwd = evidence
         .map(|e| e.original_cwd.as_str())
         .or(node.worktree_path.as_deref());
-    let live_path = format!("runs/{}/{STRUCTURED_PI_FILE}", paths.run_id);
+    let live_path = paths.root.strip_prefix(root).ok()?.join(STRUCTURED_PI_FILE);
     let bound = session.zip(cwd);
     Some(NodeTranscript {
         node_id: node.node_id.to_string(),
@@ -168,7 +168,7 @@ fn structured_pi(root: &Path, paths: &RunPaths, node: &Node) -> Option<NodeTrans
         capture_status: evidence.map(|e| e.status),
         live: observe_structured(
             root,
-            bound.map(|_| live_path.as_str()),
+            bound.and_then(|_| live_path.to_str()),
             "state-root",
             session.unwrap_or_default(),
             cwd.unwrap_or_default(),
@@ -183,6 +183,17 @@ fn structured_pi(root: &Path, paths: &RunPaths, node: &Node) -> Option<NodeTrans
             cwd.unwrap_or_default(),
         ),
     })
+}
+
+/// Resolve archive locators without asking a reader to guess the run's store.
+pub(crate) fn run_root_locator(paths: &RunPaths) -> Option<String> {
+    logical_relative(&paths.root)?.to_str().map(str::to_owned)
+}
+
+fn logical_relative(path: &Path) -> Option<&Path> {
+    let stores = crate::store::active()?;
+    path.strip_prefix(stores.root(crate::store::Owner::Legacy))
+        .ok()
 }
 
 pub(crate) fn views(
@@ -246,6 +257,19 @@ pub(crate) fn views(
             }
         })
         .collect();
+    // Validate against the physical store (its private-mode boundary), but
+    // keep the public `state-root` anchor relative to TASKFLEET_HOME.
+    if let Some(prefix) = logical_relative(root) {
+        for view in &mut views {
+            if let Some(path) = &mut view.live.path {
+                *path = prefix
+                    .join(&*path)
+                    .to_str()
+                    .expect("store and recorded path are UTF-8")
+                    .to_owned();
+            }
+        }
+    }
     views.sort_by(|a, b| a.node_id.cmp(&b.node_id));
     views
 }

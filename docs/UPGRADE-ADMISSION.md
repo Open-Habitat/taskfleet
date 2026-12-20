@@ -44,7 +44,8 @@ not to a binary found on PATH. An unavailable writer still permits inspection;
 its mutations refuse rather than falling back to the native reducer.
 
 Before selecting this router, switch clients from fixed `runs/` reads to
-`run list`, `run show`, `run wait`, and `event tail`. Pin the router explicitly,
+`run list`, `run show`, `run wait`, and `event tail`. For archived and live Pi
+files, use the [transcript locators](RUN-TRANSCRIPTS.md) in the read views. Pin the router explicitly,
 even with a personal CLI earlier on PATH. Always select the canonical logical
 home with `TASKFLEET_HOME`, never the physical store or a symlink alias.
 

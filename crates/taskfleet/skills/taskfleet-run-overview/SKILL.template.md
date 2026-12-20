@@ -8,10 +8,9 @@ schema_version: 1
 
 # taskfleet-run-overview
 
-`taskfleet` owns the state of agent runs. Every run lives under
-`~/.taskfleet/runs/<run-id>/` as an append-only event log plus projections,
-and the read verbs expose that state so you never have to reconstruct it from
-git, tmux, or a process table. The point of reading it is to answer honestly
+`taskfleet` owns the state of agent runs. Its read verbs expose every store
+in the logical home, so no client needs to guess a record path or reconstruct
+state from git, tmux, or a process table. The point of reading it is to answer honestly
 what a run is doing, whether its work has landed in the source branch, and
 what, if anything, somebody has to do next.
 

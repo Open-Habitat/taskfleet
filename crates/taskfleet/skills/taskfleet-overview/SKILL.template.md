@@ -10,11 +10,10 @@ schema_version: 1
 
 `taskfleet` is the state owner for AI-agent workflows on a developer's machine.
 It spawns an agent into an isolated git worktree, supervises it with a per-run
-process, and merges its work back. Every workflow is a **run** with canonical
-state under `<taskfleet home>/runs/<run-id>/` (the home is `TASKFLEET_HOME`,
-default `~/.taskfleet`): an append-only `events.jsonl` plus projections such as
-`manifest.json` and `nodes/`. Any command or UI reading a run reads that same
-truth. Every other bundled `taskfleet-*` and `worktree-*` skill assumes the
+process, and merges its work back. Every workflow is a **run** with an
+append-only event log and projections in its owning store under
+`TASKFLEET_HOME` (default `~/.taskfleet`). Read runs through the CLI; records
+from different releases can live in different stores. Every other bundled `taskfleet-*` and `worktree-*` skill assumes the
 vocabulary here.
 
 The binary's `--help` text is the authoritative description of every verb and

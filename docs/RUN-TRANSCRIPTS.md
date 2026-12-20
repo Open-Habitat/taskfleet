@@ -41,14 +41,17 @@ Each row has:
 
 `live.anchor` is always `state-root`: resolve its relative path against the
 selected Taskfleet home (`TASKFLEET_HOME`, normally `~/.taskfleet`).
-`original.anchor` is always `run-root`: resolve against
-`<state-root>/runs/<full-run-id>/`. These are the same conventions as the raw
-`WorkerEvidence.live_session_path` and `WorkerEvidence.transcript_path`,
-respectively. Never resolve either against cwd, the checkout, or Pi's ordinary
-session store. Example paths:
+`original.anchor` is always `run-root`: resolve against the record directory.
+In a partitioned home, `data.run_root` on `run show` and `data.runs[].run_root`
+on `run list` give that directory relative to the logical home. If `run_root`
+is absent, use the standalone `<state-root>/runs/<full-run-id>/` layout.
+Live locators already include any store prefix; don't prepend `run_root` to
+them. Use these locators instead of raw projection paths, which can be
+relative to a physical store. Never resolve either against cwd, the checkout,
+or Pi's ordinary session store. Example paths:
 
 ```text
-live:     .creating/pi-sessions/<run-id>/pi-session-<uuid>.jsonl
+live:     formats/5/.stage/pi-sessions/<run-id>/pi-session-<uuid>.jsonl
 original: evidence/n-0001/pi-session.original.jsonl
 ```
 
@@ -62,8 +65,9 @@ original: evidence/n-0001/pi-session.original.jsonl
 | `not-recorded` | No path recorded (legacy node, no session yet, or archive not yet committed) | `null` |
 | `unsupported` | No transcript discovery for this known non-Pi harness | `null` |
 
-For structured Pi the live locator is `runs/<run-id>/pi-rpc-session.jsonl`
-under `state-root`. It appears only once the owner has recorded the native
+For structured Pi the live locator is `<run_root>/pi-rpc-session.jsonl`
+under `state-root` (or `runs/<run-id>/pi-rpc-session.jsonl` in a standalone
+home). It appears only once the owner has recorded the native
 session binding and the private file validates against it. The adapter's
 resume handle is not used as a transcript locator. Archive evidence, if
 present, must match the attempt and session. The original archive is

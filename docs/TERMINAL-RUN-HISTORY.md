@@ -82,8 +82,9 @@ not a historical source-tip lookup.
 
 ## Three different resource lifetimes
 
-- **Run state:** `<state-root>/runs/<run-id>/manifest.json`, append-only
-  `events.jsonl` and `nodes/*.json` retain the run and terminal reports.
+- **Run state:** The record's `manifest.json`, append-only `events.jsonl`
+  and `nodes/*.json` retain the run and terminal reports. Use `run show`
+  or `run list` instead of assuming it lives under `runs/`.
 - **Worker evidence:** `evidence/<node-id>/` in that run retains the original
   native transcript, resume copy, final pane and terminal report when captured.
   Evidence capture precedes teardown; a failed capture vetoes cleanup and is
