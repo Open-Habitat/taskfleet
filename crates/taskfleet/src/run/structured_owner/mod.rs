@@ -2,6 +2,7 @@
 //! to the terminal watchdog. The run supervisor requests one unit and observes
 //! it; only the separately managed owner can touch the harness pipes.
 
+mod codex;
 mod duplex;
 mod manager;
 mod outbox;
@@ -44,8 +45,10 @@ pub(crate) enum Action {
         source: String,
         #[arg(long)]
         fixture: PathBuf,
-        #[arg(long)]
+        #[arg(long, conflicts_with = "codex_rpc_fixture")]
         pi_rpc_fixture: bool,
+        #[arg(long)]
+        codex_rpc_fixture: bool,
         #[arg(long)]
         key: String,
         #[arg(long)]
@@ -84,9 +87,19 @@ pub(crate) fn dispatch(action: Action) -> Result<(), CliError> {
             source,
             fixture,
             pi_rpc_fixture,
+            codex_rpc_fixture,
             key,
             no_hooks,
-        } => create(&repo, &source, &fixture, &key, no_hooks, pi_rpc_fixture),
+        } => {
+            let revision = if pi_rpc_fixture {
+                delivery::PI_RPC
+            } else if codex_rpc_fixture {
+                delivery::CODEX_RPC
+            } else {
+                delivery::FIXTURE
+            };
+            create(&repo, &source, &fixture, &key, no_hooks, revision)
+        }
         Action::Owner { run, generation } => owner::run(&exact(&run)?, generation),
         Action::HeldExec { run, generation } => owner::held_exec(&exact(&run)?, generation),
         Action::Cancel { run } => locked(&exact(&run)?, |paths, w, state| {
@@ -215,7 +228,7 @@ fn create(
     fixture: &Path,
     key: &str,
     no_hooks: bool,
-    pi_rpc_fixture: bool,
+    revision: &str,
 ) -> Result<(), CliError> {
     let root = crate::home::root_dir()?;
     fixture_opt_in()?;
@@ -246,14 +259,9 @@ fn create(
             "require a key and one newline-terminated fixture input frame (at most 4096 bytes)",
         ));
     }
-    if pi_rpc_fixture && !no_hooks {
-        return Err(error("Pi protocol fixtures require --no-hooks"));
+    if revision != delivery::FIXTURE && !no_hooks {
+        return Err(error("native protocol fixtures require --no-hooks"));
     }
-    let revision = if pi_rpc_fixture {
-        delivery::PI_RPC
-    } else {
-        delivery::FIXTURE
-    };
     let admission = admission::admit(&root)?;
     writer_fence::preflight(&root)?;
     let keys = root.join(".structured-fixtures");
@@ -303,7 +311,7 @@ fn create(
                     )
                 };
                 if prior.structured_request.as_ref().is_none_or(|value| {
-                    value != &signature && (pi_rpc_fixture || value != &legacy())
+                    value != &signature && (revision != delivery::FIXTURE || value != &legacy())
                 }) {
                     return Err(error(
                         "idempotency key already used for a different operation",
@@ -333,10 +341,10 @@ fn create(
             attempt: 0,
             generation: Uuid::new_v4(),
         };
-        let candidate = if pi_rpc_fixture {
-            pi::candidate(executable, executable_digest)
-        } else {
-            AttemptCandidate {
+        let candidate = match revision {
+            delivery::PI_RPC => pi::candidate(executable, executable_digest),
+            delivery::CODEX_RPC => codex::candidate(executable, executable_digest),
+            _ => AttemptCandidate {
                 candidate_index: 0,
                 harness: delivery::FIXTURE.into(),
                 executable: executable.into(),
@@ -347,7 +355,7 @@ fn create(
                 settings_sources: vec![],
                 trust_policy: "fixture-only".into(),
                 capabilities: vec!["correlated-delivery".into(), "typed-dialog".into()],
-            }
+            },
         };
         RunLock::with_lock(&stage, |w| {
             let append = |kind, node, data| taskfleet_core::append_and_apply_unlocked(w, &stage, kind, node, None, data);
@@ -411,6 +419,7 @@ enum Dispatch {
 fn is_fixture(a: &StructuredAttempt) -> bool {
     let c = &a.candidate;
     pi::qualified(c)
+        || codex::qualified(c)
         || (matches!(c.adapter_revision.as_str(), ADAPTER | delivery::FIXTURE)
             && c.harness == c.adapter_revision
             && c.trust_policy == "fixture-only")

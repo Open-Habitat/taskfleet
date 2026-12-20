@@ -204,6 +204,8 @@ pub(crate) fn dialog(
                 fields.insert("options".into(), serde_json::Value::Array(options.clone()));
             }
             serde_json::Value::Object(fields)
+        } else if a.candidate.adapter_revision == delivery::CODEX_RPC {
+            super::codex::dialog_view(&bytes)?
         } else {
             serde_json::Value::String(
                 String::from_utf8(bytes).map_err(|_| error("invalid private dialog detail"))?,

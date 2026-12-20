@@ -21,10 +21,12 @@ pub const EVENT: &str = "attempt.delivery";
 pub const FIXTURE: &str = "owner-fixture-v2";
 /// Pi 1.10 RPC protocol fixture; not a production compatibility admission.
 pub const PI_RPC: &str = "pi-rpc-v1";
+/// Codex app-server 0.156.1 fixture; not a production compatibility admission.
+pub const CODEX_RPC: &str = "codex-app-server-v1";
 
 /// Adapters that use the one-use delivery journal instead of the legacy fixture input.
 pub fn uses_outbox(revision: &str) -> bool {
-    matches!(revision, FIXTURE | PI_RPC)
+    matches!(revision, FIXTURE | PI_RPC | CODEX_RPC)
 }
 /// Per-request private body limit; separate count limits bound total intake.
 pub const MAX_BODY: usize = 32 * 1024;
@@ -58,6 +60,9 @@ pub enum Answer {
     Confirm,
     /// JSON string.
     Text,
+    /// JSON object mapping question IDs to answer strings; the private
+    /// method-specific detail binds keys and choices.
+    Questions,
     /// Zero-based index of an offered choice.
     Select {
         /// Number of offered choices.

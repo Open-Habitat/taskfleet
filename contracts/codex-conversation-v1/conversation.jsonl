@@ -1,0 +1,4 @@
+{"kind":"header","version":1,"run_id":"01mhk15320rsrhk6yh40zc15jq","node_id":"n-0001","attempt":0,"generation":"b7667c23-1ddc-4ed1-8c4c-e2b813059913","session_id":"01a00000-0000-7000-8000-000000000001","cwd":"/home/alice/project"}
+{"kind":"entry","entry":{"id":"assistant","parent_id":"first","timestamp":"2009-02-13T23:31:30Z","role":"assistant","text":"assistant-private","truncated":false}}
+{"kind":"entry","entry":{"id":"late-tool","parent_id":"third","timestamp":"2009-02-13T23:31:30Z","role":"tool","text":"Command execution: interrupted","truncated":false}}
+{"kind":"gap"}

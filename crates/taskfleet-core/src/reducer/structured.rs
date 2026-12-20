@@ -159,12 +159,7 @@ fn advance(a: &mut StructuredAttempt, change: AttemptChange, exited: bool) -> bo
             activity,
         } if a.session.is_some()
             && !exited
-            && (a.candidate.adapter_revision == delivery::PI_RPC
-                || matches!(
-                    activity,
-                    crate::structured::FixtureActivity::ToolStarted
-                        | crate::structured::FixtureActivity::ToolFinished
-                ))
+            && activity_allowed(&a.candidate.adapter_revision, activity)
             && observe(a, &observation) => {}
         AttemptChange::Contained { invocation_id }
             if invocation_id == a.claim.as_ref().map(|claim| claim.invocation_id) =>
@@ -174,6 +169,22 @@ fn advance(a: &mut StructuredAttempt, change: AttemptChange, exited: bool) -> bo
         _ => return false,
     }
     true
+}
+
+fn activity_allowed(revision: &str, activity: crate::structured::FixtureActivity) -> bool {
+    use crate::structured::FixtureActivity::{
+        CodexErrorCleared, CodexModelError, CodexRateLimit, CodexThreadUsage, PiErrorCleared,
+        PiModelError, PiRateLimit, PiUsage, ToolFinished, ToolStarted,
+    };
+    match activity {
+        ToolStarted | ToolFinished => true,
+        PiRateLimit | PiModelError | PiErrorCleared | PiUsage { .. } => {
+            revision == delivery::PI_RPC
+        }
+        CodexRateLimit | CodexModelError | CodexErrorCleared | CodexThreadUsage { .. } => {
+            revision == delivery::CODEX_RPC
+        }
+    }
 }
 
 // These facts remain in the journal. Keeping them out of schema-5 projections
@@ -330,7 +341,11 @@ pub(super) fn reduce_delivery(paths: &RunPaths, ev: &Event) -> Result<Vec<Projec
             | Fact::ExpireDialog { .. }
                 if ready => {}
             Fact::SentUnconfirmed { .. }
-                if ready && a.candidate.adapter_revision == delivery::PI_RPC => {}
+                if ready
+                    && matches!(
+                        a.candidate.adapter_revision.as_str(),
+                        delivery::PI_RPC | delivery::CODEX_RPC
+                    ) => {}
             Fact::Uncertain { .. } if !live => {}
             Fact::Withdraw { .. } => {}
             _ => return Err(fail("delivery is outside its authorization fence")),

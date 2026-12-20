@@ -1,8 +1,8 @@
 ---
 created: 2026-12-17
-updated: 2026-12-17
+updated: 2026-12-20
 type: task
-status: untriaged
+status: testing
 priority: normal
 provenance: chat
 source_ref: taskfleet:01ma1x31zk1hc3vg5d1z7ntv66/decision:structured-codex
@@ -21,6 +21,6 @@ ADR 0005 (`docs/decisions/0005-structured-workers.md`), step 8 of 9. Implement a
 
 ## Acceptance criteria
 
-- [ ] Fake stdio server tests initialization, policy mismatch, stale steer, typed approvals and user input, retry recovery, failed completion, interruption with late tool events, account limits and thread usage. No shared process or implicit approval.
-- [ ] Publish bounded private conversation entries and safe transcript references with consumer fixtures; reject foreign paths and stale writers. Test resume on a fresh process without replaying the brief.
+- [x] Fake stdio server tests initialization, policy mismatch, stale steer, typed approvals and user input, retry recovery, failed completion, interruption with late tool events, account limits and thread usage. No shared process or implicit approval.
+- [x] Publish bounded private conversation entries and safe transcript references with consumer fixtures; reject foreign paths and stale writers. Test resume on a fresh process without replaying the brief.
 - [ ] Before enabling, record a bounded authenticated smoke including successful tool use, approval, question, steer, interrupt, usage and resume. Document pinned compatibility, telemetry eligibility and rollback.

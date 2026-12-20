@@ -85,8 +85,12 @@ pub(super) fn encode(
             json!({"id": native, "kind": "reply", "dialog": dialog.ok_or_else(|| error("no native dialog"))?, "answer": answer})
         }
     };
+    json_line(&value)
+}
+
+pub(super) fn json_line(value: &serde_json::Value) -> Result<Vec<u8>, CliError> {
     let mut frame =
-        serde_json::to_vec(&value).map_err(|_| error("could not encode fixture frame"))?;
+        serde_json::to_vec(value).map_err(|_| error("could not encode structured frame"))?;
     if frame.len() > MAX_FRAME {
         return Err(error("outgoing frame exceeds its bound"));
     }

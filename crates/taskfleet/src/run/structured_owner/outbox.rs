@@ -289,7 +289,12 @@ pub(super) fn queue(
         ));
     }
     match target {
-        Target::FollowUp if a.candidate.adapter_revision != delivery::PI_RPC => {
+        Target::FollowUp
+            if !matches!(
+                a.candidate.adapter_revision.as_str(),
+                delivery::PI_RPC | delivery::CODEX_RPC
+            ) =>
+        {
             return Err(CliError::user(
                 "delivery_unsupported",
                 "adapter does not support follow-up input",
@@ -299,7 +304,11 @@ pub(super) fn queue(
             std::str::from_utf8(bytes).map_err(|_| error("message must be UTF-8"))?;
         }
         Target::Reply { dialog } => {
-            validate_answer(state.ledger.dialogs[&dialog].dialog.answer, bytes)?;
+            if a.candidate.adapter_revision == delivery::CODEX_RPC {
+                super::codex::validate_reply(&dialog_detail(paths, dialog)?, bytes)?;
+            } else {
+                validate_answer(state.ledger.dialogs[&dialog].dialog.answer, bytes)?;
+            }
         }
         Target::Initial => return Err(error("initial input requires private staging")),
     }
@@ -340,6 +349,7 @@ fn validate_answer(expected: Answer, bytes: &[u8]) -> Result<(), CliError> {
     let valid = match expected {
         Answer::Confirm => answer.is_boolean(),
         Answer::Text => answer.is_string(),
+        Answer::Questions => false, // Requires method-specific private detail.
         Answer::Select { choices } => answer.as_u64().is_some_and(|i| i < u64::from(choices)),
     };
     if !valid {

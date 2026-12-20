@@ -223,6 +223,17 @@ pub enum FixtureActivity {
         /// Observed total (missing message usage is not charged).
         total_tokens: u64,
     },
+    /// A final Codex model error, without provider text.
+    CodexModelError,
+    /// A final Codex quota or rate limit failure.
+    CodexRateLimit,
+    /// A new Codex turn, recovery, or interruption superseded the error.
+    CodexErrorCleared,
+    /// Latest cumulative snapshot for the native thread, not an attempt charge.
+    CodexThreadUsage {
+        /// Native cumulative total (not the sum of last and total).
+        total_tokens: u64,
+    },
 }
 
 /// Reserved journal-only control facts for the internal owner path.

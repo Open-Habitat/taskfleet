@@ -23,11 +23,15 @@ use taskfleet_core::RunPaths;
 use uuid::Uuid;
 
 use super::{
-    append, digest, duplex, error, locked, manager, outbox, pi, request, transition, uid,
+    append, codex, digest, duplex, error, locked, manager, outbox, pi, request, transition, uid,
     writer_fence, Dispatch, Fact,
 };
 use crate::error::CliError;
+use crate::run::transcripts::codex_history::History;
 
+#[cfg(test)]
+#[path = "codex_tests.rs"]
+mod codex_tests;
 #[cfg(test)]
 #[path = "delivery_tests.rs"]
 mod delivery_tests;
@@ -259,7 +263,7 @@ fn observe(a: &StructuredAttempt) -> Result<OwnerObservation, CliError> {
 
 pub(super) fn run(paths: &RunPaths, generation: Uuid) -> Result<(), CliError> {
     let _writer = attempt_lock(&paths.root, 3, "structured-n-0001.lock")?;
-    let (epoch, checkout, is_pi) = locked(paths, |_, _, s| {
+    let (epoch, checkout, is_pi, is_codex) = locked(paths, |_, _, s| {
         let a = s.attempt()?;
         if a.epoch.generation != generation || a.claim.is_some() || a.contained {
             return Err(error("generation cannot be claimed"));
@@ -271,6 +275,7 @@ pub(super) fn run(paths: &RunPaths, generation: Uuid) -> Result<(), CliError> {
                 .clone()
                 .ok_or_else(|| error("no prepared checkout"))?,
             pi::qualified(&a.candidate),
+            codex::qualified(&a.candidate),
         ))
     })?;
     let unit = manager::unit(&epoch);
@@ -304,12 +309,18 @@ pub(super) fn run(paths: &RunPaths, generation: Uuid) -> Result<(), CliError> {
     let session_dir = crate::linux_lifetime::private_dir()?;
     let session_identity = if is_pi {
         pi::session_path(paths)
+    } else if is_codex {
+        // Every start/resume in this isolated store takes the same lease.
+        codex::home(paths)
     } else {
         PathBuf::from(&checkout)
     };
     let session_key = format!("session-{}.lock", super::home_digest(&session_identity));
     let _session = attempt_lock(&session_dir, 2, &session_key)?;
     let pi_session = is_pi.then(|| pi::prepare(paths, &checkout)).transpose()?;
+    if is_codex {
+        codex::prepare(paths)?;
+    }
     let child = crate::self_exec::command()
         .map_err(error)?
         .args([
@@ -340,6 +351,7 @@ pub(super) fn run(paths: &RunPaths, generation: Uuid) -> Result<(), CliError> {
     })?;
     let mut pipes = Pipes::take(&mut child.0);
     pipes.pi_session = pi_session;
+    pipes.codex = is_codex;
     let exit = if let Ok(exit) =
         pipes.operate(paths, &listener, &epoch, &claim, &checkout, &mut child.0)
     {
@@ -464,6 +476,19 @@ pub(super) fn held_exec(paths: &RunPaths, generation: Uuid) -> Result<(), CliErr
         verify_executable()?;
         cmd.env("HOME", &paths.root);
         pi::configure(&mut cmd, paths, &expected);
+    } else if codex::qualified(&candidate) {
+        unsafe { libc::umask(0o077) };
+        let mut probe = Command::new(path);
+        probe
+            .current_dir(&paths.root)
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("HOME", codex::home(paths))
+            .env("CODEX_HOME", codex::home(paths))
+            .arg("--version");
+        codex::check_version(probe)?;
+        verify_executable()?;
+        codex::configure(&mut cmd, paths)?;
     } else if let Some(home) = std::env::var_os("HOME") {
         cmd.env("HOME", home);
     }
@@ -494,6 +519,21 @@ struct Pipes {
     frame: duplex::Frames,
     stderr_tail: duplex::StderrTail,
     pi_session: Option<AttemptSession>,
+    codex: bool,
+}
+
+enum Native {
+    Pi(Box<pi::Adapter>),
+    Codex(Box<codex::Adapter>),
+}
+
+impl Native {
+    fn can_encode(&self, target: Target) -> bool {
+        match self {
+            Self::Pi(p) => p.can_encode(target),
+            Self::Codex(c) => c.can_encode(target),
+        }
+    }
 }
 
 impl Pipes {
@@ -505,6 +545,7 @@ impl Pipes {
             frame: duplex::Frames::default(),
             stderr_tail: duplex::StderrTail::default(),
             pi_session: None,
+            codex: false,
         }
     }
 
@@ -534,11 +575,22 @@ impl Pipes {
         let mut closing_since = None;
         let mut last_progress = Instant::now();
         let mut writer = duplex::Writer::default();
-        let mut pi = self
-            .pi_session
-            .take()
-            .map(|session| pi::Adapter::start(session, &mut writer))
-            .transpose()?;
+        let mut native = if let Some(session) = self.pi_session.take() {
+            Some(Native::Pi(Box::new(pi::Adapter::start(
+                session,
+                &mut writer,
+            )?)))
+        } else if self.codex {
+            Some(Native::Codex(Box::new(codex::Adapter::start(
+                checkout,
+                &codex::home(paths),
+                None,
+                &mut writer,
+            )?)))
+        } else {
+            None
+        };
+        let mut history = None;
         let mut next_maintenance = Instant::now();
         let result = (|| loop {
             let s = snapshot()?;
@@ -587,8 +639,32 @@ impl Pipes {
                         return Err(error("cancelled while observing fixture"));
                     }
                     let a = s.attempt()?;
-                    if let Some(pi) = pi.as_mut() {
-                        return Self::incoming_pi(paths, w, &s, &mut writer, pi, bytes, checkout);
+                    match native.as_mut() {
+                        Some(Native::Pi(pi)) => {
+                            return Self::incoming_pi(
+                                paths,
+                                w,
+                                &s,
+                                &mut writer,
+                                pi,
+                                bytes,
+                                checkout,
+                            )
+                        }
+                        Some(Native::Codex(codex)) => {
+                            let record = serde_json::from_slice(bytes)
+                                .map_err(|_| error("malformed Codex frame"))?;
+                            return Self::incoming_codex(
+                                paths,
+                                w,
+                                &s,
+                                &mut writer,
+                                codex,
+                                &record,
+                                &mut history,
+                            );
+                        }
+                        None => (),
                     }
                     if s.v2() && bytes.starts_with(b"{") {
                         return Self::incoming(paths, w, &s, &mut writer, bytes);
@@ -646,11 +722,19 @@ impl Pipes {
                         return Err(error("fixture exited with unresolved delivery"));
                     }
                 }
-                if let Some(pi) = pi.as_mut() {
-                    locked(paths, |paths, w, s| {
+                match native.as_mut() {
+                    Some(Native::Pi(pi)) => locked(paths, |paths, w, s| {
                         current(&s, epoch, claim)?;
                         Self::publish_pi(paths, w, &s, pi, true)
-                    })?;
+                    })?,
+                    Some(Native::Codex(codex)) => locked(paths, |paths, w, s| {
+                        current(&s, epoch, claim)?;
+                        if let Some(history) = history.as_mut() {
+                            history.close(paths, w, !status.success() || !codex.drained())?;
+                        }
+                        Ok(())
+                    })?,
+                    None => (),
                 }
                 return Ok(status);
             }
@@ -675,10 +759,10 @@ impl Pipes {
                 // slow child holds the only serialized writer in WouldBlock.
                 let progress = locked(paths, |paths, w, s| {
                     current(&s, epoch, claim)?;
-                    if let Some(pi) = pi.as_mut() {
+                    if let Some(Native::Pi(pi)) = native.as_mut() {
                         Self::publish_pi(paths, w, &s, pi, false)?;
                     }
-                    Self::next_write(paths, w, &s, &mut writer, pi.as_mut())
+                    Self::next_write(paths, w, &s, &mut writer, native.as_mut())
                 });
                 progress?;
                 let was_writing = writer.writing();
@@ -704,12 +788,20 @@ impl Pipes {
         // only at the top of a poll. All of these exits get the same bounded
         // native control attempt before manager containment. Never splice a
         // control into a partial write or race pending prompt preflight.
-        if result.is_err()
-            && pi.as_ref().is_some_and(pi::Adapter::can_abort)
-            && !writer.writing()
-            && snapshot().is_ok_and(|s| s.cancelled)
-        {
-            self.abort_pi();
+        if result.is_err() {
+            if let Some(history) = history.as_mut() {
+                let _ = locked(paths, |paths, w, s| {
+                    current(&s, epoch, claim)?;
+                    history.close(paths, w, true)
+                });
+            }
+            if !writer.writing() && snapshot().is_ok_and(|s| s.cancelled) {
+                match native.as_mut() {
+                    Some(Native::Pi(pi)) if pi.can_abort() => self.abort_pi(),
+                    Some(Native::Codex(codex)) => self.abort_codex(codex),
+                    _ => (),
+                }
+            }
         }
         result
     }
@@ -719,7 +811,7 @@ impl Pipes {
         w: &taskfleet_core::LockedRun<'_>,
         s: &super::State,
         writer: &mut duplex::Writer,
-        pi: Option<&mut pi::Adapter>,
+        adapter: Option<&mut Native>,
     ) -> Result<(), CliError> {
         let a = s.attempt()?;
         if s.fenced() {
@@ -736,9 +828,7 @@ impl Pipes {
                 "dialog expired; stopping the attempt without assuming approval",
             ));
         }
-        if pi
-            .as_ref()
-            .is_some_and(|p| p.queue_stranded() && !p.has_pending_command())
+        if matches!(&adapter, Some(Native::Pi(pi)) if pi.queue_stranded() && !pi.has_pending_command())
         {
             // Pi can accept a steer after the observed turn settles. Its
             // receipt stays accepted, but no later prompt can consume it.
@@ -749,7 +839,8 @@ impl Pipes {
         }
         let queued = || {
             s.ledger.queued(&a.epoch).filter(|r| {
-                s.ledger.can_claim(r, now) && pi.as_ref().is_none_or(|p| p.can_encode(r.target))
+                s.ledger.can_claim(r, now)
+                    && adapter.as_ref().is_none_or(|p| p.can_encode(r.target))
             })
         };
         // Control has its own queue quota and is selected before ordinary
@@ -766,8 +857,8 @@ impl Pipes {
             _ => None,
         };
         let body = outbox::payload(paths, r)?;
-        let acknowledged = pi.is_none() || dialog.is_none();
-        let bytes = if let Some(pi) = pi {
+        let acknowledged = adapter.is_none() || dialog.is_none();
+        let bytes = if let Some(adapter) = adapter {
             let detail = match r.target {
                 Target::Reply { dialog } => {
                     let pending = &s.ledger.dialogs[&dialog].dialog;
@@ -779,7 +870,10 @@ impl Pipes {
                 }
                 _ => None,
             };
-            pi.encode(native, r.target, detail, &body)?
+            match adapter {
+                Native::Pi(pi) => pi.encode(native, r.target, detail, &body)?,
+                Native::Codex(codex) => codex.encode(native, r.target, detail, &body)?,
+            }
         } else {
             duplex::encode(native, r.target, dialog, &body)?
         };
@@ -931,7 +1025,7 @@ impl Pipes {
                     return Err(error("Pi refused initial input"));
                 }
                 if clear_error {
-                    Self::pi_observe(paths, w, a, FixtureActivity::PiErrorCleared)?;
+                    Self::observe_activity(paths, w, a, FixtureActivity::PiErrorCleared)?;
                 }
             }
             pi::Incoming::Dialog { dialog, detail } => {
@@ -948,7 +1042,107 @@ impl Pipes {
         Ok(())
     }
 
-    fn pi_observe(
+    fn incoming_codex(
+        paths: &RunPaths,
+        w: &taskfleet_core::LockedRun<'_>,
+        s: &super::State,
+        writer: &mut duplex::Writer,
+        codex: &mut codex::Adapter,
+        record: &serde_json::Value,
+        history: &mut Option<History>,
+    ) -> Result<(), CliError> {
+        let a = s.attempt()?;
+        if record.get("method").is_none() {
+            let id = record["id"]
+                .as_str()
+                .and_then(|id| Uuid::parse_str(id).ok());
+            if id.is_some()
+                && s.ledger.receipts.values().any(|r| {
+                    r.epoch == a.epoch
+                        && r.native == id
+                        && match r.phase {
+                            Phase::Accepted => {
+                                record["result"].is_object() && record.get("error").is_none()
+                            }
+                            Phase::Rejected => {
+                                record["error"]["code"].is_i64() && record.get("result").is_none()
+                            }
+                            _ => false,
+                        }
+                })
+            {
+                return Ok(());
+            }
+        }
+        match codex.receive(record, writer, s.ledger.began(&a.epoch))? {
+            codex::Incoming::None => (),
+            codex::Incoming::Bound(session) => {
+                let checkout = s
+                    .node
+                    .worktree_path
+                    .as_deref()
+                    .ok_or_else(|| error("no Codex checkout"))?;
+                *history = Some(History::create(paths, w, &a.epoch, &session, checkout)?);
+                transition(
+                    paths,
+                    w,
+                    &a.epoch,
+                    AttemptChange::SessionBound {
+                        observation: observe(a)?,
+                        session,
+                    },
+                )?;
+            }
+            codex::Incoming::Ack {
+                id: native,
+                accepted,
+            } => {
+                let id = writer
+                    .ack(native, Instant::now())
+                    .ok_or_else(|| error("uncorrelated or late Codex acknowledgement"))?;
+                super::direct::crash_at("delivery-ack-received");
+                s.delivery(
+                    paths,
+                    w,
+                    Delivery::Ack {
+                        id,
+                        native,
+                        accepted,
+                    },
+                )?;
+                super::direct::crash_at("delivery-ack-committed");
+                if !accepted && s.ledger.receipts[&id].target == Target::Initial {
+                    return Err(error("Codex refused initial input"));
+                }
+            }
+            codex::Incoming::Dialog { dialog, detail } => {
+                outbox::pending_dialog(paths, w, s, dialog, &detail)?;
+            }
+            codex::Incoming::Resolved(native) => {
+                if s.ledger.dialogs.values().any(|d| {
+                    d.epoch == a.epoch && d.dialog.native == native && s.ledger.active_dialog(d)
+                }) {
+                    // The peer resolved the request without a complete reply
+                    // from this writer. Do not send queued consent or guess
+                    // which native decision released the callback.
+                    return Err(error("Codex closed an unanswered dialog"));
+                }
+            }
+            codex::Incoming::Entry(entry) => history
+                .as_mut()
+                .ok_or_else(|| error("Codex history is not bound"))?
+                .entry(paths, w, entry)?,
+        }
+        for activity in [codex.error_change(), codex.usage_change()]
+            .into_iter()
+            .flatten()
+        {
+            Self::observe_activity(paths, w, a, activity)?;
+        }
+        Ok(())
+    }
+
+    fn observe_activity(
         paths: &RunPaths,
         w: &taskfleet_core::LockedRun<'_>,
         a: &StructuredAttempt,
@@ -961,7 +1155,7 @@ impl Pipes {
             .structured_attempt
             .as_deref()
             .filter(|current| current.epoch == a.epoch)
-            .ok_or_else(|| error("Pi observation epoch changed"))?;
+            .ok_or_else(|| error("structured observation epoch changed"))?;
         transition(
             paths,
             w,
@@ -993,7 +1187,7 @@ impl Pipes {
             .into_iter()
             .flatten()
         {
-            Self::pi_observe(paths, w, a, activity)?;
+            Self::observe_activity(paths, w, a, activity)?;
         }
         if let Some((state, active_tool_count)) = pi.sample(Instant::now(), dialog_open, shutdown) {
             use taskfleet_core::telemetry::{self, TelemetryUpdate};
@@ -1017,6 +1211,35 @@ impl Pipes {
             );
         }
         Ok(())
+    }
+
+    fn abort_codex(&mut self, codex: &mut codex::Adapter) {
+        // The committed cancellation fence, not this best-effort write,
+        // withdraws input. The manager still proves descendant containment.
+        let id = Uuid::new_v4();
+        let Ok(Some(bytes)) = codex.interrupt(id) else {
+            return;
+        };
+        let mut writer = duplex::Writer::default();
+        writer.install(id, id, bytes, Instant::now());
+        let end = Instant::now() + Duration::from_millis(750);
+        let mut discard = [0; 4096];
+        while Instant::now() < end {
+            if writer.writing() && writer.tick(&mut self.input, Instant::now()).is_err() {
+                return;
+            }
+            // Give the server time to observe the interrupt before SIGTERM.
+            // Discard native traffic after the durable cancellation fence;
+            // even an interrupt ack does not prove that tools have stopped.
+            let drained = self.output.read(&mut discard);
+            let _ = self.stderr.read(&mut discard);
+            match drained {
+                Ok(0) => return,
+                Ok(_) => (),
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => std::thread::sleep(TICK),
+                Err(_) => return,
+            }
+        }
     }
 
     fn abort_pi(&mut self) {

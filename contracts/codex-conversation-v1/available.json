@@ -1,0 +1,18 @@
+{
+  "node_id": "n-0001",
+  "harness": "codex",
+  "attempt": 0,
+  "session_id": "01a00000-0000-7000-8000-000000000001",
+  "generation": "b7667c23-1ddc-4ed1-8c4c-e2b813059913",
+  "original_cwd": "/home/alice/project",
+  "worktree_path": "/home/alice/project",
+  "support": "supported",
+  "capture_status": null,
+  "live": { "anchor": "state-root", "path": null, "availability": "not-recorded" },
+  "original": {
+    "anchor": "run-root",
+    "path": "codex-n-0001-0-conversation.jsonl",
+    "availability": "available",
+    "format": "codex-conversation-v1"
+  }
+}

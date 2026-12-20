@@ -334,15 +334,20 @@ pub fn detect(
     error.wakes_wait(error.last_write, now).then_some(error)
 }
 
-// The Pi adapter tells final failure after retry/recovery rather than waiting
-// for a quiet transcript. Read only observed facts of the current epoch.
+// Structured adapters tell final failure rather than waiting for a quiet
+// transcript. Read only observed facts of the current epoch.
 fn structured_turn_error(paths: &RunPaths, node: &Node, applied_seq: u64) -> Option<LastTurnError> {
     use taskfleet_core::structured::{
         delivery, AttemptChange, AttemptControl, AttemptControlFact, AttemptTransition,
         FixtureActivity, ATTEMPT_CONTROL, ATTEMPT_TRANSITION,
     };
     let attempt = node.structured_attempt.as_deref()?;
-    if attempt.contained || attempt.candidate.adapter_revision != delivery::PI_RPC {
+    if attempt.contained
+        || !matches!(
+            attempt.candidate.adapter_revision.as_str(),
+            delivery::PI_RPC | delivery::CODEX_RPC
+        )
+    {
         return None;
     }
     for event in taskfleet_core::read_all_events(&paths.events())
@@ -391,7 +396,17 @@ fn structured_turn_error(paths: &RunPaths, node: &Node, applied_seq: u64) -> Opt
                 FixtureActivity::PiModelError => {
                     (TurnErrorKind::ModelError, "Pi reported a final model error")
                 }
-                FixtureActivity::PiErrorCleared => return None,
+                FixtureActivity::CodexRateLimit => (
+                    TurnErrorKind::RateLimit,
+                    "Codex reported a final quota or rate limit error",
+                ),
+                FixtureActivity::CodexModelError => (
+                    TurnErrorKind::ModelError,
+                    "Codex reported a final model error",
+                ),
+                FixtureActivity::PiErrorCleared | FixtureActivity::CodexErrorCleared => {
+                    return None
+                }
                 _ => continue,
             };
             return Some(LastTurnError {

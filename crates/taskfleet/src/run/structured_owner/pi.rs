@@ -301,6 +301,7 @@ impl Adapter {
             let value = match answer {
                 Answer::Confirm => json!({"confirmed":boolean(&payload)?}),
                 Answer::Text => json!({"value":text(&payload)?}),
+                Answer::Questions => return Err(error("unexpected Codex answer type for Pi")),
                 Answer::Select { .. } => {
                     let options = decode(&detail)?;
                     let index = payload

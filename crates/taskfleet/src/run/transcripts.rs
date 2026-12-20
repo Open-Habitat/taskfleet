@@ -10,6 +10,8 @@ use std::path::{Component, Path};
 use serde::Serialize;
 use taskfleet_core::{EvidenceStatus, Manifest, Node, RunPaths};
 
+pub(super) mod codex_history;
+
 pub(super) const STRUCTURED_PI_FILE: &str = "pi-rpc-session.jsonl";
 
 #[derive(Debug, Serialize)]
@@ -17,6 +19,8 @@ pub struct TranscriptPath {
     pub anchor: &'static str,
     pub path: Option<String>,
     pub availability: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub format: Option<&'static str>,
 }
 
 #[derive(Debug, Serialize)]
@@ -25,6 +29,8 @@ pub struct NodeTranscript {
     pub harness: Option<String>,
     pub attempt: Option<u32>,
     pub session_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub generation: Option<uuid::Uuid>,
     pub original_cwd: Option<String>,
     pub worktree_path: Option<String>,
     pub support: &'static str,
@@ -43,6 +49,7 @@ fn observe(
         anchor,
         path: None,
         availability: absent,
+        format: None,
     };
     let Some(path) = path else { return view };
     // Never expose a lexically escaping or absolute path as an anchored read hint.
@@ -72,13 +79,14 @@ fn observe_structured(
     base: &Path,
     path: Option<&str>,
     anchor: &'static str,
-    session: &str,
-    cwd: &str,
+    format: Option<&'static str>,
+    validate: impl FnOnce(std::fs::File) -> bool,
 ) -> TranscriptPath {
     let mut view = TranscriptPath {
         anchor,
         path: None,
         availability: "not-recorded",
+        format,
     };
     let Some(path) = path else { return view };
     view.availability = "unavailable";
@@ -124,20 +132,22 @@ fn observe_structured(
             && m.mode() & 0o7777 == 0o600
             && m.nlink() == 1
     });
-    let mut line = Vec::new();
-    if valid_file
-        && BufReader::new(file.take(4096))
-            .read_until(b'\n', &mut line)
-            .is_ok()
-        && line.last() == Some(&b'\n')
-        && serde_json::from_slice::<serde_json::Value>(&line).is_ok_and(|h| {
-            h["type"] == "session" && h["version"] == 3 && h["id"] == session && h["cwd"] == cwd
-        })
-    {
+    if valid_file && validate(file) {
         view.path = Some(path.to_owned());
         view.availability = "available";
     }
     view
+}
+
+fn valid_pi(file: std::fs::File, session: &str, cwd: &str) -> bool {
+    let mut line = Vec::new();
+    BufReader::new(file.take(4096))
+        .read_until(b'\n', &mut line)
+        .is_ok()
+        && line.last() == Some(&b'\n')
+        && serde_json::from_slice::<serde_json::Value>(&line).is_ok_and(|h| {
+            h["type"] == "session" && h["version"] == 3 && h["id"] == session && h["cwd"] == cwd
+        })
 }
 
 fn structured_pi(root: &Path, paths: &RunPaths, node: &Node) -> Option<NodeTranscript> {
@@ -162,6 +172,7 @@ fn structured_pi(root: &Path, paths: &RunPaths, node: &Node) -> Option<NodeTrans
         harness: Some("pi".into()),
         attempt: Some(a.epoch.attempt),
         session_id: session.map(str::to_owned),
+        generation: None,
         original_cwd: bound.map(|(_, cwd)| cwd.to_owned()),
         worktree_path: node.worktree_path.clone(),
         support: "supported",
@@ -170,8 +181,8 @@ fn structured_pi(root: &Path, paths: &RunPaths, node: &Node) -> Option<NodeTrans
             root,
             bound.and_then(|_| live_path.to_str()),
             "state-root",
-            session.unwrap_or_default(),
-            cwd.unwrap_or_default(),
+            None,
+            |file| valid_pi(file, session.unwrap_or_default(), cwd.unwrap_or_default()),
         ),
         original: observe_structured(
             &paths.root,
@@ -179,8 +190,43 @@ fn structured_pi(root: &Path, paths: &RunPaths, node: &Node) -> Option<NodeTrans
                 .and_then(|e| e.transcript_path.as_deref())
                 .filter(|p| Some(*p) != evidence.and_then(|e| e.resume_path.as_deref())),
             "run-root",
-            session.unwrap_or_default(),
-            cwd.unwrap_or_default(),
+            None,
+            |file| valid_pi(file, session.unwrap_or_default(), cwd.unwrap_or_default()),
+        ),
+    })
+}
+
+fn structured_codex(paths: &RunPaths, node: &Node) -> Option<NodeTranscript> {
+    let a = node.structured_attempt.as_deref()?;
+    if a.candidate.harness != "codex"
+        || a.candidate.adapter_revision != taskfleet_core::structured::delivery::CODEX_RPC
+    {
+        return None;
+    }
+    let bound = a.session.as_ref().zip(node.worktree_path.as_deref());
+    let filename = codex_history::filename(&a.epoch);
+    Some(NodeTranscript {
+        node_id: node.node_id.to_string(),
+        harness: Some("codex".into()),
+        attempt: Some(a.epoch.attempt),
+        session_id: a.session.as_ref().map(|s| s.session_id.clone()),
+        generation: Some(a.epoch.generation),
+        original_cwd: bound.map(|(_, cwd)| cwd.to_owned()),
+        worktree_path: node.worktree_path.clone(),
+        support: "supported",
+        capture_status: None,
+        // Codex exposes one run-root source both during and after the attempt.
+        live: observe(&paths.root, None, "state-root", "not-recorded"),
+        original: observe_structured(
+            &paths.root,
+            bound.map(|_| filename.as_str()),
+            "run-root",
+            Some(codex_history::FORMAT),
+            |file| {
+                bound.is_some_and(|(session, cwd)| {
+                    codex_history::valid(file, &a.epoch, session, cwd)
+                })
+            },
         ),
     })
 }
@@ -206,7 +252,7 @@ pub(crate) fn views(
         .iter()
         .map(|node| {
             if let Some(view) = (!manifest.transport.is_terminal())
-                .then(|| structured_pi(root, paths, node))
+                .then(|| structured_pi(root, paths, node).or_else(|| structured_codex(paths, node)))
                 .flatten()
             {
                 return view;
@@ -238,6 +284,7 @@ pub(crate) fn views(
                 harness,
                 attempt: evidence.map(|e| e.attempt),
                 session_id: evidence.map(|e| e.session_id.clone()),
+                generation: None,
                 original_cwd: evidence.map(|e| e.original_cwd.clone()),
                 worktree_path: node.worktree_path.clone(),
                 support,
