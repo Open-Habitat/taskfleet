@@ -96,13 +96,15 @@ TASKFLEET_HOME="$canonical_home" "$staged_router" run upgrade-lock --json \
 ```
 
 The gate verifies the retained 0.29.1 and its active layout. It keeps schema 4's
-policy intact and uses its legacy enrollment. Where no legacy writer was
-previously enrolled, repeat this command **after** schema 5 is active with an
-authenticated 0.28.0/0.28.1 executable and its digest to enroll late legacy
-work. This doesn't grant authority to a 0.29.0 executable that used `runs/`.
-Without staged or published legacy records, same-policy activation needs no
-new enrollment. Retain every existing enrolled writer even if its store is
-momentarily empty.
+policy intact and uses its legacy enrollment. If the isolated-4 home already
+has unqualified work in `runs/`, enroll its authenticated legacy writer with
+the 0.29.1 gate **before** the transition. If unqualified work arrives only
+after schema 5 is active, repeat the staged command with an authenticated
+0.28.0/0.28.1 executable and its digest. Do not enroll a different legacy pin
+with the older gate after that. Neither enrollment grants authority to a
+0.29.0 executable that used `runs/`. Without staged or published legacy
+records, no new enrollment is needed. Retain every enrolled writer even if
+its store is momentarily empty.
 
 The gate surveys each store against its owning schema. Waiting predecessor
 residents keep their existing supervisors; waiting native supervisors stop and
@@ -126,8 +128,10 @@ A failed activation is inhibited, not rolled back. Recover with the staged
 router and the original plan (`--recover --confirm-quiescent`; repeat the
 predecessor flags if the policy was not published). Restore altered or missing
 writer/launcher artifacts to their original bytes before recovery. Both older
-gates honor the inhibit marker but cannot recover a schema-5 activation. Do
-not remove the marker or policy to make an older gate accept the home.
+gates honor the inhibit marker but cannot recover a schema-5 activation.
+Likewise, finish any interrupted 0.29.1 activation with its original gate and
+plan before attempting this transition. Do not remove the marker or policy
+to make a different gate accept the home.
 
 To roll back the feature after publication, select terminal transport for new
 workers while retaining a schema-5-capable router, its continuation writers
@@ -189,7 +193,7 @@ override changes nothing, not even the marker.
 
 For a partitioned home, the gate applies the overrides below per physical
 store as described above; receipts and inhibition remain in the logical
-home. Native staged creations archive under `formats/4/abandoned/<id>/`.
+home. Native staged creations archive under `formats/5/abandoned/<id>/`.
 
 **`--allow-live-runs --target-state-schema <N>`** activates while runs are live,
 awaiting input, or mid-merge. Their supervisors and workers keep running the
@@ -232,19 +236,19 @@ each accepted run's `candidate-launch-*.sh` and reports
 `present_after_activation`), with a warning for any path missing after
 activation.
 
-**`--abandon-stale-creations`** handles an unpublished `.creating/runs/<id>`
-left by a creator that was killed before publication. Such a creation counts
+**`--abandon-stale-creations`** handles an unpublished creation left by a
+killed creator under `.creating/runs/` in standalone mode, or under
+`formats/5/.stage/records/` in a partitioned home. Such a creation counts
 as abandoned only when nothing that could still write it is alive: the
 exclusive admission gate is held (every participating creator holds it shared
 until publication), its staging `.lock` is free, its keyed materializer lease,
 if any, is released, no recorded supervisor, agent, or handshaked worker pid is
-live, and no `.creating/message-<id>-<attempt>.sock` still accepts connections.
+live, and no staged `message-<id>-<attempt>.sock` still accepts connections.
 Any probe that cannot decide refuses `upgrade_state_unverifiable`; a probe that
 finds a live writer refuses `upgrade_creation_live`. Nothing is deleted: the
-staging tree moves to `abandoned-creations/<id>/run` with its
-`.creating` control files (`message-<id>*`, `round-<id>-*.reported`) beside it
-and an `abandoned.json` that records
-the evidence and the original paths; restore it by renaming back while no
+staging tree becomes `run/` inside its archive (`abandoned-creations/<id>/`
+for standalone mode), with its control files and an `abandoned.json` recording
+the evidence and original paths beside it. Restore it by renaming back while no
 Taskfleet process uses the state root. The creation's git worktree and branch,
 if the materializer got that far, are left untouched. A worker launcher that
 `workmux add` started can outlive its killed creator and holds no lease. Its
@@ -256,10 +260,10 @@ retains its Git intent, pane and release records when moved aside. A keyed
 retry checks both locations; abandonment does not authorize dispatching a
 replacement worker. Structured staging with a launch intent or unapplied event
 tail also refuses; a prepared attempt with no request can be archived without
-granted launch authority. An unrecognized `.creating` entry is never treated
+granted launch authority. An unrecognized staging entry is never treated
 as a creation and still refuses.
 
-A control file whose run is published (`runs/<id>` exists) belongs to that
+A control file whose run is published in the same store belongs to that
 run and is never a creation: a live run refuses on its own, and a terminal
 run's adapter, socket, or round marker is an inert leftover that neither a
 plain gate nor the override touches. Terminal teardown removes them; releases
