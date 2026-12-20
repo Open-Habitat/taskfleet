@@ -9,6 +9,112 @@ use serde_json::{json, Value};
 use taskfleet_core::{append_and_apply_event, conversation::BorrowedWorkspace, RunPaths};
 
 #[test]
+fn codex_manual_profile_does_not_authorize_worker_or_automated_input() {
+    let home = common::TestHome::new();
+    let root = home.path().canonicalize().unwrap();
+    let native = root.join("codex-native");
+    common::create_private_dir_all(&native);
+    let config = |transport| {
+        fs::write(
+            root.join("config.toml"),
+            format!(
+                r#"
+[profiles.chat]
+description = "Manual Codex conversation"
+capability = "fast"
+residency = "local"
+transport = "{transport}"
+[[profiles.chat.agents]]
+harness = "codex"
+command = ["/example/pinned/codex"]
+[conversation.chat]
+manual_model = "fixture-model"
+codex_home = {native:?}
+"#
+            ),
+        )
+        .unwrap()
+    };
+    config("structured");
+    let cmd = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_taskfleet"))
+            .env_clear()
+            .env("HOME", &root)
+            .env("TASKFLEET_HOME", &root)
+            .env("PATH", "/usr/bin:/bin")
+            .current_dir(&root)
+            .args(args)
+            .arg("--json")
+            .output()
+            .unwrap()
+    };
+    let denied = |args: &[&str], code| {
+        let output = cmd(args);
+        assert!(!output.status.success(), "{args:?}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let result: Value =
+            serde_json::from_str(&stderr).unwrap_or_else(|_| panic!("{args:?}: {stderr}"));
+        assert_eq!(result["error"]["code"], code, "{args:?}: {stderr}");
+    };
+    let preview = cmd(&["run", "capabilities", "--profile", "chat"]);
+    assert!(preview.status.success(), "{:?}", preview.stderr);
+    let result: Value = serde_json::from_slice(&preview.stdout).unwrap();
+    for flag in ["interactive", "worker", "automated_input"] {
+        assert_eq!(result["data"][flag], false);
+    }
+    denied(
+        &[
+            "run",
+            "create",
+            "--kind",
+            "conversation",
+            "--interactive",
+            "--profile",
+            "chat",
+            "--title",
+            "Manual chat",
+            "--idempotency-key",
+            "chat",
+            "--dry-run",
+        ],
+        "conversation_inactive",
+    );
+    for transport in ["structured", "terminal"] {
+        config(transport);
+        denied(
+            &[
+                "run",
+                "create",
+                "--kind",
+                "spinoff",
+                "--profile",
+                "chat",
+                "--title",
+                "Not a worker",
+                "--dry-run",
+            ],
+            "conversation_policy_denied",
+        );
+    }
+    denied(
+        &[
+            "run",
+            "message",
+            "01a00000000000000000000000",
+            "--target",
+            "{}",
+            "--origin",
+            "automation",
+            "--idempotency-key",
+            "deny",
+            "--body-file",
+            "not-opened",
+        ],
+        "conversation_policy_denied",
+    );
+}
+
+#[test]
 fn dormant_conversation_has_no_worker_or_checkout_authority() {
     let home = common::TestHome::new();
     let root = home.path().canonicalize().unwrap();

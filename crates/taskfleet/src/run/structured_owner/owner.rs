@@ -279,7 +279,7 @@ pub(super) fn run(paths: &RunPaths, generation: Uuid) -> Result<(), CliError> {
                 .map(str::to_owned)
                 .ok_or_else(|| error("no prepared workspace"))?,
             (pi::qualified(&a.candidate) || pi::native(&a.candidate)).then(|| a.candidate.clone()),
-            codex::qualified(&a.candidate),
+            codex::qualified(&a.candidate) || codex::conversation(&a.candidate),
             claude::qualified(&a.candidate),
         ))
     })?;
@@ -308,7 +308,7 @@ pub(super) fn run(paths: &RunPaths, generation: Uuid) -> Result<(), CliError> {
             return Err(error("cancelled before child creation"));
         }
         if s.chat().is_some() {
-            conversation::policy(&s.manifest)?;
+            conversation::policy(&s.manifest, &s.attempt()?.candidate)?;
         }
         Ok(())
     })?;
@@ -318,8 +318,9 @@ pub(super) fn run(paths: &RunPaths, generation: Uuid) -> Result<(), CliError> {
     let session_identity = if pi_candidate.is_some() {
         pi::session_path(paths)
     } else if is_codex {
-        // Every start/resume in this isolated store takes the same lease.
-        codex::home(paths)
+        // A per-run lease; the durable conversation binding independently
+        // claims the exact native thread, not all threads in a profile.
+        paths.root.clone()
     } else {
         PathBuf::from(&checkout)
     };
@@ -342,7 +343,7 @@ pub(super) fn run(paths: &RunPaths, generation: Uuid) -> Result<(), CliError> {
             ))
         })
         .transpose()?;
-    if is_codex {
+    if is_codex && super::check_transport(paths)?.conversation.is_none() {
         codex::prepare(paths)?;
     }
     let child = crate::self_exec::command()
@@ -430,7 +431,7 @@ struct ChatProgress {
 
 impl ChatProgress {
     // Returns true when conversation control consumed this dispatch pass.
-    fn advance(
+    fn advance_pi(
         &mut self,
         paths: &RunPaths,
         w: &taskfleet_core::LockedRun<'_>,
@@ -513,6 +514,73 @@ impl ChatProgress {
                 )?;
                 Ok(true)
             }
+            _ => self.park(paths, w, s, writer),
+        }
+    }
+
+    fn advance_codex(
+        &mut self,
+        paths: &RunPaths,
+        w: &taskfleet_core::LockedRun<'_>,
+        s: &super::State,
+        codex: &mut codex::Adapter,
+        writer: &mut duplex::Writer,
+    ) -> Result<bool, CliError> {
+        let c = s.chat().expect("conversation caller");
+        let stopping = matches!(c.phase, Chat::Stopping { .. });
+        if matches!(
+            c.phase,
+            Chat::Busy { dialog: None, .. } | Chat::Stopping { .. }
+        ) && !writer.writing()
+            && !conversation::outstanding(s, Phase::Sending)
+        {
+            if let Some(outcome) = codex.outcome() {
+                self.stop = None;
+                self.stop_sent = false;
+                self.idle = None;
+                conversation::state_change(paths, w, s, ChatChange::Finished { outcome })?;
+                return Ok(true);
+            }
+        }
+        if stopping {
+            let (_, since) = self
+                .stop
+                .get_or_insert_with(|| (c.revision, Instant::now()));
+            if since.elapsed() >= Duration::from_secs(8) {
+                return Err(error(
+                    "Codex stop did not drain; preserving the conversation for recovery",
+                ));
+            }
+            // Wait for the observed turn ID even if Stop arrived before its
+            // start receipt. Do not splice a frame into an existing write.
+            if !self.stop_sent && !writer.writing() {
+                let id = Uuid::new_v4();
+                if let Some(frame) = codex.interrupt(id)? {
+                    writer.install(id, id, frame, Instant::now());
+                    self.stop_sent = true;
+                }
+            }
+            return Ok(true);
+        }
+        self.stop = None;
+        self.stop_sent = false;
+        if codex.can_park() {
+            self.park(paths, w, s, writer)
+        } else {
+            self.idle = None;
+            Ok(false)
+        }
+    }
+
+    fn park(
+        &mut self,
+        paths: &RunPaths,
+        w: &taskfleet_core::LockedRun<'_>,
+        s: &super::State,
+        writer: &duplex::Writer,
+    ) -> Result<bool, CliError> {
+        let c = s.chat().expect("conversation caller");
+        match &c.phase {
             Chat::Idle
                 if s.can_deliver()
                     && !writer.writing()
@@ -525,7 +593,7 @@ impl ChatProgress {
                 if *rev != c.revision {
                     (*rev, *since) = (c.revision, Instant::now());
                 }
-                if conversation::policy(&s.manifest)
+                if conversation::policy(&s.manifest, &s.attempt()?.candidate)
                     .is_ok_and(|interval| since.elapsed() >= interval)
                 {
                     conversation::state_change(paths, w, s, ChatChange::ParkRequested)?;
@@ -585,7 +653,7 @@ pub(super) fn held_exec(paths: &RunPaths, generation: Uuid) -> Result<(), CliErr
             return Err(error("held child has no current birth registration"));
         }
         if s.chat().is_some() {
-            conversation::policy(&s.manifest)?;
+            conversation::policy(&s.manifest, &a.candidate)?;
         }
         Ok((
             a.candidate.clone(),
@@ -659,19 +727,27 @@ pub(super) fn held_exec(paths: &RunPaths, generation: Uuid) -> Result<(), CliErr
                 );
         }
         pi::configure(&mut cmd, paths, &expected, &candidate);
-    } else if codex::qualified(&candidate) {
+    } else if codex::qualified(&candidate) || codex::conversation(&candidate) {
         unsafe { libc::umask(0o077) };
+        let native_home = if codex::conversation(&candidate) {
+            codex::verify_conversation(&candidate)?;
+            codex::native_home(&candidate)?.to_owned()
+        } else {
+            let home = codex::home(paths);
+            super::writer_fence::open_directory(&home, 4, false).map_err(error)?;
+            home
+        };
         let mut probe = Command::new(path);
         probe
             .current_dir(&paths.root)
             .env_clear()
             .env("PATH", "/usr/bin:/bin")
-            .env("HOME", codex::home(paths))
-            .env("CODEX_HOME", codex::home(paths))
+            .env("HOME", &native_home)
+            .env("CODEX_HOME", &native_home)
             .arg("--version");
         codex::check_version(probe)?;
         verify_executable()?;
-        codex::configure(&mut cmd, paths)?;
+        codex::configure(&mut cmd, &native_home);
     } else if let Some(home) = std::env::var_os("HOME") {
         cmd.env("HOME", home);
     }
@@ -774,11 +850,29 @@ impl Pipes {
                 require_available,
             )?)))
         } else if self.codex {
+            let a = before_exec.attempt()?;
+            let (home, binding, role) = if let Some(c) = before_exec.chat() {
+                let home = codex::native_home(&a.candidate)?;
+                let binding = c.binding.as_ref();
+                if let Some(b) = binding {
+                    conversation::verify_codex_binding(&a.candidate, b)?;
+                    taskfleet_core::conversation::verify_binding(paths, b)
+                        .map_err(super::from_core)?;
+                }
+                (
+                    home.to_owned(),
+                    binding.map(|b| &b.session),
+                    codex::Role::Conversation(&a.candidate.model),
+                )
+            } else {
+                (codex::home(paths), None, codex::Role::Worker)
+            };
             Some(Native::Codex(Box::new(codex::Adapter::start(
                 checkout,
-                &codex::home(paths),
-                None,
+                &home,
+                binding,
                 &mut writer,
+                role,
             )?)))
         } else if self.claude {
             Some(Native::Claude(claude::Adapter::start(
@@ -858,7 +952,7 @@ impl Pipes {
                         Some(Native::Codex(codex)) => {
                             let record = serde_json::from_slice(bytes)
                                 .map_err(|_| error("malformed Codex frame"))?;
-                            return Self::incoming_codex(
+                            Self::incoming_codex(
                                 paths,
                                 w,
                                 &s,
@@ -866,7 +960,11 @@ impl Pipes {
                                 codex,
                                 &record,
                                 &mut history,
-                            );
+                            )?;
+                            if let Some(chat) = s.chat().filter(|_| codex.is_live_frame(&record)) {
+                                live.observe_codex(&record, chat);
+                            }
+                            return Ok(());
                         }
                         Some(Native::Claude(claude)) => {
                             return Self::incoming_claude(
@@ -979,8 +1077,14 @@ impl Pipes {
                         Self::publish_pi(paths, w, &s, pi, false)?;
                         let _ = live.publish(paths, &s, Instant::now());
                         if s.chat().is_some()
-                            && chat_progress.advance(paths, w, &s, pi, &mut writer)?
+                            && chat_progress.advance_pi(paths, w, &s, pi, &mut writer)?
                         {
+                            return Ok(());
+                        }
+                    }
+                    if let (Some(Native::Codex(codex)), Some(_)) = (native.as_mut(), s.chat()) {
+                        let _ = live.publish(paths, &s, Instant::now());
+                        if chat_progress.advance_codex(paths, w, &s, codex, &mut writer)? {
                             return Ok(());
                         }
                     }
@@ -1033,7 +1137,9 @@ impl Pipes {
             if let Some(history) = history.as_mut() {
                 let _ = locked(paths, |paths, w, s| {
                     current(&s, epoch, claim)?;
-                    history.close(paths, w, true)
+                    let parked = matches!(s.chat().map(|c| &c.phase), Some(Chat::Parking))
+                        && matches!(&native, Some(Native::Codex(codex)) if codex.drained());
+                    history.close(paths, w, !parked)
                 });
             }
             if !writer.writing()
@@ -1398,14 +1504,32 @@ impl Pipes {
                 return Ok(());
             }
         }
-        match codex.receive(record, writer, s.ledger.began(&a.epoch))? {
+        let incoming = codex.receive(record, writer, s.ledger.began(&a.epoch))?;
+        if let (Some(chat), Some(turn)) = (s.chat(), codex.turn_id()) {
+            if matches!(
+                chat.phase,
+                Chat::Busy {
+                    turn: None,
+                    dialog: None,
+                    ..
+                }
+            ) {
+                conversation::state_change(paths, w, s, ChatChange::Turn { turn: turn.into() })?;
+            }
+        }
+        match incoming {
             codex::Incoming::None => (),
+            codex::Incoming::SignInRequired => {
+                append(
+                    paths,
+                    w,
+                    "node.structured_auth_required",
+                    json!({"generation":a.epoch.generation}),
+                )?;
+                return Err(error("native Codex profile requires sign-in in Settings"));
+            }
             codex::Incoming::Bound(session) => {
-                let checkout = s
-                    .node
-                    .worktree_path
-                    .as_deref()
-                    .ok_or_else(|| error("no Codex checkout"))?;
+                let checkout = s.cwd().ok_or_else(|| error("no Codex workspace"))?;
                 *history = Some(History::create(paths, w, &a.epoch, &session, checkout)?);
                 transition(
                     paths,
@@ -1438,14 +1562,61 @@ impl Pipes {
                 if !accepted && s.ledger.receipts[&id].target == Target::Initial {
                     return Err(error("Codex refused initial input"));
                 }
+                if !accepted
+                    && matches!(s.chat().map(|c| &c.phase), Some(Chat::Busy { instruction, dialog: None, turn: None } | Chat::Stopping { instruction }) if *instruction == id)
+                {
+                    conversation::state_change(
+                        paths,
+                        w,
+                        s,
+                        ChatChange::Finished {
+                            outcome: taskfleet_core::conversation::TurnOutcome::Rejected,
+                        },
+                    )?;
+                }
             }
             codex::Incoming::Dialog { dialog, detail } => {
+                if s.chat().is_some() {
+                    let current = super::read_state(paths, super::outbox::root(paths), false)?;
+                    match current.chat().map(|c| &c.phase) {
+                        Some(Chat::Busy {
+                            turn: Some(turn),
+                            dialog: None,
+                            ..
+                        }) if Some(turn.as_str()) == codex.turn_id() => {
+                            conversation::state_change(
+                                paths,
+                                w,
+                                &current,
+                                ChatChange::Dialog {
+                                    dialog: taskfleet_core::conversation::Dialog {
+                                        request: dialog.id.to_string(),
+                                        expires_at: dialog.deadline,
+                                    },
+                                },
+                            )?;
+                        }
+                        // A request raced Stop: keep it in the adapter's drain
+                        // set but do not publish or grant any decision.
+                        Some(Chat::Stopping { .. }) => return Ok(()),
+                        _ => return Err(error("Codex dialog is outside the active instruction")),
+                    }
+                }
                 outbox::pending_dialog(paths, w, s, dialog, &detail)?;
             }
             codex::Incoming::Resolved(native) => {
-                if s.ledger.dialogs.values().any(|d| {
+                if let Some(d) = s.ledger.dialogs.values().find(|d| {
                     d.epoch == a.epoch && d.dialog.native == native && s.ledger.active_dialog(d)
                 }) {
+                    if matches!(s.chat().map(|c| &c.phase), Some(Chat::Stopping { .. })) {
+                        if let Some(id) = d
+                            .reply
+                            .filter(|id| s.ledger.receipts[id].phase == Phase::Unsent)
+                        {
+                            s.delivery(paths, w, Delivery::Withdraw { id })?;
+                        }
+                        return s.delivery(paths, w, Delivery::DismissDialog { id: d.dialog.id });
+                    }
                     // The peer resolved the request without a complete reply
                     // from this writer. Do not send queued consent or guess
                     // which native decision released the callback.
@@ -1456,6 +1627,9 @@ impl Pipes {
                 .as_mut()
                 .ok_or_else(|| error("Codex history is not bound"))?
                 .entry(paths, w, entry)?,
+        }
+        if s.chat().is_some() {
+            return Ok(());
         }
         for activity in [codex.error_change(), codex.usage_change()]
             .into_iter()

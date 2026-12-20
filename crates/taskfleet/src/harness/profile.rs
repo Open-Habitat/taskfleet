@@ -310,6 +310,17 @@ fn resolve_with(
         .with_invalid_value(requested.name));
     }
 
+    if config
+        .conversation
+        .get(requested.name)
+        .is_some_and(|p| p.codex_home.is_some())
+    {
+        return Err(CliError::user(
+            "conversation_policy_denied",
+            "this Codex profile is for manual conversations, not workers",
+        ));
+    }
+
     let structured = if profile.transport.is_terminal() {
         vec![]
     } else {

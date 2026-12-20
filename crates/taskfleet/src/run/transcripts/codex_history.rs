@@ -21,7 +21,7 @@ fn header(epoch: &AttemptEpoch, session: &AttemptSession, cwd: &str) -> Value {
         "attempt":epoch.attempt,"generation":epoch.generation,"session_id":session.session_id,"cwd":cwd})
 }
 
-pub(super) fn valid(
+pub(in crate::run) fn valid(
     file: std::fs::File,
     epoch: &AttemptEpoch,
     session: &AttemptSession,
@@ -153,7 +153,15 @@ mod writer {
             cwd: &str,
         ) -> Result<Self, CliError> {
             let node = authorize(paths, w, epoch)?;
-            if node.worktree_path.as_deref() != Some(cwd) {
+            let m = taskfleet_core::read_manifest(paths).map_err(|_| error())?;
+            if let Some(chat) = m.conversation.as_deref() {
+                if chat.workspace.cwd().to_str() != Some(cwd)
+                    || chat.workspace.verify().is_err()
+                    || chat.binding.as_ref().is_some_and(|b| b.session != *session)
+                {
+                    return Err(error());
+                }
+            } else if node.worktree_path.as_deref() != Some(cwd) {
                 return Err(error());
             }
             let dir = writer_fence::open_directory(&paths.root, 3, false).map_err(|_| error())?;

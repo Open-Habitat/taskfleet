@@ -1,4 +1,4 @@
-//! Person-owned Pi sessions use the attempt owner, never the worker's Git or
+//! Person-owned native sessions use the attempt owner, never the worker's Git or
 //! completion path. All control comparisons and intent writes share the run lock.
 
 use std::fs::File;
@@ -23,7 +23,7 @@ use taskfleet_core::{
 };
 
 use super::{
-    admission, append, error, exact, from_core, home_digest, locked, locked_inner, manager,
+    admission, append, codex, error, exact, from_core, home_digest, locked, locked_inner, manager,
     node_id, outbox, pi, read_state, request_launch, supervisor_spawn, tick, transition,
     writer_fence, State, POLL,
 };
@@ -61,13 +61,27 @@ fn profile<'a>(
             "conversation profile must have exactly one native candidate",
         ));
     };
+    let route = match candidate.harness.as_str() {
+        "pi" => {
+            policy.codex_home.is_none() && candidate.command.get(4) == Some(&policy.manual_model)
+        }
+        "codex" => {
+            policy
+                .codex_home
+                .as_deref()
+                .is_some_and(|s| Path::new(s).is_absolute())
+                && candidate.command.len() == 1
+                && candidate.telemetry.is_none()
+                && codex::model_name(&policy.manual_model)
+        }
+        _ => false,
+    };
     if p.residency != ProfileResidency::Local
         || p.transport != WorkerTransport::Structured
-        || candidate.harness != "pi"
-        || candidate.command.get(4) != Some(&policy.manual_model)
+        || !route
     {
         return Err(denied(
-            "profile must explicitly authorize the selected local structured Pi model",
+            "profile must explicitly authorize the selected local structured native model",
         ));
     }
     Ok((
@@ -82,7 +96,7 @@ fn profile<'a>(
             model_fallback: None,
             selected: SelectedAgentCandidate {
                 candidate_index: 0,
-                harness: "pi".into(),
+                harness: candidate.harness.clone(),
                 command: candidate.command.clone(),
                 telemetry: None,
             },
@@ -92,7 +106,7 @@ fn profile<'a>(
     ))
 }
 
-pub(super) fn policy(m: &Manifest) -> Result<Duration, CliError> {
+pub(super) fn policy(m: &Manifest, c: &AttemptCandidate) -> Result<Duration, CliError> {
     let selection = m
         .agent_selection
         .as_ref()
@@ -102,11 +116,45 @@ pub(super) fn policy(m: &Manifest) -> Result<Duration, CliError> {
     if current != *selection {
         return Err(denied("recorded conversation profile changed"));
     }
+    if codex::conversation(c) {
+        if policy.manual_model != c.model
+            || policy.codex_home.as_deref() != Some(&c.settings_sources[0])
+            || !codex::input_qualified(c)
+        {
+            return Err(denied(
+                "recorded Codex conversation route is unavailable or changed",
+            ));
+        }
+        codex::native_home(c)?;
+    }
     Ok(Duration::from_secs(u64::from(policy.idle_seconds)))
 }
 
+pub(super) fn recorded(c: &AttemptCandidate) -> bool {
+    pi::conversation(c) || codex::conversation(c)
+}
+
+pub(super) fn verify_release(c: &AttemptCandidate) -> Result<(), CliError> {
+    if codex::conversation(c) {
+        codex::verify_conversation(c)
+    } else {
+        pi::verify_release(c)
+    }
+}
+
 fn candidate(config: &Config, name: &str) -> Result<AttemptCandidate, CliError> {
-    pi::qualify_conversation(&config.profiles[name].agents[0])
+    let (selection, policy) = profile(config, name)?;
+    if let Some(home) = policy.codex_home.as_deref() {
+        let c = codex::conversation_candidate(
+            &selection.selected.command[0],
+            home,
+            &policy.manual_model,
+        )?;
+        verify_release(&c)?;
+        Ok(c)
+    } else {
+        pi::qualify_conversation(&config.profiles[name].agents[0])
+    }
 }
 
 pub(crate) fn create(args: &crate::run::create::Args<'_>) -> Result<(), CliError> {
@@ -243,7 +291,7 @@ pub(crate) fn create(args: &crate::run::create::Args<'_>) -> Result<(), CliError
     };
     RunLock::with_lock(&stage, |w| {
         let append = |kind, node, data| taskfleet_core::append_and_apply_unlocked(w, &stage, kind, node, None, data);
-        append("run.created", None, json!({"kind":"conversation","title":title,"transport":"structured","lifecycle":"interactive","no_parent":true,"borrowed_workspace":workspace,"agent_selection":selection,"harness":"pi"}))?;
+        append("run.created", None, json!({"kind":"conversation","title":title,"transport":"structured","lifecycle":"interactive","no_parent":true,"borrowed_workspace":workspace,"agent_selection":selection,"harness":candidate.harness}))?;
         append("node.created", Some(&epoch.node_id), json!({"kind":"conversation"}))?;
         append(ATTEMPT_TRANSITION, Some(&epoch.node_id), json!(AttemptTransition { epoch: epoch.clone(), change: AttemptChange::Prepared { candidate } }))?;
         Ok(())
@@ -312,10 +360,15 @@ pub(crate) fn parse_target(raw: &str) -> Result<Revision, CliError> {
 pub(super) fn activate(paths: &RunPaths, w: &LockedRun<'_>, s: &State) -> Result<(), CliError> {
     let a = s.attempt()?;
     let c = s.chat().ok_or_else(|| error("not a conversation"))?;
+    let store = if codex::conversation(&a.candidate) {
+        codex::native_home(&a.candidate)?
+    } else {
+        // Pi owns a distinct native file in this canonical state store.
+        outbox::root(paths)
+    };
     let binding = NativeBinding {
-        harness: "pi".into(),
-        // Every run owns a distinct native file in this canonical store.
-        store: outbox::root(paths)
+        harness: a.candidate.harness.clone(),
+        store: store
             .to_str()
             .ok_or_else(|| error("invalid native store"))?
             .into(),
@@ -351,8 +404,8 @@ fn prepare_resume(paths: &RunPaths, w: &LockedRun<'_>, s: &State) -> Result<(), 
     if !a.contained || *generation == a.epoch.generation {
         return Ok(());
     }
-    policy(&s.manifest)?;
-    pi::verify_release(&a.candidate)?;
+    policy(&s.manifest, &a.candidate)?;
+    verify_release(&a.candidate)?;
     let mut epoch = a.epoch.clone();
     epoch.generation = *generation;
     epoch.attempt = epoch
@@ -393,8 +446,8 @@ pub(crate) fn resume(
                 "only a contained parked conversation with known delivery can resume",
             ));
         }
-        policy(&s.manifest)?;
-        pi::verify_release(&s.attempt()?.candidate)?;
+        policy(&s.manifest, &s.attempt()?.candidate)?;
+        verify_release(&s.attempt()?.candidate)?;
         state_change(
             paths,
             w,
@@ -468,7 +521,7 @@ pub(super) fn supervise(
         let resume_pending = locked_inner(paths, true, |_, _, s| {
             Ok(s.attempt()?.contained
                 && matches!(s.chat().map(|c| &c.phase), Some(Phase::Resuming { .. }))
-                && policy(&s.manifest).is_ok())
+                && policy(&s.manifest, &s.attempt()?.candidate).is_ok())
         })?;
         if resume_pending {
             let _admission = admission::admit(outbox::root(paths))?;
@@ -500,7 +553,7 @@ pub(super) fn supervise(
                 _ => (),
             }
             Ok((
-                a.unit.is_none() && !a.contained && policy(&s.manifest).is_ok(),
+                a.unit.is_none() && !a.contained && policy(&s.manifest, &a.candidate).is_ok(),
                 a.unit.is_some() && !a.contained,
                 false,
             ))
@@ -543,17 +596,34 @@ pub(super) fn queue_gate(
     {
         return Ok(()); // typed denial stays available on policy withdrawal
     }
-    policy(&s.manifest)?;
+    let a = s.attempt()?;
+    policy(&s.manifest, &a.candidate)?;
     c.workspace.verify().map_err(from_core)?;
     let binding = c
         .binding
         .as_ref()
-        .ok_or_else(|| error("no bound native Pi session"))?;
+        .ok_or_else(|| error("no bound native session"))?;
     taskfleet_core::conversation::verify_binding(paths, binding).map_err(from_core)?;
-    let cwd = s.cwd().ok_or_else(|| error("no bound workspace"))?;
-    if pi::verify_session(paths, cwd)? != binding.session {
+    let valid = if codex::conversation(&a.candidate) {
+        verify_codex_binding(&a.candidate, binding)?;
+        a.session.as_ref() == Some(&binding.session)
+    } else {
+        let cwd = s.cwd().ok_or_else(|| error("no bound workspace"))?;
+        pi::verify_session(paths, cwd)? == binding.session
+    };
+    if !valid {
+        return Err(error("native session no longer matches the conversation"));
+    }
+    Ok(())
+}
+
+pub(super) fn verify_codex_binding(
+    c: &AttemptCandidate,
+    binding: &NativeBinding,
+) -> Result<(), CliError> {
+    if binding.harness != "codex" || codex::native_home(c)? != Path::new(&binding.store) {
         return Err(error(
-            "native Pi history no longer matches the conversation",
+            "Codex native binding does not match the recorded profile directory",
         ));
     }
     Ok(())
@@ -574,9 +644,7 @@ pub(crate) fn effective(
     a: &StructuredAttempt,
 ) -> taskfleet_core::Result<Option<serde_json::Value>> {
     let chat = m.conversation.as_deref();
-    if !(pi::released(&a.candidate) && chat.is_none()
-        || pi::conversation(&a.candidate) && chat.is_some())
-    {
+    if !(pi::released(&a.candidate) && chat.is_none() || recorded(&a.candidate) && chat.is_some()) {
         return Ok(None);
     }
     let mut sign_in = if a.session.is_some() {
@@ -592,7 +660,7 @@ pub(crate) fn effective(
             sign_in = "required";
         }
     }
-    let allowed = chat.is_none() || policy(m).is_ok();
+    let allowed = chat.is_none() || policy(m, &a.candidate).is_ok();
     let mut view = json!({"schema_version":1,"profile":m.agent_selection.as_ref().map(|s| &s.profile),"native_sign_in":sign_in,
         "policy": if allowed { "permitted" } else { "revoked" },
         "features": features(&a.candidate, allowed, a.session.is_some()), "model": a.candidate.model});
@@ -608,11 +676,15 @@ pub(crate) fn effective(
 }
 
 fn features(a: &AttemptCandidate, allowed: bool, negotiated: bool) -> serde_json::Value {
-    let chat = pi::conversation(a);
-    json!({"interactive": chat && allowed && negotiated, "worker": !chat && negotiated,
+    let chat = recorded(a);
+    let mut view = json!({"interactive": chat && allowed && negotiated, "worker": !chat && negotiated,
         "automated_input": !chat && negotiated, "resume": chat && allowed && negotiated,
         "history": negotiated, "tools": negotiated, "questions": negotiated && allowed,
-        "interrupt": negotiated, "steer": !chat && negotiated, "follow_up": !chat && negotiated})
+        "interrupt": negotiated, "steer": !chat && negotiated, "follow_up": !chat && negotiated});
+    if codex::conversation(a) {
+        view["approve_once"] = json!(allowed && negotiated);
+    }
+    view
 }
 
 pub(crate) fn preview(name: &str, spec: &OutputSpec, warnings: &[String]) -> Result<(), CliError> {
@@ -624,6 +696,11 @@ pub(crate) fn preview(name: &str, spec: &OutputSpec, warnings: &[String]) -> Res
     let chat = profile(&config, name)
         .and_then(|_| candidate(&config, name))
         .ok();
+    let codex_route = profile(&config, name).ok().and_then(|(selection, policy)| {
+        let home = policy.codex_home.as_deref()?;
+        codex::conversation_candidate(&selection.selected.command[0], home, &policy.manual_model)
+            .ok()
+    });
     let worker = (p.transport == WorkerTransport::Structured && !p.agents.is_empty())
         .then(|| {
             p.agents
@@ -634,8 +711,12 @@ pub(crate) fn preview(name: &str, spec: &OutputSpec, warnings: &[String]) -> Res
         })
         .and_then(Result::ok);
     let worker = worker.as_ref().and_then(|list| list.first());
-    let selected = chat.as_ref().or(worker);
-    let sign_in = selected.map_or("unknown", pi::probe_sign_in);
+    let selected = chat.as_ref().or(worker).or(codex_route.as_ref());
+    let sign_in = if let Some(c) = codex_route.as_ref() {
+        codex::probe_sign_in(c)
+    } else {
+        selected.map_or("unknown", pi::probe_sign_in)
+    };
     emit(
         &json!({"schema_version":1,"profile":name,"native_sign_in":sign_in,"interactive":chat.is_some(),
         "worker":worker.is_some(),"automated_input":worker.is_some(),

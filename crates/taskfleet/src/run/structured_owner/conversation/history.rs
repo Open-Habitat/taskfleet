@@ -1,4 +1,4 @@
-//! A bounded read of the native Pi file, never a second history writer.
+//! A bounded read of native Pi history or the normalized Codex fallback.
 //! Each follow record replaces the entire window; reconnect starts with a
 //! fresh snapshot, not an attempt to replay private EOF fragments.
 
@@ -10,7 +10,9 @@ use std::time::Duration;
 use serde_json::{json, Value};
 use taskfleet_core::{conversation::Phase, RunLock, RunPaths};
 
-use super::{emit, error, from_core, home_digest, node_id, outbox, pi};
+use super::{
+    codex, emit, error, from_core, home_digest, node_id, outbox, pi, verify_codex_binding,
+};
 use crate::error::CliError;
 use crate::output::{OutputFormat, OutputSpec};
 use crate::run::structured_owner::published_root;
@@ -77,7 +79,7 @@ fn snapshot_locked(paths: &RunPaths) -> Result<(Value, bool), CliError> {
     let terminal = m.status.is_terminal();
     let Some(a) = a.filter(|a| {
         pi::released(&a.candidate) && chat.is_none()
-            || pi::conversation(&a.candidate) && chat.is_some()
+            || super::recorded(&a.candidate) && chat.is_some()
     }) else {
         if chat.is_some() {
             view["history"] = json!("unavailable");
@@ -109,6 +111,26 @@ fn snapshot_locked(paths: &RunPaths) -> Result<(Value, bool), CliError> {
         view["history"] = json!("unsafe");
         return Ok((view, terminal));
     }
+    if let Some(chat) = chat.filter(|_| codex::conversation(&a.candidate)) {
+        let binding = binding.expect("bound conversation checked above");
+        if verify_codex_binding(&a.candidate, binding).is_err() {
+            view["history"] = json!("unsafe");
+        } else {
+            codex_window(paths, &m, a, binding, cwd, &mut view)?;
+            if !terminal
+                && !a.contained
+                && n.as_ref().is_some_and(|node| node.worker_exit.is_none())
+                && matches!(chat.phase, Phase::Busy { .. } | Phase::Stopping { .. })
+                && view["history"] != "unsafe"
+            {
+                attach_live(
+                    &mut view,
+                    live::read(paths, a, &binding.session.session_id, Some(chat)),
+                );
+            }
+        }
+        return Ok((view, terminal));
+    }
     let history = if source
         .symlink_metadata()
         .is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
@@ -138,19 +160,7 @@ fn snapshot_locked(paths: &RunPaths) -> Result<(Value, bool), CliError> {
                         matches!(c.phase, Phase::Busy { .. } | Phase::Stopping { .. })
                     })
                 {
-                    if let Some(mut live) = live::read(paths, a, &identity.session_id, chat) {
-                        // A final result wins if a poll lands between Pi's
-                        // append and publication of the cleared tool cache.
-                        if let Some(tools) = live["tools"].as_object_mut() {
-                            tools.retain(|call, _| {
-                                !view["entries"].as_array().is_some_and(|items| {
-                                    items.iter().any(|e| e["tool_call_id"] == *call)
-                                })
-                            });
-                        }
-                        view["cursor"]["live_seq"] = live["seq"].clone();
-                        view["live"] = live;
-                    }
+                    attach_live(&mut view, live::read(paths, a, &identity.session_id, chat));
                 }
             } else {
                 view["history"] = json!("unsafe");
@@ -159,6 +169,141 @@ fn snapshot_locked(paths: &RunPaths) -> Result<(Value, bool), CliError> {
         _ => view["history"] = json!("unsafe"),
     }
     Ok((view, terminal))
+}
+
+fn attach_live(view: &mut Value, live: Option<Value>) {
+    let Some(mut live) = live else { return };
+    // Final rows win during the interval before the next display refresh.
+    let entries = view["entries"].as_array();
+    if let Some(tools) = live["tools"].as_object_mut() {
+        tools.retain(|call, _| {
+            !entries.is_some_and(|items| {
+                items
+                    .iter()
+                    .any(|e| e["tool_call_id"] == *call || e["id"] == *call)
+            })
+        });
+    }
+    if let Some(id) = live["assistant"]["native_id"].as_str() {
+        if entries.is_some_and(|items| items.iter().any(|e| e["id"] == id)) {
+            live["assistant"] = Value::Null;
+        }
+    }
+    view["cursor"]["live_seq"] = live["seq"].clone();
+    view["live"] = live;
+}
+
+fn codex_window(
+    paths: &RunPaths,
+    manifest: &taskfleet_core::Manifest,
+    a: &taskfleet_core::structured::StructuredAttempt,
+    binding: &taskfleet_core::conversation::NativeBinding,
+    cwd: &str,
+    view: &mut Value,
+) -> Result<(), CliError> {
+    use crate::run::structured_owner::{ensure_private_file, writer_fence};
+    use crate::run::transcripts::codex_history::{filename, valid};
+    use taskfleet_core::structured::{AttemptChange, AttemptTransition, ATTEMPT_TRANSITION};
+    const MAX_EPOCHS: usize = 8;
+    let events = taskfleet_core::read_all_events(&paths.events()).map_err(from_core)?;
+    let dir = writer_fence::open_directory(&paths.root, 3, false).map_err(error)?;
+    let mut bounded = events.into_iter().rev().filter(|e| e.seq <= manifest.applied_seq && e.kind == ATTEMPT_TRANSITION && e.node_id.as_ref() == Some(&a.epoch.node_id))
+        .filter_map(|e| serde_json::from_value::<AttemptTransition>(e.data).ok())
+        .filter(|t| t.epoch.run_id == paths.run_id && t.epoch.state_home_digest == a.epoch.state_home_digest && t.epoch.node_id == a.epoch.node_id
+            && matches!(&t.change, AttemptChange::SessionBound { session, .. } if session == &binding.session))
+        .map(|t| t.epoch);
+    let mut entries = VecDeque::new();
+    let mut seen = BTreeSet::new();
+    let (mut bytes, mut gap, mut truncated) = (0, false, false);
+    let mut found = false;
+    for epoch in bounded.by_ref().take(MAX_EPOCHS) {
+        let file = (|| {
+            let f = writer_fence::open_at(
+                &dir,
+                &filename(&epoch),
+                libc::O_RDONLY | libc::O_NONBLOCK,
+                0,
+            )
+            .ok()?;
+            ensure_private_file(&f).ok()?;
+            if !valid(f.try_clone().ok()?, &epoch, &binding.session, cwd) {
+                return None;
+            }
+            Some(f)
+        })();
+        let Some(mut file) = file else {
+            view["history"] = json!("unsafe");
+            return Ok(());
+        };
+        found = true;
+        let len = file.metadata().map_err(error)?.len();
+        let start = len.saturating_sub(MAX_TAIL);
+        truncated |= start > 0;
+        let mut tail = Vec::new();
+        file.seek(SeekFrom::Start(start)).map_err(error)?;
+        file.take(MAX_TAIL).read_to_end(&mut tail).map_err(error)?;
+        let Some(end) = tail.iter().rposition(|b| *b == b'\n') else {
+            gap = true;
+            continue;
+        };
+        gap |= end + 1 != tail.len();
+        bytes += start + end as u64 + 1;
+        let mut rows = tail[..end].split(|b| *b == b'\n');
+        // A sliced first line may be a suffix; the header is already verified.
+        rows.next();
+        for row in rows.rev() {
+            let Ok(value) = serde_json::from_slice::<Value>(row) else {
+                gap = true;
+                continue;
+            };
+            match value["kind"].as_str() {
+                Some("gap") => gap = true,
+                Some("truncated") => truncated = true,
+                Some("end") => (),
+                Some("entry") => {
+                    let item = &value["entry"];
+                    let (Some(id), Some(text), Some(parent), Some(role), Some(timestamp)) = (
+                        label(&item["id"]),
+                        item["text"].as_str(),
+                        label(&item["parent_id"]),
+                        item["role"].as_str(),
+                        item["timestamp"].as_str(),
+                    ) else {
+                        gap = true;
+                        continue;
+                    };
+                    if !matches!(role, "user" | "assistant" | "tool") {
+                        gap = true;
+                        continue;
+                    }
+                    if seen.insert(id.to_owned()) {
+                        if entries.len() == MAX_ENTRIES {
+                            truncated = true;
+                            continue;
+                        }
+                        let omitted = text.len() > MAX_TEXT || item["truncated"] == true;
+                        truncated |= omitted;
+                        entries.push_front(json!({"id":id,"parent_id":parent,"role":role,"timestamp":timestamp,"text":limit(text),"truncated":omitted}));
+                    }
+                }
+                _ => gap = true,
+            }
+        }
+    }
+    truncated |= bounded.next().is_some();
+    if found {
+        view["entries"] = json!(entries);
+        view["history"] = json!(if gap {
+            "gap"
+        } else if truncated {
+            "truncated"
+        } else {
+            "available"
+        });
+        view["session_id"] = json!(binding.session.session_id);
+        view["cursor"]["native_bytes"] = json!(bytes);
+    }
+    Ok(())
 }
 
 fn window(reader: &mut std::io::BufReader<File>) -> io::Result<(VecDeque<Value>, u64, bool, bool)> {

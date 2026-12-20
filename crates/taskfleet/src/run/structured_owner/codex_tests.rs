@@ -36,6 +36,12 @@ assert init['params']['capabilities']['experimentalApi'] is True
 r = line(dict(id=init['id'], result=dict(userAgent='taskfleet/0.156.1 fixture', platformOs='linux', codexHome=home)))
 os.write(1, r[:17]); os.write(1, r[17:])
 read('initialized')
+chat = mode.startswith('chat-')
+if chat:
+    mode = mode.removeprefix('chat-')
+    account = read('account/read')
+    assert account['params'] == dict(refreshToken=False)
+    ack(account, requiresOpenaiAuth=True, account=dict(type='chatgpt'))
 bind = read('thread/resume' if mode=='resume' else 'thread/start')
 p = bind['params']
 assert p['approvalPolicy']=='on-request' and p['approvalsReviewer']=='user'
@@ -45,7 +51,7 @@ if mode=='resume':
     assert p['threadId']==thread and p['excludeTurns'] is True
     assert open(os.path.join(home, 'native-session')).read() == thread
 bound = dict(thread=dict(id=thread, sessionId=thread, cwd=checkout, canAcceptDirectInput=True,
-    status=dict(type='idle'), path='/foreign/native-secret.jsonl'), model='fixture-model', modelProvider='openai',
+    status=dict(type='idle'), ephemeral=False, path='/foreign/native-secret.jsonl'), model='fixture-model', modelProvider='openai',
     cwd=checkout, runtimeWorkspaceRoots=[checkout], approvalPolicy='on-request', approvalsReviewer='user',
     sandbox=dict(type='readOnly',networkAccess=False))
 if mode=='mismatch': bound['sandbox']['networkAccess'] = True
@@ -55,16 +61,18 @@ if mode=='mismatch': assert not sys.stdin.buffer.readline(); sys.exit(0)
 initial = read('turn/start')
 assert initial['params']['threadId']==thread
 payload = initial['params']['input'][0]['text']
-assert not payload.startswith('/')
+assert payload.startswith('/') == (chat and mode != 'resume')
 if mode=='resume':
     assert payload.endswith('next round only') and 'fixture payload' not in payload
     ack(initial, turn=turn('resumed'))
+    if chat: tell('thread/status/changed', status=dict(type='idle'))
     turn_notice('turn/completed','resumed','completed')
     sys.exit(0)
 assert payload.endswith('/private fixture payload\n')
 if mode=='seed':
     with open(os.path.join(home, 'native-session'), 'w') as state: state.write(thread)
     ack(initial, turn=turn('seed'))
+    if chat: tell('thread/status/changed', status=dict(type='idle'))
     turn_notice('turn/completed','seed','completed')
     sys.exit(0)
 turn_notice('turn/started', 'first')
@@ -482,9 +490,250 @@ fn codex_resume_on_fresh_stdio_peer_sends_only_next_input() {
         checkout,
         &codex::home(&paths),
         Some(&foreign),
-        &mut duplex::Writer::default()
+        &mut duplex::Writer::default(),
+        codex::Role::Worker,
     )
     .is_err());
+}
+
+#[test]
+fn codex_conversation_resumes_without_replaying_input_or_changing_thread() {
+    let (dir, paths, _, _) = fixture_with_candidate(true, None);
+    let checkout = dir.path().to_str().unwrap();
+    codex::prepare(&paths).unwrap();
+    let first = drive_peer(
+        checkout,
+        &paths,
+        "chat-seed",
+        None,
+        b"/private fixture payload\n",
+    );
+    let second = drive_peer(
+        checkout,
+        &paths,
+        "chat-resume",
+        Some(&first),
+        b"next round only",
+    );
+    assert_eq!(first, second);
+}
+
+#[test]
+fn codex_conversation_turns_and_decisions_are_independently_correlated() {
+    use serde_json::Value;
+    use taskfleet_core::conversation::TurnOutcome;
+    let checkout = "/example/workspace";
+    let native_home = Path::new("/example/native");
+    let mut writer = duplex::Writer::default();
+    let mut adapter = codex::Adapter::start(
+        checkout,
+        native_home,
+        None,
+        &mut writer,
+        codex::Role::Conversation("fixture-model"),
+    )
+    .unwrap();
+    let next = |writer: &mut duplex::Writer| -> Value {
+        let mut bytes = vec![];
+        writer.tick(&mut bytes, Instant::now()).unwrap();
+        let last = bytes
+            .strip_suffix(b"\n")
+            .unwrap()
+            .rsplit(|b| *b == b'\n')
+            .next()
+            .unwrap();
+        serde_json::from_slice(last).unwrap()
+    };
+    let receive = |adapter: &mut codex::Adapter, writer: &mut duplex::Writer, row: Value| {
+        adapter.receive(&row, writer, true)
+    };
+    let respond = |request: &Value, result: Value| json!({"id":request["id"],"result":result});
+    let notify = |method: &str, params: Value| json!({"method":method,"params":params});
+    let prompt = Target::ConversationPrompt { revision: 1 };
+    let init = next(&mut writer);
+    receive(&mut adapter, &mut writer, respond(&init, json!({"userAgent":"taskfleet/0.156.1 fixture","platformOs":"linux","codexHome":native_home}))).unwrap();
+    assert!(!adapter.can_encode(prompt));
+    let account = next(&mut writer);
+    assert_eq!(account["method"], "account/read");
+    receive(
+        &mut adapter,
+        &mut writer,
+        respond(
+            &account,
+            json!({"account":{"type":"chatgpt"},"requiresOpenaiAuth":true}),
+        ),
+    )
+    .unwrap();
+    let bind = next(&mut writer);
+    let mut bound = json!({"thread":{"id":THREAD,"sessionId":THREAD,"cwd":checkout,"canAcceptDirectInput":true,"status":{"type":"idle"},"ephemeral":false},"model":"fixture-model","modelProvider":"openai","cwd":checkout,"runtimeWorkspaceRoots":[checkout],"approvalPolicy":"on-request","approvalsReviewer":"user","sandbox":{"type":"readOnly","networkAccess":false}});
+    let mut mismatch = adapter;
+    bound["approvalsReviewer"] = json!("autoReview");
+    assert!(receive(&mut mismatch, &mut writer, respond(&bind, bound.clone())).is_err());
+    assert!(!mismatch.can_encode(prompt));
+
+    let mut adapter = codex::Adapter::start(
+        checkout,
+        native_home,
+        None,
+        &mut writer,
+        codex::Role::Conversation("fixture-model"),
+    )
+    .unwrap();
+    let init = next(&mut writer);
+    receive(&mut adapter, &mut writer, respond(&init, json!({"userAgent":"taskfleet/0.156.1 fixture","platformOs":"linux","codexHome":native_home}))).unwrap();
+    let account = next(&mut writer);
+    receive(
+        &mut adapter,
+        &mut writer,
+        respond(
+            &account,
+            json!({"account":{"type":"chatgpt"},"requiresOpenaiAuth":true}),
+        ),
+    )
+    .unwrap();
+    let bind = next(&mut writer);
+    bound["approvalsReviewer"] = json!("user");
+    assert!(matches!(
+        receive(&mut adapter, &mut writer, respond(&bind, bound)).unwrap(),
+        codex::Incoming::Bound(_)
+    ));
+    for target in [Target::Initial, Target::Message, Target::FollowUp] {
+        assert!(!adapter.can_encode(target));
+    }
+    let id = Uuid::new_v4();
+    let frame = adapter.encode(id, prompt, None, b"literal prompt").unwrap();
+    let request: Value = serde_json::from_slice(&frame).unwrap();
+    assert_eq!(request["params"]["input"][0]["text"], "literal prompt");
+    let turn = |id: &str, status: &str| json!({"threadId":THREAD,"turn":{"id":id,"status":status,"error":null}});
+    receive(
+        &mut adapter,
+        &mut writer,
+        notify("turn/started", turn("first", "inProgress")),
+    )
+    .unwrap();
+    assert!(adapter.outcome().is_none());
+    let callbacks = [
+        (
+            "item/commandExecution/requestApproval",
+            json!({"kind":"command","command":"printf fixture","cwd":checkout,"environmentId":"local","availableDecisions":["accept","decline","acceptForSession"]}),
+            b"true".as_slice(),
+            json!({"decision":"accept"}),
+        ),
+        (
+            "item/fileChange/requestApproval",
+            json!({"itemId":"patch"}),
+            b"false".as_slice(),
+            json!({"decision":"decline"}),
+        ),
+        (
+            "item/tool/requestUserInput",
+            json!({"questions":[{"id":"pick","header":"Header","question":"Choose","isOther":false,"isSecret":false,"options":[{"label":"yes","description":"Yes"}]}]}),
+            br#"{"pick":"yes"}"#.as_slice(),
+            json!({"answers":{"pick":{"answers":["yes"]}}}),
+        ),
+    ];
+    for (i, (method, mut p, answer, expected)) in callbacks.into_iter().enumerate() {
+        p["threadId"] = json!(THREAD);
+        p["turnId"] = json!("stale");
+        assert!(receive(
+            &mut adapter,
+            &mut writer,
+            json!({"id":i,"method":method,"params":p})
+        )
+        .is_err());
+        p["turnId"] = json!("first");
+        let codex::Incoming::Dialog { dialog, detail } = receive(
+            &mut adapter,
+            &mut writer,
+            json!({"id":i,"method":method,"params":p}),
+        )
+        .unwrap() else {
+            panic!("expected typed decision")
+        };
+        let target = Target::ConversationReply {
+            dialog: dialog.id,
+            revision: 1,
+        };
+        if i == 1 {
+            assert!(codex::validate_reply(&detail, b"true").is_err());
+        }
+        assert!(codex::validate_reply(&detail, br#""acceptForSession""#).is_err());
+        let bytes = adapter
+            .encode(
+                Uuid::new_v4(),
+                target,
+                Some((dialog.native, dialog.answer, detail)),
+                answer,
+            )
+            .unwrap();
+        assert_eq!(
+            serde_json::from_slice::<Value>(&bytes).unwrap(),
+            json!({"id":i,"result":expected})
+        );
+        receive(
+            &mut adapter,
+            &mut writer,
+            notify(
+                "serverRequest/resolved",
+                json!({"threadId":THREAD,"requestId":i}),
+            ),
+        )
+        .unwrap();
+    }
+    assert!(matches!(
+        receive(
+            &mut adapter,
+            &mut writer,
+            respond(&request, turn("first", "inProgress"))
+        )
+        .unwrap(),
+        codex::Incoming::Ack { accepted: true, .. }
+    ));
+    assert!(adapter.outcome().is_none());
+    let idle = || {
+        notify(
+            "thread/status/changed",
+            json!({"threadId":THREAD,"status":{"type":"idle"}}),
+        )
+    };
+    receive(
+        &mut adapter,
+        &mut writer,
+        notify("turn/completed", turn("first", "failed")),
+    )
+    .unwrap();
+    assert!(adapter.outcome().is_none());
+    receive(&mut adapter, &mut writer, idle()).unwrap();
+    assert_eq!(adapter.outcome(), Some(TurnOutcome::Failed));
+    let id = Uuid::new_v4();
+    let frame = adapter.encode(id, prompt, None, b"second").unwrap();
+    let request = serde_json::from_slice(&frame).unwrap();
+    receive(
+        &mut adapter,
+        &mut writer,
+        respond(&request, turn("second", "inProgress")),
+    )
+    .unwrap();
+    receive(&mut adapter, &mut writer, notify("item/started", json!({"threadId":THREAD,"turnId":"second","item":{"id":"tool","type":"commandExecution"}}))).unwrap();
+    let stop = Uuid::new_v4();
+    let bytes = adapter.interrupt(stop).unwrap().unwrap();
+    writer.install(stop, stop, bytes, Instant::now());
+    let interrupt = next(&mut writer);
+    assert_eq!(
+        interrupt["params"],
+        json!({"threadId":THREAD,"turnId":"second"})
+    );
+    receive(&mut adapter, &mut writer, respond(&interrupt, json!({}))).unwrap();
+    receive(&mut adapter, &mut writer, idle()).unwrap();
+    receive(
+        &mut adapter,
+        &mut writer,
+        notify("turn/completed", turn("second", "interrupted")),
+    )
+    .unwrap();
+    assert!(adapter.outcome().is_none());
+    receive(&mut adapter, &mut writer, notify("item/completed", json!({"threadId":THREAD,"turnId":"second","item":{"id":"tool","type":"commandExecution"}}))).unwrap();
+    assert_eq!(adapter.outcome(), Some(TurnOutcome::Interrupted));
 }
 
 fn drive_peer(
@@ -497,8 +746,13 @@ fn drive_peer(
     let mut child = launch(checkout, paths, mode);
     let mut session = None;
     let mut writer = duplex::Writer::default();
+    let role = if mode.starts_with("chat-") {
+        codex::Role::Conversation("fixture-model")
+    } else {
+        codex::Role::Worker
+    };
     let mut adapter =
-        codex::Adapter::start(checkout, &codex::home(paths), resume, &mut writer).unwrap();
+        codex::Adapter::start(checkout, &codex::home(paths), resume, &mut writer, role).unwrap();
     let mut pipes = Pipes::take(&mut child.0);
     nonblock(&pipes.output).unwrap();
     pipes.input.write_all(&[EXEC]).unwrap();
@@ -511,7 +765,12 @@ fn drive_peer(
                     codex::Incoming::Bound(bound) => {
                         assert!(session.replace(bound).is_none());
                         let id = Uuid::new_v4();
-                        let bytes = adapter.encode(id, Target::Initial, None, body)?;
+                        let target = if mode.starts_with("chat-") {
+                            Target::ConversationPrompt { revision: 1 }
+                        } else {
+                            Target::Initial
+                        };
+                        let bytes = adapter.encode(id, target, None, body)?;
                         writer.install(id, id, bytes, Instant::now());
                     }
                     codex::Incoming::Ack { id, accepted: true } => {

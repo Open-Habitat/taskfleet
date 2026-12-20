@@ -1,7 +1,8 @@
-//! Codex app-server 0.156.1 stdio dialect. Only disposable fixture admission
-//! uses this adapter. RPC success, settlement and the process exit are distinct.
+//! Codex app-server 0.156.1 stdio dialect shared by both roles. RPC acceptance,
+//! settlement and the process exit are distinct.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
@@ -23,6 +24,152 @@ const HOME: &str = "codex-fixture-home";
 const PROVIDER: &str = "openai";
 const APPROVAL: &str = "on-request";
 const MAX_TOOLS: usize = 64;
+const CHAT: &str = "codex-manual-read-only-v1";
+const CHAT_CAPS: &[&str] = &[
+    "interactive",
+    "resume",
+    "history",
+    "tools",
+    "questions",
+    "approve_once",
+    "interrupt",
+];
+// Status-only x86_64 pin used by the bounded native smoke. It does not
+// qualify a conversation or a worker for model input.
+#[cfg(target_arch = "x86_64")]
+const PROBE_DIGEST: &str = "0b2e9301d6100dddda3b9d5c80ebaeaa3a2f1962388f2f36f6b96a9f08b1f33f";
+#[cfg(not(target_arch = "x86_64"))]
+const PROBE_DIGEST: &str = "";
+// Remains unset until the real account route and exact executable qualify.
+const CONVERSATION_DIGEST: Option<&str> = None;
+
+pub(super) fn model_name(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 128
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}
+
+pub(super) fn conversation(c: &AttemptCandidate) -> bool {
+    c.harness == "codex"
+        && c.adapter_revision == CODEX_RPC
+        && c.version == VERSION
+        && c.trust_policy == CHAT
+        && c.candidate_index == 0
+        && c.capabilities
+            .iter()
+            .map(String::as_str)
+            .eq(CHAT_CAPS.iter().copied())
+        && model_name(&c.model)
+        && c.settings_sources.len() == 2
+        && Path::new(&c.settings_sources[0]).is_absolute()
+}
+
+pub(super) fn conversation_candidate(
+    executable: &str,
+    home: &str,
+    model: &str,
+) -> Result<AttemptCandidate, CliError> {
+    let mut c = candidate(executable, PROBE_DIGEST.into());
+    c.trust_policy = CHAT.into();
+    c.capabilities = CHAT_CAPS.iter().map(|s| (*s).into()).collect();
+    c.model = model.into();
+    c.settings_sources = vec![home.into(), home_identity(Path::new(home))?];
+    Ok(c)
+}
+
+fn home_identity(home: &Path) -> Result<String, CliError> {
+    let dir = writer_fence::open_directory(home, 1, false).map_err(error)?;
+    let metadata = dir.metadata().map_err(error)?;
+    Ok(format!("{}:{}", metadata.dev(), metadata.ino()))
+}
+
+pub(super) fn native_home(c: &AttemptCandidate) -> Result<&Path, CliError> {
+    if !conversation(c) {
+        return Err(error("not a recorded Codex conversation route"));
+    }
+    let path = Path::new(&c.settings_sources[0]);
+    if path.canonicalize().map_err(error)? != path || home_identity(path)? != c.settings_sources[1]
+    {
+        return Err(error("Codex native profile directory changed"));
+    }
+    Ok(path)
+}
+
+fn check_executable(c: &AttemptCandidate) -> Result<(), CliError> {
+    let path = Path::new(&c.executable);
+    if !path.is_absolute()
+        || path.canonicalize().map_err(error)? != path
+        || !path
+            .metadata()
+            .is_ok_and(|m| m.is_file() && m.mode() & 0o111 != 0)
+        || super::digest(&mut std::fs::File::open(path).map_err(error)?)? != c.executable_digest
+    {
+        return Err(error("Codex executable differs from its reviewed pin"));
+    }
+    Ok(())
+}
+
+pub(super) fn input_qualified(c: &AttemptCandidate) -> bool {
+    conversation(c) && CONVERSATION_DIGEST == Some(c.executable_digest.as_str())
+}
+
+pub(super) fn verify_conversation(c: &AttemptCandidate) -> Result<(), CliError> {
+    if !input_qualified(c) {
+        return Err(CliError::user(
+            "conversation_inactive",
+            "Codex conversation model input is not qualified in this build",
+        ));
+    }
+    native_home(c)?;
+    check_executable(c)
+}
+
+fn native_command(c: &AttemptCandidate) -> Result<Command, CliError> {
+    let home = native_home(c)?;
+    let mut cmd = Command::new(&c.executable);
+    cmd.current_dir(home)
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("HOME", home)
+        .env("CODEX_HOME", home);
+    Ok(cmd)
+}
+
+pub(super) fn probe_sign_in(c: &AttemptCandidate) -> &'static str {
+    use crate::proc::{run_with_timeout, TimedOutcome};
+    if PROBE_DIGEST.is_empty()
+        || c.executable_digest != PROBE_DIGEST
+        || check_executable(c).is_err()
+    {
+        return "unknown";
+    }
+    let Ok(mut cmd) = native_command(c) else {
+        return "unknown";
+    };
+    cmd.args(["login", "status"]);
+    match run_with_timeout(cmd, Duration::from_secs(2), 128) {
+        TimedOutcome::Exited {
+            status,
+            stdout,
+            stderr,
+        } if !stdout.truncated && !stderr.truncated => {
+            // The pinned CLI writes status to stderr. Never expose its
+            // raw output (including any account or key information).
+            let text = std::str::from_utf8(&stderr.bytes)
+                .unwrap_or_default()
+                .trim();
+            if status.success() && text == "Logged in using ChatGPT" {
+                "present"
+            } else if status.code() == Some(1) && text == "Not logged in" {
+                "required"
+            } else {
+                "unknown"
+            }
+        }
+        _ => "unknown",
+    }
+}
 
 pub(super) fn candidate(executable: &str, digest: String) -> AttemptCandidate {
     AttemptCandidate {
@@ -59,12 +206,10 @@ pub(super) fn prepare(paths: &RunPaths) -> Result<(), CliError> {
     Ok(())
 }
 
-pub(super) fn configure(cmd: &mut Command, paths: &RunPaths) -> Result<(), CliError> {
-    writer_fence::open_directory(&home(paths), 4, false).map_err(error)?;
-    cmd.env("HOME", home(paths))
-        .env("CODEX_HOME", home(paths))
+pub(super) fn configure(cmd: &mut Command, home: &Path) {
+    cmd.env("HOME", home)
+        .env("CODEX_HOME", home)
         .args(["app-server", "--listen", "stdio://"]);
-    Ok(())
 }
 
 pub(super) fn check_version(cmd: Command) -> Result<(), CliError> {
@@ -234,6 +379,7 @@ impl Limits {
 pub(super) enum Incoming {
     None,
     Bound(AttemptSession),
+    SignInRequired,
     Ack { id: Uuid, accepted: bool },
     Dialog { dialog: Dialog, detail: Vec<u8> },
     Resolved(Uuid),
@@ -243,6 +389,7 @@ pub(super) enum Incoming {
 #[derive(PartialEq, Eq)]
 enum Pending {
     Initialize,
+    Account,
     Bind,
     Start,
     Steer(String),
@@ -281,8 +428,11 @@ struct Turn {
 pub(super) struct Adapter {
     checkout: String,
     home: PathBuf,
+    model: String,
+    conversation: bool,
     resume: Option<Uuid>,
     thread: Option<Uuid>,
+    thread_idle: bool,
     pending: Option<(Uuid, Pending)>,
     interrupt: Option<Uuid>,
     turn: Option<Turn>,
@@ -298,13 +448,25 @@ pub(super) struct Adapter {
     account_limits: Option<Limits>,
 }
 
+// A production conversation uses native account/read before thread binding.
+// A protocol fixture models the same messages without real account access.
+pub(super) enum Role<'a> {
+    Worker,
+    Conversation(&'a str),
+}
+
 impl Adapter {
     pub(super) fn start(
         checkout: &str,
         home: &Path,
         resume: Option<&AttemptSession>,
         writer: &mut duplex::Writer,
+        role: Role<'_>,
     ) -> Result<Self, CliError> {
+        let (conversation, model) = match role {
+            Role::Worker => (false, MODEL),
+            Role::Conversation(model) => (true, model),
+        };
         let resume = resume
             .map(|session| {
                 if session.session_id != session.resume_handle {
@@ -332,8 +494,11 @@ impl Adapter {
         Ok(Self {
             checkout: checkout.into(),
             home: home.into(),
+            model: model.into(),
+            conversation,
             resume,
             thread: None,
+            thread_idle: false,
             pending: Some((id, Pending::Initialize)),
             interrupt: None,
             turn: None,
@@ -357,9 +522,23 @@ impl Adapter {
 
     pub(super) fn can_encode(&self, target: Target) -> bool {
         self.thread.is_some()
-            && (matches!(target, Target::Reply { .. })
-                || (self.pending.is_none()
-                    && (self.settled() || (target == Target::Message && self.running().is_some()))))
+            && if self.conversation {
+                match target {
+                    Target::ConversationPrompt { .. } => self.drained(),
+                    Target::ConversationReply { .. } => self.running().is_some(),
+                    _ => false,
+                }
+            } else {
+                match target {
+                    Target::ConversationPrompt { .. } | Target::ConversationReply { .. } => false,
+                    Target::Reply { .. } => true,
+                    _ => {
+                        self.pending.is_none()
+                            && (self.settled()
+                                || (target == Target::Message && self.running().is_some()))
+                    }
+                }
+            }
     }
 
     fn running(&self) -> Option<&str> {
@@ -379,7 +558,7 @@ impl Adapter {
         if !self.can_encode(target) {
             return Err(error("Codex input target is not safe to dispatch"));
         }
-        if matches!(target, Target::Reply { .. }) {
+        if target.dialog().is_some() {
             let (native, _, bytes) = dialog.ok_or_else(|| error("missing Codex dialog"))?;
             let detail = DialogDetail::decode(&bytes)?;
             let (expected, turn) = self
@@ -392,13 +571,19 @@ impl Adapter {
             return frame(&json!({"id":detail.rpc_id,"result":detail.result(body)?}));
         }
         let text = std::str::from_utf8(body).map_err(|_| error("invalid private Codex input"))?;
+        let literal = if self.conversation {
+            text.into()
+        } else {
+            format!("Taskfleet input (literal text follows):\n\n{text}")
+        };
         let mut params = json!({"threadId":self.thread,"input":[{"type":"text",
-            "text":format!("Taskfleet input (literal text follows):\n\n{text}"),"text_elements":[]}]});
+            "text":literal,"text_elements":[]}]});
         let (method, pending) = if let Some(turn) = self.running() {
             params["expectedTurnId"] = json!(turn);
             ("turn/steer", Pending::Steer(turn.into()))
         } else {
             self.start_observed = false;
+            self.thread_idle = false;
             ("turn/start", Pending::Start)
         };
         let bytes = rpc(id, method, params)?;
@@ -435,7 +620,7 @@ impl Adapter {
             return Err(error("malformed Codex response"));
         }
         if self.interrupt == Some(id) {
-            if writer.ack(id, Instant::now()) != Some(id) {
+            if writer.ack(id, Instant::now()) != Some(id) || (!accepted && self.conversation) {
                 return Err(error("uncorrelated Codex interrupt response"));
             }
             self.interrupt = None;
@@ -449,20 +634,51 @@ impl Adapter {
             return Err(error("uncorrelated Codex response"));
         }
         let result = &record["result"];
-        if matches!(command, Pending::Initialize | Pending::Bind)
-            && (writer.ack(id, Instant::now()) != Some(id) || !accepted)
+        if matches!(
+            command,
+            Pending::Initialize | Pending::Account | Pending::Bind
+        ) && (writer.ack(id, Instant::now()) != Some(id) || !accepted)
         {
             return Err(error("Codex refused or did not acknowledge startup"));
         }
         match command {
             Pending::Initialize => self.initialized(result, writer),
+            Pending::Account => {
+                if result["requiresOpenaiAuth"] != true {
+                    return Err(error(
+                        "Codex did not negotiate the approved native account route",
+                    ));
+                }
+                match result.get("account") {
+                    Some(Value::Null) => Ok(Incoming::SignInRequired),
+                    Some(account) if account["type"] == "chatgpt" => {
+                        self.request_binding(writer, Vec::new())?;
+                        Ok(Incoming::None)
+                    }
+                    _ => Err(error(
+                        "Codex did not negotiate the approved ChatGPT sign-in route",
+                    )),
+                }
+            }
             Pending::Bind => self.bind(result),
             Pending::Start => {
                 if accepted {
                     let turn = identity(&result["turn"]["id"])?;
                     let status = TurnStatus::parse(&result["turn"]["status"])?;
                     self.started(turn)?;
-                    if status != TurnStatus::Running
+                    if self.conversation
+                        && status != TurnStatus::Running
+                        && self
+                            .turn
+                            .as_ref()
+                            .is_some_and(|t| t.status != TurnStatus::Running && t.status != status)
+                    {
+                        return Err(error(
+                            "Codex start response contradicts terminal observation",
+                        ));
+                    }
+                    if !self.conversation
+                        && status != TurnStatus::Running
                         && self
                             .turn
                             .as_ref()
@@ -476,6 +692,8 @@ impl Adapter {
                     }
                 } else if self.start_observed {
                     return Err(error("Codex refused a turn it already started"));
+                } else {
+                    self.thread_idle = true; // definitive rejection, no turn started
                 }
                 Ok(Incoming::Ack { id, accepted })
             }
@@ -500,7 +718,24 @@ impl Adapter {
         {
             return Err(error("Codex startup version, platform or home mismatch"));
         }
-        let mut params = json!({"cwd":self.checkout,"model":MODEL,"modelProvider":PROVIDER,
+        let mut bytes = frame(&json!({"method":"initialized"}))?;
+        if self.conversation {
+            let id = Uuid::new_v4();
+            bytes.extend(rpc(id, "account/read", json!({"refreshToken":false}))?);
+            self.pending = Some((id, Pending::Account));
+            writer.install(id, id, bytes, Instant::now());
+        } else {
+            self.request_binding(writer, bytes)?;
+        }
+        Ok(Incoming::None)
+    }
+
+    fn request_binding(
+        &mut self,
+        writer: &mut duplex::Writer,
+        mut bytes: Vec<u8>,
+    ) -> Result<(), CliError> {
+        let mut params = json!({"cwd":self.checkout,"model":self.model,"modelProvider":PROVIDER,
             "sandbox":"read-only","approvalPolicy":APPROVAL,"approvalsReviewer":"user",
             "runtimeWorkspaceRoots":[self.checkout]});
         let method = if let Some(thread) = self.resume {
@@ -512,11 +747,10 @@ impl Adapter {
             "thread/start"
         };
         let id = Uuid::new_v4();
-        let mut bytes = frame(&json!({"method":"initialized"}))?;
         bytes.extend(rpc(id, method, params)?);
         writer.install(id, id, bytes, Instant::now());
         self.pending = Some((id, Pending::Bind));
-        Ok(Incoming::None)
+        Ok(())
     }
 
     fn bind(&mut self, result: &Value) -> Result<Incoming, CliError> {
@@ -530,6 +764,7 @@ impl Adapter {
             || thread["parentThreadId"] != Value::Null
             || thread["forkedFromId"] != Value::Null
             || result["runtimeWorkspaceRoots"] != json!([self.checkout])
+            || (self.conversation && thread["ephemeral"] != false)
             || !self.policy_matches(result, "sandbox")
         {
             return Err(error(
@@ -537,6 +772,7 @@ impl Adapter {
             ));
         }
         self.thread = Some(id);
+        self.thread_idle = true;
         Ok(Incoming::Bound(AttemptSession {
             session_id: id.to_string(),
             resume_handle: id.to_string(),
@@ -548,8 +784,9 @@ impl Adapter {
             && result["approvalPolicy"] == APPROVAL
             && result["approvalsReviewer"] == "user"
             && result[sandbox_field] == json!({"type":"readOnly","networkAccess":false})
-            && result["model"] == MODEL
+            && result["model"] == self.model
             && result["modelProvider"] == PROVIDER
+            && (!self.conversation || result["activePermissionProfile"].is_null())
     }
 
     fn started(&mut self, id: &str) -> Result<(), CliError> {
@@ -604,6 +841,27 @@ impl Adapter {
         }
         if method == "account/rateLimits/updated" {
             self.account_limits = Some(Limits::parse(&p["rateLimits"])?);
+            return Ok(Incoming::None);
+        }
+        if self.conversation
+            && method == "thread/status/changed"
+            && self.thread.is_some()
+            && Some(thread_id(&p["threadId"])?) == self.thread
+        {
+            match p["status"]["type"].as_str() {
+                Some("active")
+                    if matches!(self.pending, Some((_, Pending::Start)))
+                        || self.running().is_some() =>
+                {
+                    self.thread_idle = false
+                }
+                Some("idle") => self.thread_idle = true,
+                _ => {
+                    return Err(error(
+                        "Codex thread entered an unauthorized or unknown state",
+                    ))
+                }
+            }
             return Ok(Incoming::None);
         }
         let relevant = matches!(
@@ -690,16 +948,7 @@ impl Adapter {
         let item = &p["item"];
         let kind = text(&item["type"])?;
         let id = identity(&item["id"])?;
-        let tool = match kind {
-            "commandExecution" => Some("Command execution"),
-            "fileChange" => Some("File change"),
-            "mcpToolCall" => Some("MCP tool call"),
-            "dynamicToolCall" => Some("Dynamic tool call"),
-            "collabAgentToolCall" => Some("Agent tool call"),
-            "webSearch" => Some("Web search"),
-            "imageGeneration" => Some("Image generation"),
-            _ => None,
-        };
+        let tool = tool_name(kind);
         if method == "item/started" {
             if let Some(tool) = tool {
                 if turn
@@ -764,8 +1013,10 @@ impl Adapter {
                     return Err(error("unsupported Codex elevated command approval"));
                 }
                 let decisions = &p["availableDecisions"];
+                let command = text(&p["command"])?;
+                let cwd = text(&p["cwd"])?;
                 let can_accept = if decisions.is_null() {
-                    true
+                    !self.conversation
                 } else {
                     let offered = decisions
                         .as_array()
@@ -774,10 +1025,14 @@ impl Adapter {
                         return Err(error("Codex did not offer a one-shot denial"));
                     }
                     offered.iter().any(|d| d == "accept")
+                        && (!self.conversation
+                            || (!command.trim().is_empty()
+                                && cwd == self.checkout
+                                && p["environmentId"] == "local"))
                 };
                 // A plain command approval can permit running outside the
                 // default sandbox. The model's reason is not the warning.
-                json!({"command":text(&p["command"])?,"cwd":text(&p["cwd"])?,"reason":p["reason"].as_str(),
+                json!({"command":command,"cwd":cwd,"reason":p["reason"].as_str(),
                     "can_accept":can_accept,"may_run_outside_sandbox":true})
             }
             DialogKind::FileApproval => {
@@ -833,9 +1088,64 @@ impl Adapter {
         Some(FixtureActivity::CodexThreadUsage { total_tokens })
     }
 
-    pub(super) fn drained(&self) -> bool {
-        self.pending.is_none() && self.interrupt.is_none() && self.settled()
+    pub(super) fn is_live_frame(&self, frame: &Value) -> bool {
+        let p = &frame["params"];
+        frame.get("id").is_none()
+            && thread_id(&p["threadId"]).is_ok_and(|id| Some(id) == self.thread)
+            && self.turn_id().is_some_and(|id| p["turnId"] == id)
     }
+
+    pub(super) fn can_park(&self) -> bool {
+        // A newly allocated thread may have no rollout on disk yet. Never
+        // park it based on startup alone and then silently start another.
+        self.drained() && (self.outcome().is_some() || self.resume.is_some())
+    }
+
+    pub(super) fn turn_id(&self) -> Option<&str> {
+        self.turn
+            .as_ref()
+            .filter(|_| self.start_observed)
+            .map(|t| t.id.as_str())
+    }
+
+    pub(super) fn outcome(&self) -> Option<taskfleet_core::conversation::TurnOutcome> {
+        use taskfleet_core::conversation::TurnOutcome;
+        if !self.start_observed || !self.drained() {
+            return None;
+        }
+        match self.turn.as_ref()?.status {
+            TurnStatus::Completed => Some(TurnOutcome::Completed),
+            TurnStatus::Failed => Some(TurnOutcome::Failed),
+            TurnStatus::Interrupted => Some(TurnOutcome::Interrupted),
+            TurnStatus::Running => None,
+        }
+    }
+
+    pub(super) fn drained(&self) -> bool {
+        self.pending.is_none()
+            && self.interrupt.is_none()
+            && self.settled()
+            && (!self.conversation || self.thread_idle)
+    }
+}
+
+pub(super) fn tool_kind(item: &Value) -> Option<&'static str> {
+    tool_name(item["type"].as_str()?)
+}
+
+fn tool_name(kind: &str) -> Option<&'static str> {
+    Some(match kind {
+        "commandExecution" => "Command execution",
+        "fileChange" => "File change",
+        "mcpToolCall" => "MCP tool call",
+        "dynamicToolCall" => "Dynamic tool call",
+        "collabAgentToolCall" | "subAgentActivity" => "Agent tool call",
+        "webSearch" => "Web search",
+        "imageView" => "Image read",
+        "imageGeneration" => "Image generation",
+        "sleep" => "Sleep",
+        _ => return None,
+    })
 }
 
 fn thread_id(value: &Value) -> Result<Uuid, CliError> {

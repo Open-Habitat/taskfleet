@@ -449,6 +449,7 @@ fn is_fixture(a: &StructuredAttempt) -> bool {
     pi::qualified(c)
         || pi::native(c)
         || codex::qualified(c)
+        || codex::conversation(c)
         || claude::qualified(c)
         || (matches!(c.adapter_revision.as_str(), ADAPTER | delivery::FIXTURE)
             && c.harness == c.adapter_revision
@@ -583,7 +584,7 @@ fn check_transport(paths: &RunPaths) -> Result<Manifest, CliError> {
         && !taskfleet_core::read_node_opt(paths, &node_id())
             .map_err(from_core)?
             .and_then(|n| n.structured_attempt)
-            .is_some_and(|a| pi::conversation(&a.candidate))
+            .is_some_and(|a| conversation::recorded(&a.candidate))
     {
         return Err(CliError::user(
             "conversation_inactive",
@@ -621,7 +622,10 @@ fn read_state(paths: &RunPaths, root: &Path, include_closed: bool) -> Result<Sta
         ledger: Ledger::default(),
     };
     let a = state.attempt()?;
-    if a.epoch.state_home_digest != home_digest(root) || !is_fixture(a) {
+    if a.epoch.state_home_digest != home_digest(root)
+        || !is_fixture(a)
+        || (codex::conversation(&a.candidate) && state.chat().is_none())
+    {
         return Err(error("no qualified fixture attempt for this state home"));
     }
     let epoch = a.epoch.clone();
@@ -734,8 +738,8 @@ fn request_launch(paths: &RunPaths) -> Result<(), CliError> {
             ));
         }
         if state.chat().is_some() {
-            conversation::policy(&state.manifest)?;
-            pi::verify_release(&a.candidate)?;
+            conversation::policy(&state.manifest, &a.candidate)?;
+            conversation::verify_release(&a.candidate)?;
         }
         let unit = manager::unit(&a.epoch);
         transition(
@@ -751,7 +755,7 @@ fn request_launch(paths: &RunPaths) -> Result<(), CliError> {
         // Intent without proof of a claim is ambiguous, including when the
         // start client times out. Never issue StartTransientUnit twice.
         if let Err(e) = manager::start(&root, &unit, &attempt.epoch) {
-            if !pi::native(&attempt.candidate) {
+            if !pi::native(&attempt.candidate) && !codex::conversation(&attempt.candidate) {
                 return Err(e);
             }
             // A client error is not proof the request failed. Surface the
@@ -933,7 +937,7 @@ fn authorize_reconnect(
                 }
             }
             if s.chat().is_some() {
-                if conversation::policy(&s.manifest).is_err() {
+                if conversation::policy(&s.manifest, &current.candidate).is_err() {
                     return Ok(());
                 }
                 conversation::activate(paths, w, &s)?;

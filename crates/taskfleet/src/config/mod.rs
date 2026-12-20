@@ -140,11 +140,13 @@ pub enum WorkerLaunch {
     Direct,
 }
 
-/// Explicit policy for one reviewed manual `provider/model` route.
+/// Explicit policy for one reviewed manual native route.
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct ConversationPolicy {
     pub manual_model: String,
+    /// Existing private native profile directory for Codex Settings.
+    pub codex_home: Option<String>,
     #[serde(default = "conversation_idle_seconds")]
     pub idle_seconds: u32,
 }

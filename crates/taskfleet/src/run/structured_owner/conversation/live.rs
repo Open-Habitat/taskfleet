@@ -25,6 +25,8 @@ pub(in crate::run::structured_owner) struct Live {
     last: Option<Instant>,
     dirty: bool,
     message: Option<(u64, BTreeMap<u8, String>)>,
+    native_message: Option<String>,
+    codex_instruction: Option<Uuid>,
     tools: BTreeMap<String, Value>,
 }
 
@@ -93,6 +95,64 @@ impl Live {
         self.dirty = true;
     }
 
+    pub(in crate::run::structured_owner) fn observe_codex(
+        &mut self,
+        frame: &Value,
+        chat: &Conversation,
+    ) {
+        let Some(current) = instruction(chat) else {
+            return;
+        };
+        if self.codex_instruction != Some(current) {
+            self.codex_instruction = Some(current);
+            self.message = None;
+            self.native_message = None;
+            self.tools.clear();
+        }
+        let p = &frame["params"];
+        let item = &p["item"];
+        match frame["method"].as_str() {
+            Some("item/agentMessage/delta") => {
+                let (Some(id), Some(delta)) = (label(&p["itemId"]), p["delta"].as_str()) else {
+                    return;
+                };
+                if self.native_message.as_deref() != Some(id) {
+                    self.message = Some((self.seq.saturating_add(1), BTreeMap::new()));
+                    self.native_message = Some(id.to_owned());
+                }
+                if let Some((_, blocks)) = &mut self.message {
+                    let block = blocks.entry(0).or_default();
+                    block.push_str(
+                        &delta[..delta.floor_char_boundary(2048usize.saturating_sub(block.len()))],
+                    );
+                }
+            }
+            Some("item/started") => {
+                let (Some(id), Some(kind)) = (label(&item["id"]), super::codex::tool_kind(item))
+                else {
+                    return;
+                };
+                if self.tools.len() < 8 || self.tools.contains_key(id) {
+                    self.tools.insert(
+                        id.into(),
+                        json!({"role":"tool","tool_call_id":id,"tool_name":kind,"phase":"started"}),
+                    );
+                }
+            }
+            Some("item/completed") => {
+                let Some(id) = label(&item["id"]) else { return };
+                self.tools.remove(id);
+                if self.native_message.as_deref() == Some(id) {
+                    self.message = None;
+                    self.native_message = None;
+                }
+            }
+            _ => return,
+        }
+        self.seq = self.seq.saturating_add(1);
+        self.dirty = true;
+    }
+
     pub(in crate::run::structured_owner) fn publish(
         &mut self,
         paths: &RunPaths,
@@ -100,6 +160,9 @@ impl Live {
         now: Instant,
     ) -> Result<(), CliError> {
         if !self.dirty
+            || self
+                .codex_instruction
+                .is_some_and(|id| s.chat().and_then(instruction) != Some(id))
             || self
                 .last
                 .is_some_and(|last| now.duration_since(last) < Duration::from_millis(100))
@@ -110,8 +173,15 @@ impl Live {
         let Some(session) = &a.session else {
             return Ok(());
         };
+        let assistant = self.message.as_ref().map(|(seq, blocks)| {
+            let mut view = json!({"seq":seq,"blocks":blocks});
+            if let Some(id) = self.native_message.as_ref() {
+                view["native_id"] = json!(id);
+            }
+            view
+        });
         let row = json!({"epoch":a.epoch,"session_id":session.session_id,"seq":self.seq,"instruction":s.chat().and_then(instruction),
-            "assistant":self.message.as_ref().map(|(seq, blocks)| json!({"seq":seq,"blocks":blocks})),"tools":self.tools});
+            "assistant":assistant,"tools":self.tools});
         let bytes = serde_json::to_vec(&row).map_err(error)?;
         if bytes.len() > MAX {
             return Err(error("live display exceeded its byte limit"));

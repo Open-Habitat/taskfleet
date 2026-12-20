@@ -1,7 +1,8 @@
-# Private conversation reads and Pi controls (version 1)
+# Private conversation reads and controls (version 1)
 
 `run conversation <run-id> --json` returns an owner-checked, bounded window from
-native Pi history. `--follow --output jsonl` sends a `snapshot` record and
+native Pi history or the bound Codex adapter's normalized fallback.
+`--follow --output jsonl` sends a `snapshot` record and
 then `replace` records. Both carry a complete window, not raw RPC frames; no
 history or dialog detail appears in `event tail`. The generic file sink is
 refused for these private reads. Keep stdout out of logs. Open Habitat checks
@@ -51,8 +52,33 @@ reports native model availability as sign-in `present`, `required` or
 `unknown`. Product Settings owns native sign-in; Taskfleet never runs a login
 flow or forwards a token or code. A pinned extension may present typed
 questions or confirmations; this is **not** a universal tool permission gate.
-No automatic origin, live steering, follow-up, attachments, model switching,
-or other conversation harness is enabled by this profile.
+No automatic origin, live steering, follow-up, attachments or model switching
+is enabled by this profile.
+
+### Codex qualification (input disabled)
+
+Codex uses the same commands and the existing stdio app-server adapter. It
+is not admitted for conversation or worker input in this build. A local
+structured profile with one Codex candidate (only the absolute pinned
+executable in `command`) and `[conversation.<profile>]` specifying
+`codex_home` (the existing private absolute native profile directory) and
+`manual_model` can preview `native_sign_in` independently of input admission.
+Unrecognized status or executable is `unknown`. A `required` status directs
+the person to Habitat Settings; Taskfleet does not run login or return login
+data. This profile never permits worker creation or automated sends.
+
+The Codex path verifies the bound thread, model, workspace, read-only sandbox
+and user-reviewed approval policy before enabling input. A command may be
+eligible for allow-once only when the server offers it and identifies the
+local command and working directory; the private dialog warns that it may
+run outside the sandbox. File requests are decline-only because the server
+request does not identify an immutable patch. Questions take an object of
+question IDs to answer strings. The bounded Codex display fallback reads
+normalized entries from validated epochs of the same thread, without loading
+or copying the rollout or replaying prompts on resume. It is not a native
+history locator, and does not authorize control.
+
+### Sending and stopping
 
 From the existing workspace, `run create --kind conversation --interactive
 --profile chat --title <title> --idempotency-key <key>` starts no user turn and

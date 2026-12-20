@@ -15,6 +15,6 @@ preparation: ready
 
 ## Description
 
-ADR 0007 step 3 (proposed; owner approval required). After @conversation-pi use @structured-codex for the single app-server implementation, moving it ahead of Claude on approval. Add interactive thread lifecycle, shared read and role-specific admission, not a second server or SDK. Reconcile the older ordering before scheduling.
+ADR 0007 step 3, accepted on December 20, 2026: after @conversation-pi and before @conversation-claude, extend the single app-server implementation from @structured-codex. Use the existing conversation owner, shared private read and role-specific admission, not a second server or SDK. Habitat Settings owns official native sign-in; Taskfleet reports only per-profile status.
 
 Verify sandbox and approval policy before input, typed question and file/command decisions, stale turn refusal, failed completion after acceptance, interrupt and fresh-process resume with no duplicate history. Test interactive-only policy refuses worker creation and automated sends. Require authorized native evidence separately for each enabled role, including ordinary worker reporting independent of turn completion.
