@@ -50,7 +50,12 @@ function rig({ proof = {}, resume = false, foreign = false, role = 'worker', sub
     assert.equal(m.session_id, session);
     assert.notEqual(m.message.content, text);
     assert.equal(m.client_composed, true);
-    assert.deepEqual(await options.hooks.UserPromptSubmit[0].hooks[0]({ ...native, prompt: m.message.content }), {});
+    const hook = options.hooks.UserPromptSubmit[0].hooks[0];
+    const payload = { ...native, prompt: m.message.content, source: 'sdk' };
+    assert.equal((await hook(payload)).continue, false);
+    events.push({ type: 'command_lifecycle', state: 'started', command_uuid: id, session_id: session });
+    await tick();
+    assert.deepEqual(await hook(payload), {});
   };
   const hook = async (tool, args, toolId, overrides = {}) =>
     options.hooks.PreToolUse[0].hooks[0]({ ...native, tool_name: tool, tool_input: args, tool_use_id: toolId, ...overrides });

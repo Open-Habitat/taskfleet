@@ -27,7 +27,7 @@ prompt = read('prompt')
 turn = prompt['id']
 dialog = str(uuid.uuid4())
 emit('dialog', turn=turn, dialog=dialog, timeout_ms=10000, detail={
-    'kind':'question', 'tool':'AskUserQuestion', 'input':{'private':'canary-tool-input'},
+    'kind':'question', 'tool':'AskUserQuestion', 'input':{'private':'canary-tool-input', 'bulk':'x'*5000},
     'offered':[{'question':'Color?', 'multiple':False, 'options':['red','blue']}]})
 reply = read('reply')
 assert reply['dialog'] == dialog and reply['turn'] == turn and reply['session'] == session
@@ -88,7 +88,7 @@ fn run_fixture(mode: &str) {
     std::thread::scope(|threads| {
         let owner = threads
             .spawn(|| pipes.operate(&paths, &listener, &epoch, &claim, checkout, &mut child.0));
-        let result = (|| {
+        let result = {
             let current = wait_for(|| {
                 locked(&paths, |_, _, s| {
                     Ok(s.attempt()?
@@ -108,11 +108,16 @@ fn run_fixture(mode: &str) {
                 })
                 .unwrap()
             });
+            let private = outbox::dialog_detail(&paths, dialog).unwrap();
+            assert_eq!(
+                claude::dialog_view(&private).unwrap()["input"]["bulk"],
+                "x".repeat(5000)
+            );
             let target = Target::Reply { dialog };
             assert!(post(target, br#"{"allow":true}"#).is_err());
             assert!(post(target, br#"{"answers":{"Color?":["yellow"]}}"#).is_err());
             post(target, br#"{"answers":{"Color?":["red"]}}"#).unwrap()
-        })();
+        };
         assert!(owner.join().unwrap().unwrap().success());
         locked(&paths, |_, _, s| {
             assert_eq!(s.ledger.receipts[&result].phase, Phase::SentUnconfirmed);

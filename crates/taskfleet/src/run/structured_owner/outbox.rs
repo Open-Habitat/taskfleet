@@ -373,8 +373,16 @@ pub(super) fn payload(paths: &RunPaths, r: &Receipt) -> Result<Vec<u8>, CliError
     Ok(bytes)
 }
 
+// Keep room for Claude's 24 KiB exact action and the private turn wrapper.
+// A clipped tool payload is not safe to approve.
+const CLAUDE_DIALOG_LIMIT: usize = 32 * 1024;
+
 pub(super) fn dialog_detail(paths: &RunPaths, id: Uuid) -> Result<Vec<u8>, CliError> {
-    read_private(&dir(paths, false, false)?, &dialog_name(id), 4097)
+    read_private(
+        &dir(paths, false, false)?,
+        &dialog_name(id),
+        CLAUDE_DIALOG_LIMIT + 1,
+    )
 }
 
 pub(super) fn pending_dialog(
@@ -384,7 +392,12 @@ pub(super) fn pending_dialog(
     dialog: Dialog,
     detail: &[u8],
 ) -> Result<(), CliError> {
-    if detail.len() > 4096 {
+    let limit = if s.attempt()?.candidate.adapter_revision == delivery::CLAUDE_SDK {
+        CLAUDE_DIALOG_LIMIT
+    } else {
+        4096
+    };
+    if detail.len() > limit {
         return Err(error("dialog detail exceeds its bound"));
     }
     // Include a newline so even a notice with empty detail is a private file.

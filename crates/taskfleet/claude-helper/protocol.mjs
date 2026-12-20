@@ -105,7 +105,8 @@ export async function connect({ sdk, launch, start, emit, stop, mcpServers }) {
     });
   };
   const prompt = async input => {
-    if (!context(input) || turn.ack || input.prompt !== turn.text) {
+    if (!context(input) || !turn.started || turn.ack || input.prompt !== turn.text ||
+        (input.source && input.source !== 'sdk')) {
       return { continue: false, stopReason: 'Uncorrelated prompt' };
     }
     turn.ack = true;
@@ -134,7 +135,8 @@ export async function connect({ sdk, launch, start, emit, stop, mcpServers }) {
   query = sdk.query({ prompt: prompts(), options: {
     ...launch, model, ...(resume ? { resume: session } : { sessionId: session }),
     permissionMode: VERSION_MODE, allowDangerouslySkipPermissions: false,
-    settingSources: [], strictMcpConfig: true, ...(mcpServers ? { mcpServers } : {}),
+    settingSources: [], strictMcpConfig: true,
+    ...(mcpServers ? { mcpServers, mcpServersDelivery: 'initialize' } : {}),
     canUseTool: action,
     hooks: {
       UserPromptSubmit: [{ onFailure: 'block', hooks: [prompt] }],
@@ -170,8 +172,11 @@ export async function connect({ sdk, launch, start, emit, stop, mcpServers }) {
           emit({ type: 'activity', session, turn: turn.id, activity: 'tool-finished' });
         }
       }
+    } else if (m.type === 'command_lifecycle' && m.state === 'started') {
+      if (m.command_uuid !== turn.id || m.session_id !== session || turn.started) throw Error('uncorrelated command start');
+      turn.started = true;
     } else if (m.type === 'command_lifecycle' && m.state === 'completed') {
-      if (m.command_uuid !== turn.id || turn.completed) throw Error('uncorrelated command end');
+      if (m.command_uuid !== turn.id || m.session_id !== session || !turn.started || turn.completed) throw Error('uncorrelated command end');
       turn.completed = true;
     } else if (m.type === 'system' && m.subtype === 'task_started') {
       turn.backgroundSeen = true;
