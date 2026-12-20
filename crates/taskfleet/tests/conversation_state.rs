@@ -95,10 +95,17 @@ fn dormant_conversation_has_no_worker_or_checkout_authority() {
             "--interactive",
             "--title",
             "not yet",
+            "--json",
         ])
         .output()
         .unwrap();
     assert!(!rejected.status.success());
+    let error: Value = serde_json::from_slice(&rejected.stderr).unwrap();
+    assert_eq!(error["error"]["code"], "invalid_value");
+    assert!(error["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("invalid value 'conversation' for '--kind"));
     if let Some(old) = std::env::var_os("TASKFLEET_TEST_PREDECESSOR_4") {
         let output = Command::new(old)
             .env_clear()

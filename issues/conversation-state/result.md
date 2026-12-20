@@ -11,9 +11,11 @@ historical reads.
 The initial verified native binding reserves a canonical native store/session
 identity under the logical Taskfleet home. Reservation precedes the journal
 append; a crash between the two may strand the reservation but cannot reassign
-it. Park retains both history and the reservation. Resume compares the observed
-parked revision, requires recorded containment, verifies the original workspace
-and reservation, then reserves one fresh generation. Idle, turn and dialog
+it. A park request fences sends before stopping the owner. Park retains history
+and the reservation. Resume compares the observed parked revision, requires
+recorded containment, verifies the original workspace and reservation, then
+reserves one fresh generation. The resumed owner must verify the same native
+store and session. Idle, turn and dialog
 metadata also compare the observed epoch and revision at claim; a dialog that
 changed, expired or closed cannot be answered using its old target. This does
 not dispatch a prompt or grant a native permission.

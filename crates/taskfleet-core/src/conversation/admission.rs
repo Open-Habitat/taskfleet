@@ -146,7 +146,7 @@ fn ensure_claim(
             }
         }
         Err(e) if reserve && e.kind() == std::io::ErrorKind::NotFound => {
-            crate::atomic::write_json_atomic_no_create(&key, &expected)?;
+            crate::atomic::write_private_reservation(&key, &expected)?;
         }
         Err(e) => return Err(crate::Error::io(&key, e)),
     }
@@ -192,7 +192,10 @@ pub(crate) fn before_append(paths: &RunPaths, ev: &Event) -> Result<()> {
             .map_err(|e| crate::Error::json(paths.events(), e))?;
         let (home, _) = store(paths, false)?;
         // Parking and expiry give neither a process nor a prompt access to cwd.
-        if !matches!(t.change, Change::Park | Change::ExpireDialog) {
+        if !matches!(
+            t.change,
+            Change::ParkRequested | Change::Park | Change::ExpireDialog
+        ) {
             state.workspace.verify()?;
         }
         if let Change::Bind { binding } = t.change {

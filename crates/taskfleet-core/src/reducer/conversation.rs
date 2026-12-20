@@ -148,13 +148,11 @@ pub(super) fn reduce(paths: &RunPaths, ev: &Event) -> Result<Vec<ProjectionOp>> 
             state.binding = Some(binding);
             Phase::Idle
         }
-        (Change::Ready, Phase::Resuming { generation })
+        (Change::Ready { binding }, Phase::Resuming { generation })
             if live
                 && *generation == a.epoch.generation
-                && state
-                    .binding
-                    .as_ref()
-                    .is_some_and(|bound| Some(&bound.session) == a.session.as_ref()) =>
+                && state.binding.as_ref() == Some(&binding)
+                && Some(&binding.session) == a.session.as_ref() =>
         {
             Phase::Idle
         }
@@ -221,13 +219,12 @@ pub(super) fn reduce(paths: &RunPaths, ev: &Event) -> Result<Vec<ProjectionOp>> 
             dialog: None,
         },
         (Change::Settled, Phase::Busy { dialog: None, .. }) if live => Phase::Idle,
-        (Change::Park, Phase::Idle)
-            if a.contained
-                && state.binding.is_some()
-                && a.candidate.capabilities.iter().any(|c| c == "resume") =>
+        (Change::ParkRequested, Phase::Idle)
+            if live && a.candidate.capabilities.iter().any(|c| c == "resume") =>
         {
-            Phase::Parked
+            Phase::Parking
         }
+        (Change::Park, Phase::Parking) if a.contained => Phase::Parked,
         (Change::Resume { generation }, Phase::Parked)
             if a.contained
                 && state.binding.is_some()

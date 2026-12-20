@@ -136,6 +136,8 @@ pub enum Phase {
         /// Exact native request, if any. Its action revision is `revision`.
         dialog: Option<Dialog>,
     },
+    /// Park claimed the idle revision; sends are fenced while the owner stops.
+    Parking,
     /// Old invocation and descendants have been verified gone.
     Parked,
     /// Exactly one fresh generation has been admitted to resume this session.
@@ -188,7 +190,10 @@ pub enum Change {
         binding: NativeBinding,
     },
     /// Resumed owner verified the bound native session on its own pipes.
-    Ready,
+    Ready {
+        /// The exact native store and session the new owner verified.
+        binding: NativeBinding,
+    },
     /// Claim the observed idle revision before sending any bytes.
     Begin {
         /// Taskfleet instruction ID.
@@ -213,7 +218,9 @@ pub enum Change {
     ExpireDialog,
     /// Current instruction drained and settled, including dependent work.
     Settled,
-    /// Park an idle conversation after verified containment.
+    /// Fence sends against the observed idle revision before stopping the owner.
+    ParkRequested,
+    /// Finish parking after verified containment.
     Park,
     /// Reserve one fresh epoch against the observed parked revision.
     Resume {

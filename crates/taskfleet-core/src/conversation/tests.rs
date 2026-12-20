@@ -177,6 +177,13 @@ impl FakeOwner {
     }
 
     fn park(&self) {
+        let idle = self.target();
+        self.transition(Change::ParkRequested).unwrap();
+        let begin = Change::Begin {
+            instruction: Uuid::from_u128(500),
+        };
+        assert!(self.transition_at(idle, begin.clone()).is_err());
+        assert!(self.transition(begin).is_err());
         assert!(self.transition(Change::Park).is_err());
         self.attempt(AttemptChange::Contained {
             invocation_id: Some(self.invocation()),
@@ -192,6 +199,7 @@ fn replacing_the_borrowed_directory_refuses_resume_but_does_not_break_replay() {
     let owner = FakeOwner::new(home.path());
     owner.start();
     owner.bind().unwrap();
+    owner.transition(Change::ParkRequested).unwrap();
     owner
         .attempt(AttemptChange::Contained {
             invocation_id: Some(owner.invocation()),
@@ -234,6 +242,7 @@ fn conversation_resume_and_replies_compare_the_destination_at_claim() {
     };
     owner.transition(begin.clone()).unwrap();
     assert!(owner.transition_at(idle, begin).is_err());
+    assert!(owner.transition(Change::ParkRequested).is_err());
     owner
         .transition(Change::Turn {
             turn: "turn-1".into(),
@@ -291,7 +300,18 @@ fn conversation_resume_and_replies_compare_the_destination_at_claim() {
     owner.epoch.attempt += 1;
     owner.epoch.generation = generation;
     owner.start();
-    owner.transition(Change::Ready).unwrap();
+    let mut wrong_store = owner.binding.clone();
+    wrong_store.store = "/example/another-store".into();
+    assert!(owner
+        .transition(Change::Ready {
+            binding: wrong_store
+        })
+        .is_err());
+    owner
+        .transition(Change::Ready {
+            binding: owner.binding.clone(),
+        })
+        .unwrap();
     assert_eq!(owner.state().phase, Phase::Idle);
     assert!(owner.transition_at(stale, answer).is_err());
     assert!(read_node(&owner.paths, &owner.epoch.node_id)
