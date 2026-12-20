@@ -83,7 +83,7 @@ fn acp_adoption_concurrent_writers_and_retry_before_product_switch() {
         "import",
         Some("existing-1"),
         &workspace,
-        || panic!("retry may not start a new load"),
+        || Ok(prepared(&workspace)),
     )
     .unwrap();
     assert!(replay);
@@ -98,6 +98,21 @@ fn acp_adoption_concurrent_writers_and_retry_before_product_switch() {
     assert_eq!(acp::import_session(&attempt.candidate), Some("existing-1"));
     let binding = acp::binding(&attempt.candidate, "existing-1").unwrap();
     taskfleet_core::conversation::verify_binding(&paths, &binding).unwrap();
+    let report = taskfleet_core::append_and_apply_event(
+        &paths,
+        "node.report",
+        Some(&node_id()),
+        None,
+        json!({"success":true,"summary":"offline worker report fixture"}),
+    );
+    assert!(
+        report.is_err(),
+        "an imported ACP conversation has no worker-report authority"
+    );
+    assert!(taskfleet_core::read_node(&paths, &node_id())
+        .unwrap()
+        .last_report
+        .is_none());
     let Err(conflict) = materialize(
         &root,
         "chat",
@@ -105,11 +120,48 @@ fn acp_adoption_concurrent_writers_and_retry_before_product_switch() {
         "import",
         Some("different-native-id"),
         &workspace,
-        || panic!("conflict may not prepare"),
+        || Ok(prepared(&workspace)),
     ) else {
         panic!("expected conflict")
     };
     assert_eq!(conflict.code, "idempotency_key_conflict");
+}
+
+#[test]
+fn acp_unpublished_import_recovers_original_claim_after_crash() {
+    let (_home, root, workspace) = fixture();
+    let import = || {
+        materialize(
+            &root,
+            "chat",
+            "one-key",
+            "import",
+            Some("existing-1"),
+            &workspace,
+            || Ok(prepared(&workspace)),
+        )
+    };
+    let (first, replay) = import().unwrap();
+    assert!(!replay);
+    // Reproduce the on-disk cut after the native claim but before rename.
+    let stage =
+        taskfleet_core::runs_dir(&taskfleet_core::staging_dir(&root)).join(first.run_id.as_str());
+    std::fs::rename(&first.root, &stage).unwrap();
+    std::fs::remove_file(stage.join("manifest.json")).unwrap();
+    let live = MaterializerLease::acquire(&root, first.run_id.as_str()).unwrap();
+    let Err(pending) = import() else {
+        panic!("live original owner must not be raced")
+    };
+    assert_eq!(pending.code, "conversation_reserved");
+    drop(live);
+    let (published, replay) = import().unwrap();
+    assert_eq!(published.run_id, first.run_id);
+    assert!(!replay);
+    assert!(!stage.exists());
+    let (_, candidate) = prepared(&workspace);
+    let binding = acp::binding(&candidate, "existing-1").unwrap();
+    taskfleet_core::conversation::verify_binding(&published, &binding).unwrap();
+    assert!(import().unwrap().1);
 }
 
 #[test]

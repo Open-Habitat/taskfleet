@@ -171,12 +171,9 @@ pub(in super::super) fn read(
     {
         return Ok(());
     }
-    let f = match writer_fence::open_at(&dir, &name, libc::O_RDONLY | libc::O_NONBLOCK, 0) {
-        Ok(f) => f,
-        Err(_) => {
-            view["history"] = json!("unsafe");
-            return Ok(());
-        }
+    let Ok(f) = writer_fence::open_at(&dir, &name, libc::O_RDONLY | libc::O_NONBLOCK, 0) else {
+        view["history"] = json!("unsafe");
+        return Ok(());
     };
     let mut bytes = vec![];
     let row = ensure_private_file(&f)

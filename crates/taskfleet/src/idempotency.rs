@@ -137,6 +137,42 @@ impl MaterializerLease {
         Ok(Self { file, path })
     }
 
+    /// Restricted recovery of the original lease. An absent inode is not
+    /// evidence of death, and a live creator is never waited out here.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn try_existing(
+        root: &Path,
+        run_id: &taskfleet_core::RunId,
+        recorded: &str,
+    ) -> Result<Option<Self>, CliError> {
+        let path = root
+            .join("idempotency/materializers")
+            .join(format!("{run_id}.lease"));
+        if path != Path::new(recorded) {
+            return Err(CliError::system(
+                "lock_error",
+                "materializer lease does not match the reservation",
+            ));
+        }
+        let mut opts = OpenOptions::new();
+        opts.read(true).write(true);
+        taskfleet_core::nofollow(&mut opts);
+        let file = opts.open(&path).map_err(|e| {
+            CliError::system(
+                "lock_error",
+                format!("open original materializer lease: {e}"),
+            )
+        })?;
+        match FileExt::try_lock(&file) {
+            Ok(()) => Ok(Some(Self { file, path })),
+            Err(TryLockError::WouldBlock) => Ok(None),
+            Err(TryLockError::Error(e)) => Err(CliError::system(
+                "lock_error",
+                format!("lock original materializer lease: {e}"),
+            )),
+        }
+    }
+
     pub fn path(&self) -> &Path {
         &self.path
     }

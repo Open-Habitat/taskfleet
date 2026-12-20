@@ -231,6 +231,47 @@ fn acp_cancel_and_lost_final_response_are_not_worker_outcomes() {
 }
 
 #[test]
+fn acp_replay_does_not_count_completed_historical_tools_against_live_limit() {
+    let (mut peer, load) = Peer::start(Some("chat-one"));
+    peer.chunk("user_message_chunk", "prior turn");
+    for i in 0..MAX_TOOLS * 3 {
+        let call = format!("historic-{i}");
+        peer.update(
+            json!({"sessionUpdate":"tool_call","toolCallId":call,"title":"Historical action"}),
+        )
+        .unwrap();
+        peer.update(
+            json!({"sessionUpdate":"tool_call_update","toolCallId":call,"status":"completed"}),
+        )
+        .unwrap();
+    }
+    assert!(matches!(
+        peer.receive(json!({"id":load["id"],"result":{}})).unwrap(),
+        Incoming::Bound(_)
+    ));
+    assert!(peer.adapter.tools.is_empty());
+    assert_eq!(peer.adapter.timeline.test_rows().len(), 64);
+    assert_eq!(
+        peer.adapter.timeline.test_rows()[63]["tool_call_id"],
+        format!("historic-{}", MAX_TOOLS * 3 - 1)
+    );
+}
+
+#[test]
+fn acp_restart_refuses_a_replaced_or_different_native_profile() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().canonicalize().unwrap();
+    let home = path.join("profile");
+    writer_fence::open_directory(&home, 1, true).unwrap();
+    let recorded = candidate("/example/agy", home.to_str().unwrap()).unwrap();
+    let initial = binding(&recorded, "chat-one").unwrap();
+    assert_eq!(binding(&recorded, "chat-one").unwrap(), initial);
+    std::fs::rename(&home, path.join("old-profile")).unwrap();
+    writer_fence::open_directory(&home, 1, true).unwrap();
+    assert!(binding(&recorded, "chat-one").is_err());
+}
+
+#[test]
 fn acp_restart_loads_the_exact_session_and_never_uses_session_new() {
     for _ in 0..2 {
         let (mut peer, load) = Peer::start(Some("chat-one"));

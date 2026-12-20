@@ -140,7 +140,7 @@ private_owner_only = {private_only}
 "#
             ),
         )
-        .unwrap()
+        .unwrap();
     };
     let execute = |args: &[&str], worker: bool| {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_taskfleet"));

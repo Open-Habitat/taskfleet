@@ -70,7 +70,18 @@ fn home_identity(path: &Path) -> Result<String, CliError> {
     }
     let fd = writer_fence::open_directory(path, 1, false).map_err(error)?;
     let m = fd.metadata().map_err(error)?;
-    Ok(format!("{}:{}", m.dev(), m.ino()))
+    let birth = m
+        .created()
+        .map_err(error)?
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_err(error)?;
+    Ok(format!(
+        "{}:{}:{}:{}",
+        m.dev(),
+        m.ino(),
+        birth.as_secs(),
+        birth.subsec_nanos()
+    ))
 }
 
 pub(super) fn native_home(c: &AttemptCandidate) -> Result<&Path, CliError> {
@@ -136,7 +147,9 @@ pub(super) fn configure(cmd: &mut Command, home: &Path) {
     let runtime = format!("/run/user/{}", unsafe { libc::geteuid() });
     cmd.env_clear()
         .env("PATH", "/usr/bin:/bin")
-        .env("HOME", home);
+        .env("HOME", home)
+        .env("LANG", "C.UTF-8")
+        .env("AGY_CLI_DISABLE_AUTO_UPDATE", "true");
     // An isolated HOME must not fall through to the real user's keyring.
     let mut pwd = std::mem::MaybeUninit::<libc::passwd>::uninit();
     let mut found = std::ptr::null_mut();
@@ -148,7 +161,7 @@ pub(super) fn configure(cmd: &mut Command, home: &Path) {
             pwd.as_mut_ptr(),
             buf.as_mut_ptr(),
             buf.len(),
-            &mut found,
+            &raw mut found,
         ) == 0
             && !found.is_null()
             && !(*found).pw_dir.is_null()
@@ -357,7 +370,7 @@ impl Adapter {
                     return Err(error("ambiguous ACP frame"));
                 }
                 let params = &row["params"];
-                let session = self.session.as_deref().or_else(|| {
+                let session = self.session.as_deref().or({
                     if matches!(self.setup, Some((_, false))) {
                         self.expected.as_deref()
                     } else {
@@ -449,10 +462,9 @@ impl Adapter {
             .and_then(|r| r["stopReason"].as_str())
             .ok_or_else(|| error("ACP prompt outcome unknown"))?;
         let outcome = match stop {
-            "end_turn" | "stop_sequence" if !self.stopping => TurnOutcome::Completed,
+            "end_turn" | "stop_sequence" => TurnOutcome::Completed,
             "cancelled" if self.stopping => TurnOutcome::Interrupted,
-            "end_turn" | "stop_sequence" | "cancelled" | "max_tokens" | "max_turn_requests"
-            | "refusal" => TurnOutcome::Failed,
+            "cancelled" | "max_tokens" | "max_turn_requests" | "refusal" => TurnOutcome::Failed,
             _ => return Err(error("unknown ACP stop reason")),
         };
         for (call, tool) in &mut self.tools {
@@ -524,16 +536,32 @@ impl Adapter {
                     // pending action valid. Containment closes the dialog.
                     return Err(error("ACP tool changed during a permission request"));
                 }
+                if replay && !self.tools.contains_key(call) && self.tools.len() >= MAX_TOOLS {
+                    // Replay can contain tools from arbitrarily many completed
+                    // turns. Only unfinished tools need bookkeeping for drain.
+                    let retired = self
+                        .tools
+                        .iter()
+                        .find(|(_, tool)| {
+                            matches!(tool["status"].as_str(), Some("completed" | "failed"))
+                        })
+                        .map(|(id, _)| id.clone());
+                    if let Some(retired) = retired {
+                        self.tools.remove(&retired);
+                    }
+                }
                 let mut tool = if kind == "tool_call" {
                     if self.tools.contains_key(call) || self.tools.len() >= MAX_TOOLS {
                         return Err(error("duplicate or excessive ACP tools"));
                     }
                     json!({"status":"pending"})
+                } else if let Some(existing) = self.tools.get(call) {
+                    existing.clone()
+                } else if replay && self.tools.len() < MAX_TOOLS {
+                    self.timeline.gap();
+                    json!({"status":"pending"})
                 } else {
-                    self.tools
-                        .get(call)
-                        .cloned()
-                        .ok_or_else(|| error("ACP tool update has no start"))?
+                    return Err(error("ACP tool update has no start"));
                 };
                 for field in ["title", "kind", "status"] {
                     if let Some(value) = u.get(field).filter(|v| !v.is_null()) {

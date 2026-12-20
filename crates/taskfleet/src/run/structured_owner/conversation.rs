@@ -143,7 +143,10 @@ pub(super) fn policy(m: &Manifest, c: &AttemptCandidate) -> Result<Duration, Cli
         }
         codex::native_home(c)?;
     } else if acp::recorded(c) {
-        if !acp::allowed(c) || policy.agy_home.as_deref() != Some(&c.settings_sources[0]) {
+        if !acp::allowed(c)
+            || policy.agy_home.as_deref() != Some(&c.settings_sources[0])
+            || current.selected.command.first() != Some(&c.executable)
+        {
             return Err(denied(
                 "recorded ACP conversation route is unavailable or changed",
             ));
@@ -329,7 +332,9 @@ fn create_run(
             ));
         }
         let candidate = candidate(&config, name)?;
-        manager::preflight()?;
+        if import.is_none() {
+            manager::preflight()?;
+        }
         Ok((selection, candidate))
     })?;
     drop(admission);
@@ -357,6 +362,13 @@ fn materialize(
     prepare: impl FnOnce() -> Result<(AgentSelection, AttemptCandidate), CliError>,
 ) -> Result<(RunPaths, bool), CliError> {
     let paths = |id: &str| crate::run::run_paths_exact(root, &id.parse().map_err(error)?);
+    let mut prepare = Some(prepare);
+    let mut prepare = || prepare.take().expect("prepare called once")();
+    let prepared = import.map(|_| prepare()).transpose()?;
+    let imported_binding = import
+        .zip(prepared.as_ref())
+        .map(|(session, (_, candidate))| acp::binding(candidate, session))
+        .transpose()?;
     let keys = root.join(if import.is_some() {
         ".conversation-import-keys"
     } else {
@@ -364,10 +376,10 @@ fn materialize(
     });
     writer_fence::open_directory(&keys, 2, true).map_err(error)?;
     let secret = outbox::create_shared_secret(&keys)?;
-    let sig = if let Some(session) = import {
+    let sig = if let (Some(binding), Some(route)) = (&imported_binding, &prepared) {
         outbox::mac(
             &secret,
-            &("conversation-import-v1", name, session, &workspace),
+            &("conversation-import-v1", name, binding, route, workspace),
         )?
     } else {
         outbox::mac(
@@ -375,6 +387,58 @@ fn materialize(
             &("conversation-create-v1", name, &title, &workspace),
         )?
     };
+    let validate = |prior: &ReservationRecord| -> Result<RunPaths, CliError> {
+        if prior.structured_request.as_ref() != Some(&sig) {
+            return Err(CliError::user(
+                "idempotency_key_conflict",
+                "conversation key already identifies another operation",
+            ));
+        }
+        paths(&prior.run_id)
+    };
+    let pending = |paths: &RunPaths| {
+        CliError::user(
+            "conversation_reserved",
+            format!(
+                "conversation {} is reserved but unpublished; retry the same import key",
+                paths.run_id
+            ),
+        )
+    };
+    if let Some(prior) = idempotency::lookup_in(&keys, None, None, key)? {
+        let public = validate(&prior)?;
+        if public.manifest().is_file() {
+            return Ok((public, true));
+        }
+        let Some(recorded) = prior
+            .creator
+            .as_ref()
+            .and_then(|c| c.materializer_lease_path.as_deref())
+            .filter(|_| import.is_some())
+        else {
+            return Err(pending(&public));
+        };
+        let Some(_lease) = MaterializerLease::try_existing(root, &public.run_id, recorded)? else {
+            return Err(pending(&public));
+        };
+        if public.manifest().is_file() {
+            return Ok((public, true));
+        }
+        return publish_record(
+            root,
+            public,
+            title,
+            workspace,
+            prepared.ok_or_else(|| error("missing recovered ACP route"))?,
+            imported_binding,
+            true,
+        );
+    }
+    let prepared = prepared.map_or_else(prepare, Ok)?;
+    prepared
+        .0
+        .validate_for(taskfleet_core::Kind::Conversation)
+        .map_err(error)?;
     let proposed = taskfleet_core::new_run_id();
     let lease = MaterializerLease::acquire(root, &proposed)?;
     let mut record = ReservationRecord::new(
@@ -387,43 +451,69 @@ fn materialize(
         },
     );
     record.structured_request = Some(sig.clone());
-    let lookup = idempotency::lookup_in(&keys, None, None, key)?;
-    let existing = |prior: ReservationRecord| -> Result<(RunPaths, bool), CliError> {
-        if prior.structured_request.as_ref() != Some(&sig) {
-            return Err(CliError::user(
-                "idempotency_key_conflict",
-                "conversation key already identifies another operation",
-            ));
-        }
-        let paths = paths(&prior.run_id)?;
-        if !paths.manifest().is_file() {
-            return Err(CliError::user("conversation_reserved", format!(
-                "conversation {} is reserved but unpublished; retry with the same key and preserve any staging evidence",
-                paths.run_id
-            )));
-        }
-        Ok((paths, true))
-    };
-    if let Some(prior) = lookup {
-        return existing(prior);
-    }
-    let (selection, mut candidate) = prepare()?;
-    selection
-        .validate_for(taskfleet_core::Kind::Conversation)
-        .map_err(error)?;
-    let imported_binding = import
-        .map(|session| acp::binding(&candidate, session))
-        .transpose()?;
-    if let Some(session) = import {
-        candidate.settings_sources.push(session.into());
-    }
+    // A normal create must still validate before reserving its key.
     if let Reservation::AlreadyReserved(prior) =
         idempotency::reserve_in(&keys, None, None, key, &record)?
     {
-        return existing(prior);
+        let public = validate(&prior)?;
+        return if public.manifest().is_file() {
+            Ok((public, true))
+        } else {
+            Err(pending(&public))
+        };
     }
-    let public = paths(&proposed)?;
-    let dir = taskfleet_core::runs_dir(&taskfleet_core::staging_dir(root)).join(&proposed);
+    publish_record(
+        root,
+        paths(&proposed)?,
+        title,
+        workspace,
+        prepared,
+        imported_binding,
+        false,
+    )
+}
+
+fn publish_record(
+    root: &Path,
+    public: RunPaths,
+    title: &str,
+    workspace: &BorrowedWorkspace,
+    (selection, mut candidate): (AgentSelection, AttemptCandidate),
+    imported_binding: Option<NativeBinding>,
+    recover: bool,
+) -> Result<(RunPaths, bool), CliError> {
+    selection
+        .validate_for(taskfleet_core::Kind::Conversation)
+        .map_err(error)?;
+    if let Some(binding) = &imported_binding {
+        candidate
+            .settings_sources
+            .push(binding.session.session_id.clone());
+    }
+    let dir =
+        taskfleet_core::runs_dir(&taskfleet_core::staging_dir(root)).join(public.run_id.as_str());
+    if recover {
+        // Under the original creator lease, an unpublished directory is
+        // only disposable staging: it never hosted a child, native history
+        // or prompt. Keep the reservation and native claim, not a new ID.
+        if !public
+            .root
+            .symlink_metadata()
+            .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+        {
+            return Err(error(
+                "cannot recover over a published conversation directory",
+            ));
+        }
+        match dir.symlink_metadata() {
+            Ok(_) => {
+                writer_fence::open_directory(&dir, 4, false).map_err(error)?;
+                std::fs::remove_dir_all(&dir).map_err(error)?;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+            Err(e) => return Err(error(e)),
+        }
+    }
     writer_fence::open_directory(&dir, 4, true).map_err(error)?;
     let stage = RunPaths::from_validated(&dir, public.run_id.clone()).map_err(from_core)?;
     if let Some(binding) = imported_binding {
@@ -815,6 +905,26 @@ pub(crate) fn effective(
         "policy": if allowed { "permitted" } else { "revoked" },
         "features": features(&a.candidate, allowed, a.session.is_some()), "model": a.candidate.model});
     if let Some(chat) = chat {
+        if acp::recorded(&a.candidate) {
+            // An Idle projection survives an owner crash, and Bind precedes
+            // Authorize. Neither proves that a cutover can dispatch input.
+            view["ready_for_input"] = json!(
+                allowed
+                    && matches!(chat.phase, Phase::Idle)
+                    && read_state(paths, outbox::root(paths), false).is_ok_and(|s| {
+                        s.can_deliver()
+                            && !s.reconnect_unverified
+                            && s.node.worker_exit.is_none()
+                            && !outstanding(&s, DeliveryPhase::Unsent)
+                            && !outstanding(&s, DeliveryPhase::Sending)
+                            && chat.binding.as_ref().is_some_and(|binding| {
+                                taskfleet_core::conversation::verify_binding(paths, binding).is_ok()
+                                    && a.session.as_ref() == Some(&binding.session)
+                            })
+                    })
+                    && chat.workspace.verify().is_ok()
+            );
+        }
         view["target"] = json!(Revision {
             epoch: a.epoch.clone(),
             revision: chat.revision

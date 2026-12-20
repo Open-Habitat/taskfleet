@@ -31,6 +31,7 @@
       "profile": "chat",
       "policy": "permitted",
       "native_sign_in": "present",
+      "ready_for_input": true,
       "state": {"phase": "idle"},
       "features": {"interactive": true, "worker": false, "automated_input": false}
     },
@@ -38,7 +39,7 @@
     "switch": true
   },
   "missing": {
-    "capabilities": {"profile": "chat", "state": {"phase": "starting"}},
+    "capabilities": {"profile": "chat", "ready_for_input": false, "state": {"phase": "starting"}},
     "history": {"history": "missing", "entries": []},
     "switch": false
   },

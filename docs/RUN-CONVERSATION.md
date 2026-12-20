@@ -14,8 +14,8 @@ Use the record's `schema_version`, `role`, `history`, `session_id`, `entries`,
 `cursor` and optional `live` fields. Replace the whole window on reconnect or
 when `previous_cursor` doesn't match your last cursor. `seq` is the metadata
 watermark, `native_bytes` is the complete newline cut (summed across the
-retained Codex epochs), and `live_seq` is
-an optional coalesced display counter; they are not interchangeable. The native
+retained Codex epochs) or the ACP display cache size, and `live_seq` is an
+optional coalesced display counter; they are not interchangeable. The native
 session and entry ID identify final rows across attempts. Live text and tools
 are provisional, keyed by attempt, generation and their local sequence or tool
 ID; discard them when they disappear and prefer final rows. Parent IDs may
@@ -121,13 +121,16 @@ Taskfleet reserves the native store/session for one run before launching the
 attempt owner. A matching published retry yields the same full run ID; a
 changed request for the same key conflicts. `conversation_reserved` means the
 original record is not yet published: keep the old route unavailable and
-reconcile the same key. Publication or supervisor confirmation is **not**
-permission to switch. Use `run show` and `run conversation` as illustrated in
+reconcile the same key. A proven-dead materializer's private staging can be
+rebuilt under its original lease, retaining its run ID and native claim.
+Publication or supervisor confirmation is **not** permission to switch. Use `run show` and `run conversation` as illustrated in
 the [cutover fixture](../contracts/acp-conversation-v1/cutover.json). Switch only
-when the same run has permitted manual input and is idle with positively loaded
-history on the requested session. Crash before switch: keep the legacy fence,
+when the same run and generation have `ready_for_input: true` and positively
+loaded history on the requested session. Crash before switch: keep the legacy fence,
 recover the run ID with the same request, and recheck those conditions before
-committing the product's binding update. Missing history, an unqualified role,
+committing the product's binding update. If publication preceded a supervisor
+start, `run reattach` can restart supervision of that same run; it does not
+replace a native session or retry an uncertain native launch. Missing history, an unqualified role,
 or an uncertain launch is unavailable, not a signal to use `session/new`,
 create another run, or restart the legacy writer. The normal `session/load`
 path also verifies the same profile and session when resuming after restart.
