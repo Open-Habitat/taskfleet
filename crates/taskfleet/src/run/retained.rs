@@ -4,7 +4,7 @@
 use std::path::Path;
 
 use serde::Serialize;
-use taskfleet_core::{read_node_opt, Manifest, Node, NodeId, RunPaths, Status};
+use taskfleet_core::{read_node_opt, AgentOwner, Manifest, Node, NodeId, RunPaths, Status};
 
 use crate::git::repo::Git;
 
@@ -26,6 +26,7 @@ pub(crate) struct PreservedWork {
 pub(crate) struct RetainedObservation {
     pub view: PreservedWork,
     pub source_repo: Option<String>,
+    pub foreign_branch: bool,
     verified: bool,
 }
 
@@ -153,26 +154,50 @@ pub(crate) fn observe_terminal(
         Some(true) => "not-applicable",
         None => "unverifiable",
     };
-    let commit_target = if worktree_present {
-        worktree_path.as_deref().and_then(|path| git.head_oid(path))
-    } else if branch_probe == Some(true) {
-        branch.clone()
-    } else {
-        None
-    };
-    let unmerged_commits = match (
-        manifest.source_repo.as_deref(),
-        manifest.source_branch.as_deref(),
-        commit_target.as_deref(),
-        branch_probe,
-    ) {
-        (Some(repo), Some(source), Some(target), _) => git.rev_list_count(repo, source, target),
-        (_, _, _, Some(false)) if !worktree_present => Some(0),
-        _ => None,
-    };
+    let containment = (|| {
+        if manifest.agent_owner == AgentOwner::Caller || !registration_verified {
+            return None;
+        }
+        let repo = manifest.source_repo.as_deref()?;
+        let source = manifest.source_branch.as_deref()?;
+        let mut tips = Vec::new();
+        if worktree_present {
+            tips.push(git.head_oid(worktree_path.as_deref()?)?);
+        }
+        if branch_probe? {
+            tips.push(git.ref_oid(repo, branch.as_deref()?)?);
+        }
+        git.uncontained_commits(repo, source, branch.as_deref(), &tips)
+    })();
+    // Explicit discard of a normally bound resource does not require positive
+    // containment. Keep the original range probe when the stronger proof is
+    // unavailable (e.g. a shallow clone) and for caller-owned settlement.
+    let unmerged_commits = containment.or_else(|| {
+        if !branch_binding_verified || !registration_verified {
+            return None;
+        }
+        let repo = manifest.source_repo.as_deref()?;
+        let source = manifest.source_branch.as_deref()?;
+        let target = if worktree_present {
+            git.head_oid(worktree_path.as_deref()?)?
+        } else {
+            branch.clone()?
+        };
+        git.rev_list_count(repo, source, &target)
+    });
+    // A changed checkout is not blanket discard authority. A clean checkout
+    // whose HEAD and recorded branch are both contained is the only exception;
+    // explicit discard rechecks it immediately before acting.
+    let contained_checkout = !branch_binding_verified
+        && branch.is_some()
+        && cleanliness_probe == Some(true)
+        && containment == Some(0)
+        && worktree_path.as_deref().is_some_and(|path| {
+            git.worktree_containment_clean(path) && git.worktree_private_refs_absent(path)
+        });
     let verified = source_verified
         && registration_verified
-        && branch_binding_verified
+        && (branch_binding_verified || contained_checkout)
         && branch_probe_verified
         && path_probe_verified
         && cleanliness_probe.is_some()
@@ -201,6 +226,7 @@ pub(crate) fn observe_terminal(
             },
         },
         source_repo: manifest.source_repo.clone(),
+        foreign_branch: worktree_present && registered.is_some() && !branch_binding_verified,
         verified,
     })
 }
@@ -248,7 +274,7 @@ pub(crate) fn read_nodes(
     Ok(nodes)
 }
 
-fn paths_equivalent(left: &Path, right: &Path) -> bool {
+pub(crate) fn paths_equivalent(left: &Path, right: &Path) -> bool {
     if left == right {
         return true;
     }

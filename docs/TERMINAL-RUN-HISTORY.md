@@ -36,8 +36,16 @@ after completion. A missing supervisor PID or tmux window is not failure.
 An interactive worker's exit alone does not complete the run: its parent must
 explicitly merge or cancel. A failed/cancelled run can retain unmerged work;
 `preserved_work` is a current filesystem/Git inventory, not a historical promise
-that the recorded path still exists. An explicit merge can remove the branch
-and checkout without removing its result.
+that the recorded path still exists. Its `unmerged_commits` counts distinct
+commits from the recorded worker branch and the checkout's actual HEAD that
+are not contained by identity or equivalent patch in the source branch, its
+upstream, or a remote-tracking ref. Only locally available refs and objects
+are used; Taskfleet does not fetch to make this decision. Where containment
+cannot be evaluated, a normally bound checkout may still report its legacy
+source-relative count for explicit discard. Caller-owned runs retain their
+source-relative verification. Containment never records a merge or changes
+run status. Removing the worker ref can make live Git verification of
+`landed` unavailable; the existing report-marker fallback still applies.
 
 Creator associations survive terminalization unchanged. Use
 `created_by_session` to group direct browser-conversation spinoffs and
@@ -92,7 +100,13 @@ not a historical source-tip lookup.
 - **Display/Git resources:** the supervisor may remove a merged worktree and
   branch and close worker panes. Persistent sessions optionally retain bounded
   inert displays. Their TTL/count expiry is only display maintenance, not
-  history expiry. Non-merge cleanup preserves source-relative unmerged work.
+  history expiry. Non-merge terminal cleanup of a native non-resident run
+  may discard a clean worktree and its recorded worker branch when all of
+  their commits are contained. Any stash in the shared repository, or a
+  private ref in the checkout, blocks automatic disposal.
+  `cleanup.contained_discard_planned` records the proof
+  and `cleanup.contained_discarded` records completed removal. A different
+  checked-out branch is never deleted by this cleanup.
 
 `taskfleet session maintain --json` can expire only an exact owned inert pane:
 recorded socket, server PID/start identity, session, window, pane and ownership

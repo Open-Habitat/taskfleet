@@ -433,21 +433,17 @@ merge`, or supervisor cleanup. What follows is what each one protects.
    the run up, and tears down. Its tmux window lookup is session-scoped and
    exact-cwd, because a prefix match once found the user's own pane. Teardown
    force-removes a worktree and force-deletes a branch only after a confirmed
-   explicit `run merge`. On every other path (blocked, failed, cancelled, a
-   plain success that skipped `run merge`) it preserves the branch and
-   worktree whenever there is anything to lose, and it fails closed: commits
-   not reachable from the run's own recorded source branch, uncommitted or
-   untracked changes, a detached or differently-branched HEAD whose commit is
-   not in source, or any git error along the way all produce a
-   `cleanup.branch_preserved` event instead of a removal. Non-force
-   `git worktree remove` is the last safety net on those paths, since git
-   refuses to discard a tree that a race dirtied. The one exception is a
-   worktree with initialized submodules, which Git refuses to remove without
-   `--force` even when clean: there teardown forces only after re-proving the
-   branch and HEAD against source and finding the superproject and every
-   submodule clean (untracked files included) with no local-only commits in
-   any submodule repository. Branch deletion stays non-force `-d`, and any
-   doubt preserves. `run discard --force` is a
+   explicit `run merge`. Without a merge, terminal native non-resident cleanup
+   can discard only a clean, stash-free worktree whose actual HEAD and recorded
+   branch are both contained by identity or equivalent patches in local source,
+   upstream, or remote-tracking refs. It never fetches or treats containment as
+   merge truth. Doubt preserves and is recorded. Use non-force worktree removal
+   so Git can refuse a checkout that dirtied after proof. Only the pre-existing
+   source-relative submodule exception may force removal, after independently
+   proving source ancestry and clean submodules with no local-only commits.
+   Containment-based deletion of the recorded branch compares its exact proven
+   OID and refuses a branch in use by another worktree. Never delete a foreign
+   checked-out branch. `run discard --force` is a
    separate, explicitly authorized operator action that records who and why;
    it does not change any outcome or status. Every removal is scoped to the
    run's own worktree path, branch, and `workmux.worktree.<handle>` config

@@ -11,6 +11,7 @@
 //! Do not soften these: they encode the branch-preservation and ancestry
 //! invariants (root CLAUDE.md "State integrity invariants").
 
+use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
 use std::process::{Command, Stdio};
 
@@ -22,6 +23,25 @@ pub struct WorktreeRegistration {
     pub path: String,
     /// Short local branch name, or `None` for a detached worktree.
     pub branch: Option<String>,
+}
+
+// Use the real, locally available graph. Deny transports too for Git
+// versions that do not honor GIT_NO_LAZY_FETCH.
+fn local_graph(cmd: &mut Command) {
+    cmd.args(["-c", "advice.graftFileDeprecated=false"])
+        // The recorded -C path and its own index, never a caller's Git view.
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_COMMON_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_INDEX_FILE")
+        .env("GIT_NO_LAZY_FETCH", "1")
+        .env("GIT_ALLOW_PROTOCOL", "")
+        .env("GIT_NO_REPLACE_OBJECTS", "1")
+        .env("GIT_GRAFT_FILE", "/dev/null");
+}
+
+fn is_oid(oid: &str) -> bool {
+    matches!(oid.len(), 40 | 64) && oid.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
 fn parse_worktree_registrations(bytes: &[u8]) -> Option<Vec<WorktreeRegistration>> {
@@ -64,13 +84,22 @@ fn parse_worktree_registrations(bytes: &[u8]) -> Option<Vec<WorktreeRegistration
 /// through.
 pub struct Git {
     bin: String,
+    local_only: bool,
 }
 
 impl Git {
     /// A backend pinned to `bin` (the supervisor's already-resolved binary; also
     /// the seam tests inject a fake/real git through).
     pub fn with_bin(bin: impl Into<String>) -> Self {
-        Self { bin: bin.into() }
+        Self {
+            bin: bin.into(),
+            local_only: false,
+        }
+    }
+
+    pub(crate) fn local_only(mut self) -> Self {
+        self.local_only = true;
+        self
     }
 
     /// A `Command` for `self.bin` rooted at `repo` (`git -C <repo> …`), matching
@@ -78,7 +107,143 @@ impl Git {
     fn at(&self, repo: &str) -> Command {
         let mut cmd = Command::new(&self.bin);
         cmd.arg("-C").arg(repo);
+        if self.local_only {
+            local_graph(&mut cmd);
+        }
         cmd
+    }
+
+    fn containment_at(&self, repo: &str) -> Command {
+        let mut cmd = self.at(repo);
+        if !self.local_only {
+            local_graph(&mut cmd);
+        }
+        cmd
+    }
+
+    /// Count distinct commits in the retained tips not covered by an actual
+    /// source/upstream/remote-tracking ref. Each commit may be covered by a
+    /// different ref. Merge commits require identity, not patch equivalence.
+    /// Nothing about this observation establishes that `run merge` happened.
+    pub(crate) fn uncontained_commits(
+        &self,
+        repo: &str,
+        source: &str,
+        worker_branch: Option<&str>,
+        tips: &[String],
+    ) -> Option<u64> {
+        if source.is_empty() || worker_branch == Some(source) || tips.is_empty() {
+            return None;
+        }
+        let shallow = self
+            .containment_at(repo)
+            .args(["rev-parse", "--is-shallow-repository"])
+            .output()
+            .ok()?;
+        if !shallow.status.success() || shallow.stdout != b"false\n" || !shallow.stderr.is_empty() {
+            return None;
+        }
+        let source = format!("refs/heads/{source}");
+        let worker_ref = worker_branch.map(|b| format!("refs/heads/{b}"));
+        let out = self
+            .containment_at(repo)
+            .args([
+                "for-each-ref",
+                "--format=%(refname)%09%(objectname)%09%(symref)%09%(upstream)",
+                "refs/heads",
+                "refs/remotes",
+            ])
+            .output()
+            .ok()?;
+        if !out.status.success() || !out.stderr.is_empty() {
+            return None;
+        }
+        let mut refs = BTreeMap::new();
+        for line in std::str::from_utf8(&out.stdout).ok()?.lines() {
+            let mut fields = line.split('\t');
+            let (name, oid, symref, upstream) = (
+                fields.next()?,
+                fields.next()?,
+                fields.next()?,
+                fields.next()?,
+            );
+            if fields.next().is_some() || !is_oid(oid) {
+                return None;
+            }
+            if symref.is_empty() {
+                refs.insert(name, (oid, upstream));
+            }
+        }
+        // Prefer the source and its upstream to walking every fetched branch.
+        let mut destinations = Vec::new();
+        if let Some(&(oid, upstream)) = refs.get(source.as_str()) {
+            destinations.push(oid);
+            if Some(upstream) != worker_ref.as_deref() {
+                if let Some(&(oid, _)) = refs.get(upstream) {
+                    destinations.push(oid);
+                }
+            }
+        }
+        destinations.extend(
+            refs.iter()
+                .filter_map(|(name, &(oid, _))| name.starts_with("refs/remotes/").then_some(oid)),
+        );
+        let mut seen = HashSet::new();
+        destinations.retain(|oid| seen.insert(*oid));
+        let mut uncovered = HashSet::new();
+        for tip in tips.iter().collect::<HashSet<_>>() {
+            if !is_oid(tip) {
+                return None;
+            }
+            let mut remaining: Option<HashSet<String>> = None;
+            for dest in &destinations {
+                // Do NOT pass --no-merges (as git cherry does): the patch ID
+                // machinery cannot match merges, so non-identical merges must
+                // stay in the unmatched set, never disappear from the proof.
+                let out = self
+                    .containment_at(repo)
+                    .args([
+                        "rev-list",
+                        "--right-only",
+                        "--cherry-pick",
+                        &format!("{dest}...{tip}"),
+                        "--",
+                    ])
+                    .output()
+                    .ok()?;
+                if !out.status.success() || !out.stderr.is_empty() {
+                    return None;
+                }
+                let mut unmatched = HashSet::new();
+                for oid in std::str::from_utf8(&out.stdout).ok()?.lines() {
+                    if !is_oid(oid) {
+                        return None;
+                    }
+                    unmatched.insert(oid.to_owned());
+                }
+                // A commit is still uncovered only if every destination
+                // checked so far reported it unmatched.
+                if let Some(remaining) = remaining.as_mut() {
+                    remaining.retain(|oid| unmatched.contains(oid));
+                } else {
+                    remaining = Some(unmatched);
+                }
+                if remaining.as_ref().is_some_and(HashSet::is_empty) {
+                    break;
+                }
+            }
+            uncovered.extend(remaining?);
+        }
+        u64::try_from(uncovered.len()).ok()
+    }
+
+    /// Stash is shared across linked worktrees and cannot reliably be
+    /// attributed to one. Any stash in this repository vetoes automatic disposal.
+    pub(crate) fn stash_absent(&self, repo: &str) -> bool {
+        self.containment_at(repo)
+            .args(["for-each-ref", "--format=%(refname)", "refs/stash"])
+            .output()
+            .is_ok_and(|out| out.status.success() && out.stderr.is_empty() && out.stdout.is_empty())
     }
 
     /// `git -C <repo> rev-list --count <from>..<to>` → the number of commits
@@ -221,6 +386,36 @@ impl Git {
         }
     }
 
+    /// `status` may hide modifications to skip-worktree or assume-unchanged
+    /// index entries. Do not treat such an index as proof of a clean checkout.
+    pub(crate) fn worktree_containment_clean(&self, dir: &str) -> bool {
+        let Ok(out) = self.at(dir).args(["ls-files", "-v", "-z"]).output() else {
+            return false;
+        };
+        out.status.success()
+            && out.stderr.is_empty()
+            && out
+                .stdout
+                .split_inclusive(|byte| *byte == 0)
+                .all(|entry| entry.starts_with(b"H ") && entry.ends_with(&[0]))
+            && self.status_deep_clean(dir) == Some(true)
+    }
+
+    /// These refs are stored in the checkout's private Git directory, not the
+    /// shared namespace. Removing the worktree could orphan their commits.
+    pub(crate) fn worktree_private_refs_absent(&self, checkout: &str) -> bool {
+        self.containment_at(checkout)
+            .args([
+                "for-each-ref",
+                "--format=%(refname)",
+                "refs/worktree",
+                "refs/rewritten",
+                "refs/bisect",
+            ])
+            .output()
+            .is_ok_and(|out| out.status.success() && out.stderr.is_empty() && out.stdout.is_empty())
+    }
+
     /// Git refuses non-force removal for worktree-private `modules/` storage
     /// (even after deinit), or populated gitlinks. Mirror both checks without
     /// parsing `.gitmodules` or localized stderr; unreadable state fails closed.
@@ -313,6 +508,9 @@ impl Git {
         for gitdir in gitdirs {
             let mut cmd = Command::new(&self.bin);
             cmd.arg("--git-dir").arg(&gitdir);
+            if self.local_only {
+                local_graph(&mut cmd);
+            }
             if !local_refs_published(cmd)? {
                 return Some(false);
             }
@@ -426,6 +624,21 @@ impl Git {
             return None;
         }
         parse_worktree_registrations(&out.stdout)
+    }
+
+    /// The checkout's private Git directory, not the shared common dir.
+    pub(crate) fn git_dir(&self, checkout: &str) -> Option<std::path::PathBuf> {
+        let out = self
+            .at(checkout)
+            .args(["rev-parse", "--absolute-git-dir"])
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        let path = std::str::from_utf8(&out.stdout).ok()?.strip_suffix('\n')?;
+        let path = Path::new(path);
+        path.is_absolute().then(|| path.to_path_buf())
     }
 
     /// Absolute common Git directory, used to authenticate an orphaned linked
@@ -558,7 +771,7 @@ impl Git {
             return Some("invalid branch ref or expected OID".into());
         }
         let mut cmd = self.at(repo);
-        cmd.args(["update-ref", "-d", branch_ref, expected_oid]);
+        cmd.args(["update-ref", "--no-deref", "-d", branch_ref, expected_oid]);
         run_lenient_detail(
             cmd,
             &format!("git update-ref -d {branch_ref} <audited OID>"),

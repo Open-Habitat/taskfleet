@@ -1664,7 +1664,19 @@ fn read_report_file(path: &Path) -> Result<Value, CliError> {
 
 /// A portable, atomic directory lock in the shared git directory. Never reclaim
 /// an apparently stale lock automatically: removal could race a new owner.
-struct MergeLock(PathBuf);
+pub(crate) struct MergeLock(PathBuf);
+
+impl MergeLock {
+    fn path(common: &Path) -> PathBuf {
+        common.join("worktree-merge.lock")
+    }
+
+    pub(crate) fn try_acquire(common: &Path) -> std::io::Result<Self> {
+        let path = Self::path(common);
+        std::fs::create_dir(&path)?;
+        Ok(Self(path))
+    }
+}
 
 impl Drop for MergeLock {
     fn drop(&mut self) {
@@ -1893,7 +1905,8 @@ pub(crate) fn run_git_merge(
         &["rev-parse", "--path-format=absolute", "--git-common-dir"],
         branch,
     )?;
-    let lock_path = Path::new(&common).join("worktree-merge.lock");
+    let common = Path::new(&common);
+    let lock_path = MergeLock::path(common);
     let timeout = std::env::var("MERGE_LOCK_TIMEOUT").unwrap_or_else(|_| "600".to_string());
     let seconds: u64 = timeout
         .parse()
@@ -1910,8 +1923,8 @@ pub(crate) fn run_git_merge(
         })?;
     let deadline = Instant::now() + Duration::from_secs(seconds);
     let _lock = loop {
-        match std::fs::create_dir(&lock_path) {
-            Ok(()) => break MergeLock(lock_path.clone()),
+        match MergeLock::try_acquire(common) {
+            Ok(lock) => break lock,
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && lock_path.is_dir() => {
                 if Instant::now() >= deadline {
                     return Err(CliError::user("merge_in_progress", format!(

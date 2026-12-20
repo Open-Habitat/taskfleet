@@ -33,13 +33,14 @@
 //!      `node.report` is a BLOCKED handoff (`success: false` with no
 //!      `via: "explicit-merge"`) classifies as
 //!      [`TerminalOutcome::Blocked`](crate::supervise::outcome::TerminalOutcome) —
-//!      a `Teardown::PreserveWork` policy — because it committed work that
+//!      a `Teardown::PreserveWork` policy — because it may have committed work that
 //!      was never merged. Deleting its branch/worktree is silent data loss (issue
 //!      `blocked-report-deletes-branch`), so the run still winds down (its tmux
 //!      window may close) but its branch AND worktree are preserved for the human
-//!      to pick up. As defense-in-depth, branch deletion on every non-merge path
-//!      uses `git branch -d` (which refuses an unmerged branch) rather than the
-//!      force `-D`, which is reserved for a confirmed `run merge`.
+//!      to pick up, unless the terminal containment check proves the checkout
+//!      clean and stash-free and every commit covered by local refs. That check
+//!      never infers merge success; see `contained` for the separate proof and
+//!      audit. Force `-D` remains reserved for a confirmed `run merge`.
 //!
 //! External commands are best-effort: a missing window or already-removed
 //! worktree does not fail the run. A merged worktree left on disk after Git's
@@ -63,6 +64,8 @@ use crate::git::repo::Git;
 use crate::multiplexer::tmux::Tmux;
 use serde_json::json;
 use tracing::{info, warn};
+
+mod contained;
 
 /// The tmux binary, honoring the `TMUX_BIN` override (tests, non-default
 /// installs). Mirrors [`crate::supervise::watchdog`].
@@ -823,6 +826,21 @@ fn cleanup_node_after_evidence(paths: &RunPaths, n: &Node, tmux: &str, git: &str
         crate::supervise::outcome::Teardown::SourceRelative,
         crate::supervise::outcome::TerminalOutcome::teardown,
     );
+
+    // A terminal native checkout may have nothing unique left even when the
+    // outcome is not a merge. Failed proof must not fall through to a weaker
+    // check (in particular, the legacy source-relative path ignores stash).
+    if teardown != crate::supervise::outcome::Teardown::Full
+        && manifest.status.is_terminal()
+        && n.status.is_terminal()
+        && manifest.resident.is_none()
+        && !matches!(Path::new(worktree_path).symlink_metadata(), Err(err) if err.kind() == std::io::ErrorKind::NotFound)
+    {
+        if let Err(reason) = contained::discard(paths, n, git) {
+            record_branch_preserved(paths, n, n.branch.as_deref(), worktree_path, reason);
+        }
+        return;
+    }
 
     // PreserveWork: a BLOCKED human handoff, or any non-merge failure (told
     // worker-exit, confirmed-death crash backstop). The agent committed work that
@@ -2907,6 +2925,69 @@ mod tests {
     /// has committed, unmerged work. Teardown must PRESERVE both the branch and
     /// the worktree so the human can pick the work up — deleting them is silent
     /// data loss. A `cleanup.branch_preserved` audit event records the handoff.
+    #[test]
+    fn failed_driver_preserves_contained_source_of_failed_child() {
+        let tmp = TempDir::new().unwrap();
+        let (repo, wt) = init_repo_with_worktree(&tmp);
+        let parent = fresh_run(&tmp);
+        bootstrap_source_main(&parent, &repo);
+        let _ = forge_node(
+            &parent,
+            "n-0001",
+            json!({"worktree_path": wt, "branch": "wt/foo"}),
+        );
+        let child_id = taskfleet_core::new_run_id();
+        let child = RunPaths::new(tmp.path().join("runs").join(&child_id), &child_id).unwrap();
+        std::fs::create_dir_all(&child.root).unwrap();
+        append_and_apply_event(
+            &child,
+            "run.created",
+            None,
+            None,
+            json!({"kind":"spinoff", "lifecycle":"autonomous", "title":"child", "source_branch":"wt/foo", "source_repo":wt}),
+        )
+        .unwrap();
+        let child_wt = tmp.path().join("child-worktree");
+        git(
+            &wt,
+            &[
+                "worktree",
+                "add",
+                "-b",
+                "wt/child",
+                child_wt.to_str().unwrap(),
+                "wt/foo",
+            ],
+        );
+        commit_in_worktree(&child_wt, "unique", "child work");
+        let _ = forge_node(
+            &child,
+            "n-0001",
+            json!({"worktree_path":child_wt,"branch":"wt/child"}),
+        );
+        for paths in [&child, &parent] {
+            report(paths, "n-0001", json!({"success":false}));
+            append_and_apply_event(paths, "run.status", None, None, json!({"status":"failed"}))
+                .unwrap();
+        }
+        append_and_apply_event(
+            &parent,
+            "child.spawned",
+            Some(&nid("n-0001")),
+            None,
+            json!({"child_run_id":child_id}),
+        )
+        .unwrap();
+        let n = read_node_opt(&parent, &nid("n-0001")).unwrap().unwrap();
+        cleanup_node(&parent, &n, "/usr/bin/true", &git_bin());
+        assert!(wt.is_dir());
+        assert!(branch_exists(&repo, "wt/foo"));
+        assert_eq!(
+            events_of_kind(&parent, "cleanup.branch_preserved")[0]["data"]["reason"],
+            "a linked child's use of the checkout or branch is unresolved"
+        );
+    }
+
     #[test]
     fn blocked_report_preserves_branch_and_worktree() {
         let tmp = TempDir::new().unwrap();

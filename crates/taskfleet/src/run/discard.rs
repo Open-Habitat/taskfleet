@@ -382,6 +382,18 @@ pub fn run(args: Args<'_>) -> Result<(), CliError> {
         ));
     }
 
+    if observation.foreign_branch
+        && (args.force
+            || prior_auth
+                .as_ref()
+                .is_some_and(|auth| auth.identity.is_none()))
+    {
+        return Err(CliError::system(
+            "preserved_work_unverifiable",
+            "a checkout on a different branch permits only non-force discard with verified containment and checkout identity",
+        ));
+    }
+
     match SupervisorView::probe(&paths).state {
         SupervisorState::Alive => {
             return Err(CliError::user(
@@ -418,7 +430,7 @@ pub fn run(args: Args<'_>) -> Result<(), CliError> {
     if !orphan {
         if let Some(auth) = prior_auth.as_ref().filter(|a| a.identity.is_some()) {
             if observation.view.worktree_present {
-                verify_registered(auth, &manifest, &node, &git)?;
+                verify_registered(auth, &manifest, &node, &git, args.force)?;
             } else {
                 verify_source_identity(auth, &manifest, &git)?;
             }
@@ -472,7 +484,7 @@ pub fn run(args: Args<'_>) -> Result<(), CliError> {
         )?
     };
     if !orphan && observation.view.worktree_present && auth.identity.is_some() {
-        verify_registered(&auth, &manifest, &node, &git)?;
+        verify_registered(&auth, &manifest, &node, &git, args.force)?;
     }
     let key = authorization_key(&run_id, &node_id);
     let seq = if let Some(prior) = prior {
@@ -534,7 +546,7 @@ pub fn run(args: Args<'_>) -> Result<(), CliError> {
                 .then(|| "orphaned directory removal failed".to_string())
         } else {
             if auth.identity.is_some() {
-                verify_registered(&auth, &manifest, &node, &git)?;
+                verify_registered(&auth, &manifest, &node, &git, args.force)?;
             }
             git.worktree_remove_detail(repo, path, args.force)
         };
@@ -830,6 +842,7 @@ fn verify_registered(
     manifest: &taskfleet_core::Manifest,
     node: &taskfleet_core::Node,
     git: &Git,
+    force: bool,
 ) -> Result<(), CliError> {
     let refuse = || {
         CliError::system(
@@ -841,11 +854,8 @@ fn verify_registered(
     let path = auth.worktree_path.as_deref().ok_or_else(refuse)?;
     let repo = manifest.source_repo.as_deref().ok_or_else(refuse)?;
     let dir = std::fs::symlink_metadata(path).map_err(|_| refuse())?;
-    let source = git
-        .common_dir(repo)
-        .ok_or_else(refuse)?
-        .metadata()
-        .map_err(|_| refuse())?;
+    let common = git.common_dir(repo).ok_or_else(refuse)?;
+    let source = common.metadata().map_err(|_| refuse())?;
     let rows = git.worktree_registrations(repo).ok_or_else(refuse)?;
     if node.worktree_path.as_deref() != Some(path)
         || node.branch != auth.branch
@@ -854,11 +864,19 @@ fn verify_registered(
         || (dir.dev(), dir.ino()) != (id.directory_dev, id.directory_ino)
         || created_ns(&dir).ok() != Some(id.directory_created_ns)
         || (source.dev(), source.ino()) != (id.source_git_dev, id.source_git_ino)
+        || git.common_dir(path).as_ref() != Some(&common)
         || !rows.iter().any(|r| {
             paths_equivalent(&r.path, path)
-                && r.branch
+                && (r
+                    .branch
                     .as_deref()
                     .is_none_or(|b| Some(b) == auth.branch.as_deref())
+                    || (!force
+                        && observe(manifest, node, git).is_some_and(|o| {
+                            o.verified_for_discard()
+                                && o.view.cleanliness == "clean"
+                                && o.view.unmerged_commits == Some(0)
+                        })))
         })
         || auth.branch.as_deref().is_some_and(|branch| {
             git.branch_exists(repo, branch) != Some(id.branch_oid.is_some())

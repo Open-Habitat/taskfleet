@@ -116,6 +116,18 @@ impl Fixture {
         }
     }
 
+    fn supervise_cleanup(&self) {
+        let out = Command::new(env!("CARGO_BIN_EXE_taskfleet"))
+            .env("TASKFLEET_HOME", self.home.path())
+            .env("HOME", self.home.path())
+            .env("TMUX_BIN", "/usr/bin/true")
+            .env_remove("TMUX")
+            .args(["supervise", &self.run_id, "--once", "--output", "json"])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+    }
+
     fn show(&self) -> Value {
         let out = command(&self.home, &["run", "show", &self.run_id]);
         assert!(
@@ -125,6 +137,241 @@ impl Fixture {
         );
         serde_json::from_slice(&out.stdout).unwrap()
     }
+}
+
+fn commit_file(path: &Path, file: &str) -> String {
+    std::fs::write(path.join(file), format!("{file}\n")).unwrap();
+    git(path, &["add", "--", file]);
+    git(path, &["commit", "-qm", file]);
+    git(path, &["rev-parse", "HEAD"])
+}
+
+fn assert_containment_cleanup(f: &Fixture, removed: bool) {
+    let before = f.show();
+    f.supervise_cleanup();
+    let after = f.show();
+    assert_eq!(f.worktree.exists(), !removed);
+    assert_eq!(
+        !git(f.source.path(), &["branch", "--list", "wt/retained"]).is_empty(),
+        !removed
+    );
+    assert_eq!(after["data"]["status"], before["data"]["status"]);
+    if !removed {
+        assert_eq!(after["data"]["landed"], before["data"]["landed"]);
+    }
+    let events = taskfleet_core::read_all_events(&f.paths.events()).unwrap();
+    assert!(events
+        .iter()
+        .filter(|e| e.kind == "node.report")
+        .all(|e| !taskfleet_core::ReportOrigin::report_is_confirmed_merge(&e.data)));
+    if removed {
+        assert_eq!(after["data"]["preserved_work"], json!([]));
+        let proof = events
+            .iter()
+            .find(|e| e.kind == "cleanup.contained_discard_planned")
+            .unwrap();
+        let receipt = events
+            .iter()
+            .find(|e| e.kind == "cleanup.contained_discarded")
+            .unwrap();
+        assert_eq!(receipt.data["proof_seq"], proof.seq);
+        assert!(receipt.data["reason"]
+            .as_str()
+            .unwrap()
+            .contains("no fetch"));
+    } else {
+        assert!(events.iter().any(|e| e.kind == "cleanup.branch_preserved"));
+        assert!(!events
+            .iter()
+            .any(|e| e.kind == "cleanup.contained_discard_planned"));
+    }
+}
+
+#[test]
+fn supervisor_discards_a_commit_already_in_source_by_identity() {
+    let f = Fixture::failed();
+    let tip = commit_file(&f.worktree, "identical");
+    git(f.source.path(), &["merge", "--ff-only", &tip]);
+    assert_containment_cleanup(&f, true);
+}
+
+fn published_patch_with_foreign_checkout(f: &Fixture) {
+    let repo = f.source.path();
+    let patch = commit_file(&f.worktree, "patch");
+    git(&f.worktree, &["switch", "-qc", "other-local-branch"]);
+    let second_tip = commit_file(&f.worktree, "second");
+    git(repo, &["switch", "-qc", "publication", "main"]);
+    commit_file(repo, "destination-base");
+    git(repo, &["cherry-pick", &patch]);
+    assert_ne!(git(repo, &["rev-parse", "HEAD"]), patch);
+    git(repo, &["cherry-pick", &second_tip]);
+    git(repo, &["update-ref", "refs/remotes/other/patched", "HEAD"]);
+    git(repo, &["switch", "-q", "main"]);
+    git(repo, &["branch", "-D", "publication"]);
+}
+
+#[test]
+fn supervisor_discards_cherry_picked_commits_with_a_different_branch_checked_out() {
+    let f = Fixture::terminal("done", "foreign-checkout");
+    published_patch_with_foreign_checkout(&f);
+    let shown = f.show();
+    let work = &shown["data"]["preserved_work"][0];
+    assert_eq!(work["verification"], "verified");
+    assert_eq!(work["unmerged_commits"], 0);
+    assert_containment_cleanup(&f, true);
+    assert_eq!(f.show()["data"]["landed"], false);
+    assert_ne!(
+        git(f.source.path(), &["branch", "--list", "other-local-branch"]),
+        ""
+    );
+}
+
+#[test]
+fn operator_can_discard_a_contained_foreign_checkout_without_force() {
+    let f = Fixture::terminal("done", "foreign-discard");
+    published_patch_with_foreign_checkout(&f);
+    let out = command(
+        &f.home,
+        &["run", "discard", &f.run_id, "--reason", "published"],
+    );
+    assert!(out.status.success(), "{out:?}");
+    assert!(!f.worktree.exists());
+    assert_ne!(
+        git(f.source.path(), &["branch", "--list", "other-local-branch"]),
+        ""
+    );
+}
+
+#[test]
+fn supervisor_preserves_one_uncontained_commit_on_either_tip() {
+    for unique_on_worker_branch in [false, true] {
+        let f = Fixture::terminal("done", "unique-tip");
+        if unique_on_worker_branch {
+            commit_file(&f.worktree, "unique");
+            git(&f.worktree, &["switch", "-qc", "other", "main"]);
+        } else {
+            git(&f.worktree, &["switch", "-qc", "other"]);
+            commit_file(&f.worktree, "unique");
+        }
+        assert_eq!(f.show()["data"]["preserved_work"][0]["unmerged_commits"], 1);
+        assert_containment_cleanup(&f, false);
+    }
+}
+
+#[test]
+fn supervisor_preserves_untracked_files_and_repository_stash() {
+    for stash in [false, true] {
+        let f = Fixture::cancelled();
+        std::fs::write(f.worktree.join("private"), "not committed\n").unwrap();
+        if stash {
+            git(&f.worktree, &["stash", "push", "-u"]);
+            assert_eq!(git(&f.worktree, &["status", "--porcelain"]), "");
+        }
+        assert_containment_cleanup(&f, false);
+        if stash {
+            assert_ne!(git(f.source.path(), &["stash", "list"]), "");
+        } else {
+            assert!(f.worktree.join("private").is_file());
+        }
+    }
+}
+
+#[test]
+fn supervisor_can_reconcile_after_a_remote_tracking_ref_covers_the_work() {
+    let f = Fixture::failed();
+    let tip = commit_file(&f.worktree, "not-yet-published");
+    let repo = f.source.path();
+    // The branch being deleted cannot prove its own containment, even if
+    // configured as the source's upstream.
+    git(repo, &["branch", "--set-upstream-to=wt/retained", "main"]);
+    assert_containment_cleanup(&f, false);
+    git(repo, &["update-ref", "refs/remotes/other/topic", &tip]);
+    assert_containment_cleanup(&f, true);
+}
+
+#[test]
+fn shallow_history_blocks_automatic_but_not_explicit_discard() {
+    let f = Fixture::failed();
+    let repo = f.source.path();
+    let oid = git(repo, &["rev-parse", "refs/heads/main"]);
+    std::fs::write(repo.join(".git/shallow"), format!("{oid}\n")).unwrap();
+    assert_eq!(git(repo, &["rev-parse", "--is-shallow-repository"]), "true");
+    assert_containment_cleanup(&f, false);
+    let out = command(
+        &f.home,
+        &[
+            "run",
+            "discard",
+            &f.run_id,
+            "--reason",
+            "explicit authorization",
+            "--force",
+        ],
+    );
+    assert!(out.status.success(), "{out:?}");
+}
+
+#[test]
+fn supervisor_preserves_a_contained_checkout_reserved_by_a_merge_driver() {
+    let f = Fixture::failed();
+    std::fs::create_dir(f.source.path().join(".git/worktree-merge.lock")).unwrap();
+    assert_containment_cleanup(&f, false);
+}
+
+#[test]
+fn supervisor_retains_source_relative_cleanup_for_disposable_submodules() {
+    let f = Fixture::terminal("done", "clean-submodule-checkout");
+    populate_submodule(&f);
+    git(f.source.path(), &["merge", "--ff-only", "wt/retained"]);
+    assert_containment_cleanup(&f, true);
+}
+
+#[test]
+fn supervisor_preserves_merge_commit_not_present_by_identity() {
+    let f = Fixture::failed();
+    let repo = f.source.path();
+    let tip = commit_file(repo, "contained-side");
+    git(&f.worktree, &["merge", "--no-ff", "--no-edit", &tip]);
+    assert_eq!(f.show()["data"]["preserved_work"][0]["unmerged_commits"], 1);
+    assert_containment_cleanup(&f, false);
+}
+
+#[test]
+fn supervisor_preserves_commits_reachable_only_through_a_private_worktree_ref() {
+    let f = Fixture::failed();
+    let saved = commit_file(&f.worktree, "saved-in-private-ref");
+    git(
+        &f.worktree,
+        &["update-ref", "refs/worktree/savepoint", &saved],
+    );
+    git(&f.worktree, &["reset", "--hard", "main"]);
+    assert_containment_cleanup(&f, false);
+    assert_eq!(
+        git(&f.worktree, &["rev-parse", "refs/worktree/savepoint"]),
+        saved
+    );
+}
+
+#[test]
+fn supervisor_preserves_edits_hidden_from_git_status() {
+    let f = Fixture::cancelled();
+    git(&f.worktree, &["update-index", "--assume-unchanged", "base"]);
+    std::fs::write(f.worktree.join("base"), "not committed\n").unwrap();
+    assert_eq!(git(&f.worktree, &["status", "--porcelain"]), "");
+    assert_containment_cleanup(&f, false);
+}
+
+#[test]
+fn supervisor_discards_work_on_the_sources_local_upstream() {
+    let f = Fixture::failed();
+    let tip = commit_file(&f.worktree, "local-upstream");
+    let repo = f.source.path();
+    git(repo, &["branch", "upstream-local", &tip]);
+    git(
+        repo,
+        &["branch", "--set-upstream-to=upstream-local", "main"],
+    );
+    assert_containment_cleanup(&f, true);
 }
 
 #[test]

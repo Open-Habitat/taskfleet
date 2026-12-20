@@ -27,8 +27,8 @@ Each run has an append-only `events.jsonl`, reduced `manifest.json` and node
 projections, and a per-run supervisor. Writers append and apply under the
 `LockedRun` witness; multi-file readers take a shared lock. `run merge` is an
 OID-recorded recoverable transaction and is the only success truth. The
-supervisor is the canonical worktree/tmux teardown actor and preserves all work
-outside an explicit merge.
+supervisor is the canonical worktree/tmux teardown actor. Without an explicit
+merge it preserves work unless local Git evidence proves disposal safe.
 
 `run/spawn.rs` owns worker launch. By default it calls `workmux add`. The
 opt-in `run/direct.rs` materializer records an attempt before Git changes,
