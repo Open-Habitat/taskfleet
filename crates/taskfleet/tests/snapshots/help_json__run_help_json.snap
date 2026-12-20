@@ -1,5 +1,6 @@
 ---
 source: crates/taskfleet/tests/help_json.rs
+assertion_line: 82
 expression: value
 ---
 {
@@ -132,6 +133,22 @@ expression: value
         "has_subcommands": false
       },
       {
+        "command": "taskfleet run capabilities",
+        "about": "Preview the qualified roles and policy of an explicit profile",
+        "aliases": [],
+        "hidden": false,
+        "deprecated": false,
+        "has_subcommands": false
+      },
+      {
+        "command": "taskfleet run conversation",
+        "about": "Read a private native conversation window or follow its replacements as JSONL",
+        "aliases": [],
+        "hidden": false,
+        "deprecated": false,
+        "has_subcommands": false
+      },
+      {
         "command": "taskfleet run create",
         "about": "Create a new run. Top-level when `--parent-*` flags are absent, child-spawn when both are set (mutually required)",
         "aliases": [],
@@ -230,6 +247,14 @@ expression: value
       {
         "command": "taskfleet run reply",
         "about": "Reply to one native dialog with a typed JSON value from stdin or a private file",
+        "aliases": [],
+        "hidden": false,
+        "deprecated": false,
+        "has_subcommands": false
+      },
+      {
+        "command": "taskfleet run resume-conversation",
+        "about": "Reopen a parked conversation on its exact native session, without sending input",
         "aliases": [],
         "hidden": false,
         "deprecated": false,

@@ -328,7 +328,8 @@ expression: value
           "spinoff",
           "research",
           "technical-decision",
-          "fan-out"
+          "fan-out",
+          "conversation"
         ],
         "accepts_file_paths": false,
         "conflicts_with": [],

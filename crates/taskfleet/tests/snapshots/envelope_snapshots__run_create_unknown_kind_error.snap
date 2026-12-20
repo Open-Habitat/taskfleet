@@ -1,5 +1,6 @@
 ---
 source: crates/taskfleet/tests/envelope_snapshots.rs
+assertion_line: 243
 expression: value
 ---
-{"schema_version":1,"error":{"code":"invalid_value","message":"error: invalid value 'bogus' for '--kind <KIND>'   [possible values: spinoff, research, technical-decision, fan-out]"}}
+{"schema_version":1,"error":{"code":"invalid_value","message":"error: invalid value 'bogus' for '--kind <KIND>'   [possible values: spinoff, research, technical-decision, fan-out, conversation]"}}
