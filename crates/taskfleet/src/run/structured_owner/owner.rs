@@ -23,12 +23,15 @@ use taskfleet_core::RunPaths;
 use uuid::Uuid;
 
 use super::{
-    append, codex, digest, duplex, error, locked, manager, outbox, pi, request, transition, uid,
-    writer_fence, Dispatch, Fact,
+    append, claude, codex, digest, duplex, error, locked, manager, outbox, pi, request, transition,
+    uid, writer_fence, Dispatch, Fact,
 };
 use crate::error::CliError;
 use crate::run::transcripts::codex_history::History;
 
+#[cfg(test)]
+#[path = "claude_tests.rs"]
+mod claude_tests;
 #[cfg(test)]
 #[path = "codex_tests.rs"]
 mod codex_tests;
@@ -263,7 +266,7 @@ fn observe(a: &StructuredAttempt) -> Result<OwnerObservation, CliError> {
 
 pub(super) fn run(paths: &RunPaths, generation: Uuid) -> Result<(), CliError> {
     let _writer = attempt_lock(&paths.root, 3, "structured-n-0001.lock")?;
-    let (epoch, checkout, is_pi, is_codex) = locked(paths, |_, _, s| {
+    let (epoch, checkout, is_pi, is_codex, is_claude) = locked(paths, |_, _, s| {
         let a = s.attempt()?;
         if a.epoch.generation != generation || a.claim.is_some() || a.contained {
             return Err(error("generation cannot be claimed"));
@@ -276,6 +279,7 @@ pub(super) fn run(paths: &RunPaths, generation: Uuid) -> Result<(), CliError> {
                 .ok_or_else(|| error("no prepared checkout"))?,
             pi::qualified(&a.candidate),
             codex::qualified(&a.candidate),
+            claude::qualified(&a.candidate),
         ))
     })?;
     let unit = manager::unit(&epoch);
@@ -352,6 +356,7 @@ pub(super) fn run(paths: &RunPaths, generation: Uuid) -> Result<(), CliError> {
     let mut pipes = Pipes::take(&mut child.0);
     pipes.pi_session = pi_session;
     pipes.codex = is_codex;
+    pipes.claude = is_claude;
     let exit = if let Ok(exit) =
         pipes.operate(paths, &listener, &epoch, &claim, &checkout, &mut child.0)
     {
@@ -520,11 +525,13 @@ struct Pipes {
     stderr_tail: duplex::StderrTail,
     pi_session: Option<AttemptSession>,
     codex: bool,
+    claude: bool,
 }
 
 enum Native {
     Pi(Box<pi::Adapter>),
     Codex(Box<codex::Adapter>),
+    Claude(claude::Adapter),
 }
 
 impl Native {
@@ -532,6 +539,7 @@ impl Native {
         match self {
             Self::Pi(p) => p.can_encode(target),
             Self::Codex(c) => c.can_encode(target),
+            Self::Claude(c) => c.can_encode(target),
         }
     }
 }
@@ -546,6 +554,7 @@ impl Pipes {
             stderr_tail: duplex::StderrTail::default(),
             pi_session: None,
             codex: false,
+            claude: false,
         }
     }
 
@@ -587,6 +596,12 @@ impl Pipes {
                 None,
                 &mut writer,
             )?)))
+        } else if self.claude {
+            Some(Native::Claude(claude::Adapter::start(
+                checkout,
+                None,
+                &mut writer,
+            )?))
         } else {
             None
         };
@@ -664,6 +679,15 @@ impl Pipes {
                                 &mut history,
                             );
                         }
+                        Some(Native::Claude(claude)) => {
+                            return Self::incoming_claude(
+                                paths,
+                                w,
+                                &s,
+                                &mut writer,
+                                claude.receive(bytes)?,
+                            )
+                        }
                         None => (),
                     }
                     if s.v2() && bytes.starts_with(b"{") {
@@ -734,7 +758,10 @@ impl Pipes {
                         }
                         Ok(())
                     })?,
-                    None => (),
+                    Some(Native::Claude(c)) if !c.drained() => {
+                        return Err(error("Claude helper exited without settlement"))
+                    }
+                    Some(Native::Claude(_)) | None => (),
                 }
                 return Ok(status);
             }
@@ -798,7 +825,10 @@ impl Pipes {
             if !writer.writing() && snapshot().is_ok_and(|s| s.cancelled) {
                 match native.as_mut() {
                     Some(Native::Pi(pi)) if pi.can_abort() => self.abort_pi(),
-                    Some(Native::Codex(codex)) => self.abort_codex(codex),
+                    Some(Native::Codex(codex)) => {
+                        self.abort_harness(codex.interrupt(Uuid::new_v4()))
+                    }
+                    Some(Native::Claude(claude)) => self.abort_harness(claude.interrupt()),
                     _ => (),
                 }
             }
@@ -873,6 +903,7 @@ impl Pipes {
             match adapter {
                 Native::Pi(pi) => pi.encode(native, r.target, detail, &body)?,
                 Native::Codex(codex) => codex.encode(native, r.target, detail, &body)?,
+                Native::Claude(claude) => claude.encode(native, r.target, detail, &body)?,
             }
         } else {
             duplex::encode(native, r.target, dialog, &body)?
@@ -1142,6 +1173,60 @@ impl Pipes {
         Ok(())
     }
 
+    fn incoming_claude(
+        paths: &RunPaths,
+        w: &taskfleet_core::LockedRun<'_>,
+        s: &super::State,
+        writer: &mut duplex::Writer,
+        incoming: claude::Incoming,
+    ) -> Result<(), CliError> {
+        let a = s.attempt()?;
+        match incoming {
+            claude::Incoming::Bound(session) => {
+                let request = Uuid::parse_str(&session.session_id).map_err(error)?;
+                writer
+                    .ack(request, Instant::now())
+                    .ok_or_else(|| error("uncorrelated Claude startup"))?;
+                transition(
+                    paths,
+                    w,
+                    &a.epoch,
+                    AttemptChange::SessionBound {
+                        observation: observe(a)?,
+                        session,
+                    },
+                )
+            }
+            claude::Incoming::Ack(native) => {
+                let id = writer
+                    .ack(native, Instant::now())
+                    .ok_or_else(|| error("uncorrelated Claude prompt"))?;
+                s.delivery(
+                    paths,
+                    w,
+                    Delivery::Ack {
+                        id,
+                        native,
+                        accepted: true,
+                    },
+                )
+            }
+            claude::Incoming::Dialog(dialog, detail) => {
+                outbox::pending_dialog(paths, w, s, dialog, &detail)
+            }
+            claude::Incoming::Resolved(native) => {
+                if s.ledger.dialogs.values().any(|d| {
+                    d.epoch == a.epoch && d.dialog.native == native && s.ledger.active_dialog(d)
+                }) {
+                    return Err(error("Claude closed an unanswered dialog"));
+                }
+                Ok(())
+            }
+            claude::Incoming::Activity(activity) => Self::observe_activity(paths, w, a, activity),
+            claude::Incoming::Settled => Ok(()), // a native result is not a Taskfleet report
+        }
+    }
+
     fn observe_activity(
         paths: &RunPaths,
         w: &taskfleet_core::LockedRun<'_>,
@@ -1213,13 +1298,13 @@ impl Pipes {
         Ok(())
     }
 
-    fn abort_codex(&mut self, codex: &mut codex::Adapter) {
+    fn abort_harness(&mut self, frame: Result<Option<Vec<u8>>, CliError>) {
         // The committed cancellation fence, not this best-effort write,
         // withdraws input. The manager still proves descendant containment.
-        let id = Uuid::new_v4();
-        let Ok(Some(bytes)) = codex.interrupt(id) else {
+        let Ok(Some(bytes)) = frame else {
             return;
         };
+        let id = Uuid::new_v4();
         let mut writer = duplex::Writer::default();
         writer.install(id, id, bytes, Instant::now());
         let end = Instant::now() + Duration::from_millis(750);

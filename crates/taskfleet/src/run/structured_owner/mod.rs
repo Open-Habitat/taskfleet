@@ -2,6 +2,7 @@
 //! to the terminal watchdog. The run supervisor requests one unit and observes
 //! it; only the separately managed owner can touch the harness pipes.
 
+mod claude;
 mod codex;
 mod duplex;
 mod manager;
@@ -45,10 +46,12 @@ pub(crate) enum Action {
         source: String,
         #[arg(long)]
         fixture: PathBuf,
-        #[arg(long, conflicts_with = "codex_rpc_fixture")]
+        #[arg(long, conflicts_with_all = ["codex_rpc_fixture", "claude_sdk_fixture"])]
         pi_rpc_fixture: bool,
-        #[arg(long)]
+        #[arg(long, conflicts_with = "claude_sdk_fixture")]
         codex_rpc_fixture: bool,
+        #[arg(long)]
+        claude_sdk_fixture: bool,
         #[arg(long)]
         key: String,
         #[arg(long)]
@@ -88,6 +91,7 @@ pub(crate) fn dispatch(action: Action) -> Result<(), CliError> {
             fixture,
             pi_rpc_fixture,
             codex_rpc_fixture,
+            claude_sdk_fixture,
             key,
             no_hooks,
         } => {
@@ -95,6 +99,8 @@ pub(crate) fn dispatch(action: Action) -> Result<(), CliError> {
                 delivery::PI_RPC
             } else if codex_rpc_fixture {
                 delivery::CODEX_RPC
+            } else if claude_sdk_fixture {
+                delivery::CLAUDE_SDK
             } else {
                 delivery::FIXTURE
             };
@@ -344,6 +350,7 @@ fn create(
         let candidate = match revision {
             delivery::PI_RPC => pi::candidate(executable, executable_digest),
             delivery::CODEX_RPC => codex::candidate(executable, executable_digest),
+            delivery::CLAUDE_SDK => claude::candidate(executable, executable_digest),
             _ => AttemptCandidate {
                 candidate_index: 0,
                 harness: delivery::FIXTURE.into(),
@@ -420,6 +427,7 @@ fn is_fixture(a: &StructuredAttempt) -> bool {
     let c = &a.candidate;
     pi::qualified(c)
         || codex::qualified(c)
+        || claude::qualified(c)
         || (matches!(c.adapter_revision.as_str(), ADAPTER | delivery::FIXTURE)
             && c.harness == c.adapter_revision
             && c.trust_policy == "fixture-only")

@@ -206,6 +206,8 @@ pub(crate) fn dialog(
             serde_json::Value::Object(fields)
         } else if a.candidate.adapter_revision == delivery::CODEX_RPC {
             super::codex::dialog_view(&bytes)?
+        } else if a.candidate.adapter_revision == delivery::CLAUDE_SDK {
+            super::claude::dialog_view(&bytes)?
         } else {
             serde_json::Value::String(
                 String::from_utf8(bytes).map_err(|_| error("invalid private dialog detail"))?,

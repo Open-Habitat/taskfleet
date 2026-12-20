@@ -352,7 +352,7 @@ pub(super) fn reduce_delivery(paths: &RunPaths, ev: &Event) -> Result<Vec<Projec
                 if ready
                     && matches!(
                         a.candidate.adapter_revision.as_str(),
-                        delivery::PI_RPC | delivery::CODEX_RPC
+                        delivery::PI_RPC | delivery::CODEX_RPC | delivery::CLAUDE_SDK
                     ) => {}
             Fact::Uncertain { .. } if !live => {}
             Fact::Withdraw { .. } => {}

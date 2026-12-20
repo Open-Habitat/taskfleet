@@ -23,10 +23,12 @@ pub const FIXTURE: &str = "owner-fixture-v2";
 pub const PI_RPC: &str = "pi-rpc-v1";
 /// Codex app-server 0.156.1 fixture; not a production compatibility admission.
 pub const CODEX_RPC: &str = "codex-app-server-v1";
+/// Claude Agent SDK permission helper fixture; not a production admission.
+pub const CLAUDE_SDK: &str = "claude-agent-sdk-v1";
 
 /// Adapters that use the one-use delivery journal instead of the legacy fixture input.
 pub fn uses_outbox(revision: &str) -> bool {
-    matches!(revision, FIXTURE | PI_RPC | CODEX_RPC)
+    matches!(revision, FIXTURE | PI_RPC | CODEX_RPC | CLAUDE_SDK)
 }
 /// Per-request private body limit; separate count limits bound total intake.
 pub const MAX_BODY: usize = 32 * 1024;

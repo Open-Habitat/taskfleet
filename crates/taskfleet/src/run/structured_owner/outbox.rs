@@ -304,7 +304,9 @@ pub(super) fn queue(
             std::str::from_utf8(bytes).map_err(|_| error("message must be UTF-8"))?;
         }
         Target::Reply { dialog } => {
-            if a.candidate.adapter_revision == delivery::CODEX_RPC {
+            if a.candidate.adapter_revision == delivery::CLAUDE_SDK {
+                super::claude::validate_reply(&dialog_detail(paths, dialog)?, bytes)?;
+            } else if a.candidate.adapter_revision == delivery::CODEX_RPC {
                 super::codex::validate_reply(&dialog_detail(paths, dialog)?, bytes)?;
             } else {
                 validate_answer(state.ledger.dialogs[&dialog].dialog.answer, bytes)?;
