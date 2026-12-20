@@ -1035,6 +1035,10 @@ mod tests {
     }
 
     fn fresh_run(tmp: &tempfile::TempDir, repo: &Path) -> RunPaths {
+        fresh_run_with_transport(tmp, repo, "terminal")
+    }
+
+    fn fresh_run_with_transport(tmp: &tempfile::TempDir, repo: &Path, transport: &str) -> RunPaths {
         let run_id = "01jxsnap000000000000000000";
         let dir = tmp.path().join(run_id);
         std::fs::create_dir_all(&dir).unwrap();
@@ -1048,6 +1052,7 @@ mod tests {
                 "kind": "spinoff",
                 "lifecycle": "autonomous",
                 "title": "t",
+                "transport": transport,
                 "source_branch": "main",
                 "source_repo": repo.to_str().unwrap(),
             }),
@@ -1147,6 +1152,73 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn structured_merge_recovery_requires_the_recorded_integrated_oid() {
+        use taskfleet_core::structured::{
+            delivery, AttemptCandidate, AttemptChange, AttemptEpoch, AttemptTransition,
+            ATTEMPT_TRANSITION, PI_WORKER_TRUST,
+        };
+        let (repo, base, tip) = repo_with_worker();
+        let home = tempfile::TempDir::new().unwrap();
+        let paths = fresh_run_with_transport(&home, repo.path(), "structured");
+        let nid = NodeId::parse_str("n-0001").unwrap();
+        append_and_apply_event(
+            &paths,
+            ATTEMPT_TRANSITION,
+            Some(&nid),
+            None,
+            json!(AttemptTransition {
+                epoch: AttemptEpoch {
+                    state_home_digest: "a".repeat(64),
+                    run_id: paths.run_id.clone(),
+                    node_id: nid.clone(),
+                    attempt: 0,
+                    generation: uuid::Uuid::new_v4()
+                },
+                change: AttemptChange::Prepared {
+                    candidate: AttemptCandidate {
+                        candidate_index: 0,
+                        harness: "pi".into(),
+                        executable: "/nonexistent/pi".into(),
+                        version: "fixture".into(),
+                        executable_digest: "a".repeat(64),
+                        adapter_revision: delivery::PI_RPC.into(),
+                        model: "fixture/rpc".into(),
+                        settings_sources: vec![],
+                        trust_policy: PI_WORKER_TRUST.into(),
+                        capabilities: vec![],
+                    }
+                },
+            }),
+        )
+        .unwrap();
+        record_txn(&paths, &base, &tip, &base);
+        git(repo.path(), &["merge", "-q", "--ff-only", "wt/worker"]);
+        assert_eq!(
+            recover_node(&paths, &nid, &git_bin()),
+            Recovery::CannotVerify
+        );
+        assert!(read_node_opt(&paths, &nid)
+            .unwrap()
+            .unwrap()
+            .last_report
+            .is_none());
+        append_and_apply_event(&paths, "merge.native_prepared", Some(&nid), None, json!({
+            "op_id":"01jxop00000000000000000000", "worker_oid":tip, "expected_source_oid":base, "integrated_oid":tip,
+        })).unwrap();
+        git(
+            repo.path(),
+            &["commit", "-q", "--allow-empty", "-m", "source moved later"],
+        );
+        assert_eq!(recover_node(&paths, &nid, &git_bin()), Recovery::Completed);
+        let report = read_node_opt(&paths, &nid)
+            .unwrap()
+            .unwrap()
+            .last_report
+            .unwrap();
+        assert_eq!(report["origin"]["integrated_oid"], tip);
     }
 
     #[test]

@@ -264,7 +264,28 @@ fn structured_pi_retries_only_before_the_one_use_claim() {
     for possible_dispatch in [false, true] {
         let (_dir, paths, epoch, claim) =
             fixture_with_candidate(true, Some(pi::recorded_release_for_test()));
-        register_child(&paths, &epoch, std::process::id());
+        locked(&paths, |paths, w, state| {
+            state.control(
+                paths,
+                w,
+                Fact::Scope {
+                    cgroup: "/synthetic-test.service".into(),
+                },
+            )?;
+            transition(
+                paths,
+                w,
+                &epoch,
+                AttemptChange::ChildRegistered {
+                    observation: observe(state.attempt()?)?,
+                    child: taskfleet_core::structured::ProcessBirth {
+                        pid: claim.owner.pid + 1,
+                        start_ticks: 1,
+                    },
+                },
+            )
+        })
+        .unwrap();
         let initial = locked(&paths, |paths, w, state| {
             let a = state.attempt()?;
             let id = state.ledger.receipts.values().next().unwrap().id;
