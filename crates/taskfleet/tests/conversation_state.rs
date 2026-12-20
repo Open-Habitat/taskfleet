@@ -33,7 +33,7 @@ codex_home = {native:?}
 "#
             ),
         )
-        .unwrap()
+        .unwrap();
     };
     config("structured");
     let cmd = |args: &[&str]| {
