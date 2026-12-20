@@ -520,6 +520,12 @@ fn published_root(paths: &RunPaths) -> Result<&Path, CliError> {
 
 fn check_transport(paths: &RunPaths) -> Result<Manifest, CliError> {
     let m = taskfleet_core::read_manifest(paths).map_err(from_core)?;
+    if m.kind == taskfleet_core::Kind::Conversation {
+        return Err(CliError::user(
+            "conversation_inactive",
+            "no conversation owner is qualified in this build",
+        ));
+    }
     if m.transport != WorkerTransport::Structured {
         return Err(CliError::user(
             "structured_controls_unsupported",
@@ -584,6 +590,12 @@ fn read_state(paths: &RunPaths, root: &Path, include_closed: bool) -> Result<Sta
 }
 
 pub(crate) fn verify_fixture(paths: &RunPaths, manifest: &Manifest) -> Result<(), CliError> {
+    if manifest.kind == taskfleet_core::Kind::Conversation {
+        return Err(CliError::user(
+            "conversation_inactive",
+            "no conversation owner is qualified in this build",
+        ));
+    }
     // Older dormant structured records keep their read-only refusal. Check
     // without replay or writing any owner/supervisor state for such records.
     let known = RunLock::with_shared_lock(&paths.lock(), || {

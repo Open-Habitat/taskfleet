@@ -144,12 +144,50 @@ fn check_run_id(path: &Path, kind: &'static str, expected: &RunId, body: &RunId)
     }
 }
 
+fn check_conversation(path: &Path, m: &Manifest) -> Result<()> {
+    match (m.kind, m.conversation.as_deref()) {
+        (crate::Kind::Conversation, Some(c))
+            if m.schema_version == 5
+                && !m.transport.is_terminal()
+                && m.lifecycle == crate::Lifecycle::Interactive
+                && m.agent_owner == crate::AgentOwner::Taskfleet
+                && m.no_parent
+                && m.parent_run_id.is_none()
+                && m.parent_node_id.is_none()
+                && m.resident.is_none()
+                && m.source_repo.is_none()
+                && m.source_branch.is_none()
+                && m.worktree_root.is_none()
+                && m.direct_launch.is_none()
+                && m.managed_tmux_session.is_none()
+                && m.tmux_retention.is_none()
+                && c.workspace.valid()
+                && c.revision > 0
+                && match c.phase {
+                    crate::conversation::Phase::Starting => c.binding.is_none(),
+                    _ => c
+                        .binding
+                        .as_ref()
+                        .is_some_and(crate::conversation::NativeBinding::valid),
+                } =>
+        {
+            Ok(())
+        }
+        (kind, None) if kind != crate::Kind::Conversation => Ok(()),
+        _ => Err(crate::conversation::invalid(
+            path,
+            "invalid conversation manifest",
+        )),
+    }
+}
+
 /// Read and schema-validate the run manifest. Errors if it is missing.
 pub fn read_manifest(paths: &RunPaths) -> Result<Manifest> {
     let p = checked_manifest(paths)?;
     let m: Manifest = read_json(&p)?;
     check_schema(&p, m.schema_version)?;
     check_run_id(&p, "manifest_run_id", &paths.run_id, &m.run_id)?;
+    check_conversation(&p, &m)?;
     Ok(m)
 }
 
@@ -163,6 +201,7 @@ pub fn read_manifest_opt(paths: &RunPaths) -> Result<Option<Manifest>> {
         Some(m) => {
             check_schema(&p, m.schema_version)?;
             check_run_id(&p, "manifest_run_id", &paths.run_id, &m.run_id)?;
+            check_conversation(&p, &m)?;
             Ok(Some(m))
         }
         None => Ok(None),
@@ -177,6 +216,7 @@ pub fn read_manifest_opt(paths: &RunPaths) -> Result<Option<Manifest>> {
 pub(crate) fn write_manifest(paths: &RunPaths, m: &Manifest) -> Result<()> {
     let p = checked_manifest(paths)?;
     check_run_id(&p, "manifest_run_id", &paths.run_id, &m.run_id)?;
+    check_conversation(&p, m)?;
     write_json_atomic(&p, m)
 }
 

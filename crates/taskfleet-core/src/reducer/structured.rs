@@ -22,17 +22,25 @@ pub(super) fn guard_transport(paths: &RunPaths, ev: &Event) -> Result<()> {
             | "supervisor.exited"
             | "supervisor.reattach-requested"
             | "supervisor.reattached"
-            | crate::structured::ATTEMPT_CONTROL
-            | delivery::EVENT
     ) {
         return Ok(());
     }
-    if read_manifest_opt(paths)?.is_some_and(|m| m.transport == WorkerTransport::Structured) {
-        return Err(corrupt(
-            &paths.events(),
-            ev,
-            "event has no authority on dormant structured transport",
-        ));
+    if let Some(m) = read_manifest_opt(paths)? {
+        if m.kind == crate::Kind::Conversation {
+            return super::conversation::guard(paths, ev);
+        }
+        if m.transport == WorkerTransport::Structured
+            && !matches!(
+                ev.kind.as_str(),
+                crate::structured::ATTEMPT_CONTROL | delivery::EVENT
+            )
+        {
+            return Err(corrupt(
+                &paths.events(),
+                ev,
+                "event has no authority on dormant structured transport",
+            ));
+        }
     }
     Ok(())
 }
@@ -365,8 +373,9 @@ pub(super) fn reduce_transition(paths: &RunPaths, ev: &Event) -> Result<Vec<Proj
     let mut node = read_node_opt(paths, &node_id)?
         .filter(|n| !n.status.is_terminal())
         .ok_or_else(|| fail("no live structured node"))?;
-    let AttemptTransition { epoch, change } = serde_json::from_value(ev.data.clone())
+    let transition: AttemptTransition = serde_json::from_value(ev.data.clone())
         .map_err(|error| corrupt(&path, ev, &format!("invalid attempt transition: {error}")))?;
+    let epoch = &transition.epoch;
     if epoch.run_id != manifest.run_id
         || epoch.node_id != node_id
         || !digest(&epoch.state_home_digest)
@@ -382,6 +391,10 @@ pub(super) fn reduce_transition(paths: &RunPaths, ev: &Event) -> Result<Vec<Proj
         // Node projection made it to disk, but the manifest watermark didn't.
         return Ok(vec![]);
     }
+    if let Some(state) = manifest.conversation.as_deref() {
+        super::conversation::check_attempt(paths, ev, state, &node, &transition)?;
+    }
+    let AttemptTransition { epoch, change } = transition;
     let valid = match change {
         AttemptChange::Prepared { candidate } => prepare(&mut node, epoch, candidate, ev.seq),
         change => {

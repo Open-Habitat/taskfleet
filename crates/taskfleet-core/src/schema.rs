@@ -310,6 +310,8 @@ pub enum Kind {
     TechnicalDecision,
     /// Parallel fan-out of many identical units (`/fan-out`).
     FanOut,
+    /// A native conversation in a borrowed directory, never a worker or Git owner.
+    Conversation,
     /// A kind this build no longer models — a legacy run recorded on disk under a
     /// kind removed in the 0.2 cut (`code` / `orchestrate` / `orchestrated` /
     /// `bugfix` / `make-skill`), or any future/unknown wire value. Read-only:
@@ -336,14 +338,15 @@ impl Kind {
             Kind::Research => "research",
             Kind::TechnicalDecision => "technical-decision",
             Kind::FanOut => "fan-out",
+            Kind::Conversation => "conversation",
             Kind::Unknown => "unknown",
         }
     }
 
     /// Every *creatable* kind's kebab-case wire name, in declaration order.
     /// Single source of truth for "the set of accepted kinds" — see
-    /// [`Kind::wire_name`]. Excludes [`Kind::Unknown`], which is a read-only
-    /// catch-all, never a valid input.
+    /// [`Kind::wire_name`]. Excludes the read-only catch-all [`Kind::Unknown`]
+    /// and the dormant [`Kind::Conversation`] role.
     pub const WIRE_NAMES: &'static [&'static str] = &[
         Kind::Spinoff.wire_name(),
         Kind::Research.wire_name(),
@@ -361,6 +364,7 @@ impl Kind {
     /// never freshly supervised, so the value only ever feeds read-only display.
     pub fn lifecycle(self) -> Lifecycle {
         match self {
+            Kind::Conversation => Lifecycle::Interactive,
             Kind::Spinoff
             | Kind::Research
             | Kind::TechnicalDecision
@@ -385,7 +389,7 @@ impl Kind {
     pub fn is_autonomous_single_node_worker(self) -> bool {
         match self {
             Kind::Spinoff | Kind::Research | Kind::TechnicalDecision => true,
-            Kind::FanOut | Kind::Unknown => false,
+            Kind::Conversation | Kind::FanOut | Kind::Unknown => false,
         }
     }
 }
@@ -831,6 +835,9 @@ pub struct Manifest {
     /// Direct launch owns only the qualified pane, not a Workmux window.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub direct_launch: Option<DirectLaunch>,
+    /// Borrowed workspace and control fences. Required for conversations only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conversation: Option<Box<crate::conversation::Conversation>>,
     /// Caller settlement admission fence; absent for historic/ordinary runs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub caller_settlement_intent: Option<CallerSettlementIntent>,

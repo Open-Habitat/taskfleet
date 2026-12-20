@@ -19,6 +19,7 @@
 
 pub mod atomic;
 pub mod cancel;
+pub mod conversation;
 pub mod envelope;
 pub mod error;
 pub mod events;

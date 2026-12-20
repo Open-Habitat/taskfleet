@@ -191,6 +191,7 @@ enum KindStr {
     Research,
     TechnicalDecision,
     FanOut,
+    Conversation,
     Unknown,
 }
 impl From<Kind> for KindStr {
@@ -200,6 +201,7 @@ impl From<Kind> for KindStr {
             Kind::Research => KindStr::Research,
             Kind::TechnicalDecision => KindStr::TechnicalDecision,
             Kind::FanOut => KindStr::FanOut,
+            Kind::Conversation => KindStr::Conversation,
             Kind::Unknown => KindStr::Unknown,
         }
     }

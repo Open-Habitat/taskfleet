@@ -467,6 +467,7 @@ fn append_and_apply_reporting(
     // planned writes are still valid. One reduce pass serves both the gate and
     // the apply, so there is no validate/apply branch pair to drift apart.
     let ops = reduce_event_to_ops(paths, &ev)?;
+    crate::conversation::admission::before_append(paths, &ev)?;
     // Whether the reducer changed state for this event — reported to the caller
     // via `AppendResult::applied`. Captured before `commit_ops` consumes `ops`.
     let applied = !ops.is_empty();

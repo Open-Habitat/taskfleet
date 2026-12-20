@@ -261,6 +261,7 @@ pub fn cleanup_terminal_nodes(paths: &RunPaths) -> bool {
     // settled preservation or verified removal may release the supervisor;
     // an unsuccessful audit/verification must remain pending for retry.
     match taskfleet_core::RunLock::with_shared_lock(&paths.lock(), || read_manifest_opt(paths)) {
+        Ok(Some(m)) if m.kind == taskfleet_core::Kind::Conversation => return false,
         Ok(Some(m)) if m.agent_owner == taskfleet_core::AgentOwner::Caller => {
             return cleanup_caller_nodes(paths, &m);
         }
@@ -750,11 +751,10 @@ fn record_session_retained(paths: &RunPaths, session: &str) {
 pub(crate) fn cleanup_node(paths: &RunPaths, n: &Node, tmux: &str, git: &str) {
     // Even a forged/late terminal report cannot authorize destructive teardown
     // until the external writer has been fenced. Never infer safety from no PID.
-    if read_manifest_opt(paths)
-        .ok()
-        .flatten()
-        .is_none_or(|m| m.agent_owner == taskfleet_core::AgentOwner::Caller)
-    {
+    if read_manifest_opt(paths).ok().flatten().is_none_or(|m| {
+        m.kind == taskfleet_core::Kind::Conversation
+            || m.agent_owner == taskfleet_core::AgentOwner::Caller
+    }) {
         return;
     }
     // Archive the native transcript before cleanup. An unavailable pane is a
@@ -772,6 +772,13 @@ pub(crate) fn cleanup_node(paths: &RunPaths, n: &Node, tmux: &str, git: &str) {
 /// stale attempt's failure onto the fresh attempt. The retry transaction has
 /// already proved it empty-handed and durably rewired the node before calling.
 pub(crate) fn cleanup_superseded_node(paths: &RunPaths, n: &Node, tmux: &str, git: &str) {
+    if read_manifest_opt(paths)
+        .ok()
+        .flatten()
+        .is_none_or(|m| m.kind == taskfleet_core::Kind::Conversation)
+    {
+        return;
+    }
     cleanup_node_after_evidence(paths, n, tmux, git);
     if n.worktree_path
         .as_deref()

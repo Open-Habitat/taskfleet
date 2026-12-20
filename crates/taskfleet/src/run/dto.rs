@@ -668,6 +668,7 @@ mod tests {
             agent_owner: taskfleet_core::AgentOwner::Taskfleet,
             transport: taskfleet_core::structured::WorkerTransport::Terminal,
             direct_launch: None,
+            conversation: None,
             title: "seed-run".to_string(),
             status: Status::Pending,
             created_at: ts(),

@@ -106,6 +106,15 @@ impl From<AgentOwnerArg> for taskfleet_core::AgentOwner {
 pub(crate) fn require_terminal_transport(
     manifest: &taskfleet_core::Manifest,
 ) -> Result<(), CliError> {
+    if manifest.kind == Kind::Conversation {
+        return Err(CliError::user(
+            "conversation_inactive",
+            format!(
+                "run {} borrows its directory; worker commands have no authority over it",
+                manifest.run_id
+            ),
+        ));
+    }
     if !manifest.transport.is_terminal() {
         return Err(CliError::user(
             "structured_transport_inactive",

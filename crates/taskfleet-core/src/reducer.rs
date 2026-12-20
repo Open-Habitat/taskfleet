@@ -51,6 +51,7 @@ use jiff::Timestamp;
 use serde_json::Value;
 
 mod ask;
+mod conversation;
 mod structured;
 use crate::structured::{WorkerTransport, ATTEMPT_TRANSITION};
 use ask::cancel_open_ask;
@@ -320,6 +321,7 @@ pub(crate) fn reduce_event_to_ops(paths: &RunPaths, ev: &Event) -> Result<Vec<Pr
         "caller.settlement_intent" => reduce_caller_settlement_intent(paths, ev),
         "worker.exited" => reduce_worker_exited(paths, ev),
         ATTEMPT_TRANSITION => structured::reduce_transition(paths, ev),
+        crate::conversation::EVENT => conversation::reduce(paths, ev),
         crate::structured::ATTEMPT_CONTROL => structured::reduce_control(paths, ev),
         crate::structured::delivery::EVENT => structured::reduce_delivery(paths, ev),
         "worker.evidence.archived" => reduce_worker_evidence_archived(paths, ev),
@@ -486,6 +488,7 @@ fn require_envelope_node_id(events_path: &Path, ev: &Event) -> Result<NodeId> {
 }
 
 fn reduce_run_created(paths: &RunPaths, ev: &Event) -> Result<Vec<ProjectionOp>> {
+    let conversation = conversation::creation(paths, ev)?;
     let transport: WorkerTransport = ev
         .data
         .get("transport")
@@ -512,6 +515,15 @@ fn reduce_run_created(paths: &RunPaths, ev: &Event) -> Result<Vec<ProjectionOp>>
                     ev.run_id, existing.run_id
                 ),
             });
+        }
+        if existing.conversation.as_ref().map(|c| &c.workspace)
+            != conversation.as_ref().map(|c| &c.workspace)
+        {
+            return Err(corrupt(
+                &paths.events(),
+                ev,
+                "run.created cannot change borrowed workspace",
+            ));
         }
         if existing.transport != transport {
             return Err(corrupt(
@@ -563,6 +575,7 @@ fn reduce_run_created(paths: &RunPaths, ev: &Event) -> Result<Vec<ProjectionOp>>
         run_id: paths.run_id.clone(),
         kind,
         lifecycle,
+        conversation,
         caller_settlement_intent: None,
         transport,
         agent_owner: d
@@ -633,6 +646,7 @@ fn reduce_run_created(paths: &RunPaths, ev: &Event) -> Result<Vec<ProjectionOp>>
         cancel_reason: None,
     };
     if transport == WorkerTransport::Structured
+        && kind != Kind::Conversation
         && (!kind.is_autonomous_single_node_worker()
             || lifecycle != Lifecycle::Autonomous
             || m.agent_owner != AgentOwner::Taskfleet
@@ -1042,6 +1056,20 @@ fn reduce_node_created(paths: &RunPaths, ev: &Event) -> Result<Vec<ProjectionOp>
     // so take it directly — no re-parse needed.
     let node_id = require_envelope_node_id(&events_path, ev)?;
     let is_default_node = node_id.as_str() == "n-0001";
+    let manifest = read_manifest_opt(paths)?;
+    let is_conversation = manifest
+        .as_ref()
+        .is_some_and(|m| m.kind == Kind::Conversation);
+    if is_conversation != (ev.data.get("kind").and_then(Value::as_str) == Some("conversation"))
+        || (is_conversation
+            && (!is_default_node || ev.data.as_object().is_none_or(|d| d.len() != 1)))
+    {
+        return Err(corrupt(
+            &events_path,
+            ev,
+            "conversation requires a single node without worker or checkout data",
+        ));
+    }
     // Idempotent on replay: skip if the node already exists.
     if read_node_opt(paths, &node_id)?.is_some() {
         return Ok(vec![]);
@@ -1105,7 +1133,6 @@ fn reduce_node_created(paths: &RunPaths, ev: &Event) -> Result<Vec<ProjectionOp>
         pi_trust: optional_value(&events_path, ev, d, "pi_trust")?,
         resident: None,
     };
-    let manifest = read_manifest_opt(paths)?;
     if let Some(m) = manifest
         .as_ref()
         .filter(|m| m.transport == WorkerTransport::Structured)
