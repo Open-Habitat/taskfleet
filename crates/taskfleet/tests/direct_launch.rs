@@ -28,7 +28,22 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Self {
+        Self::with_store(false)
+    }
+
+    fn with_store(isolated: bool) -> Self {
         let root = TestHome::new();
+        let store = if isolated {
+            let store = root.path().join("formats/5");
+            create_private_dir_all(&store);
+            common::write_private_file(
+                &store.join("policy.json"),
+                br#"{"four_writer":null,"legacy_writer":null}"#,
+            );
+            store
+        } else {
+            root.path().to_path_buf()
+        };
         let repo = root.path().join("project");
         std::fs::create_dir(&repo).unwrap();
         let bin = root.path().join("bin");
@@ -40,12 +55,12 @@ impl Fixture {
                 .unwrap_or_else(|| panic!("{name} required by direct launch tests"))
         };
         let tmux = tool("tmux");
-        for name in ["git", "tmux", "python3", "ps", "ln", "grep", "bash"] {
+        for name in ["git", "tmux", "python3", "ps", "ln", "grep", "bash", "sh"] {
             std::os::unix::fs::symlink(tool(name), bin.join(name)).unwrap();
         }
         let mut unused = Command::new("false");
         configure_linux_units(&mut unused, root.path());
-        let hash = format!("{:x}", Sha256::digest(root.path().as_os_str().as_bytes()));
+        let hash = format!("{:x}", Sha256::digest(store.as_os_str().as_bytes()));
         let runtime = root.path().join("unit-runtime/taskfleet");
         create_private_dir_all(&runtime);
         let socket = runtime.join(format!("tmux-{}.sock", &hash[..20]));
@@ -316,6 +331,81 @@ other_key: "ignored"
     let doctor = f.cli().args(["doctor", "--json"]).output().unwrap();
     assert!(!String::from_utf8_lossy(&doctor.stdout).contains("dep.workmux"));
     assert!(String::from_utf8_lossy(&doctor.stdout).contains("dep.git"));
+}
+
+#[test]
+fn isolated_launch_and_cleanup_use_the_bound_store() {
+    let f = Fixture::with_store(true);
+    f.script("taskfleet", "#!/bin/sh\nexit 99\n");
+    f.script(
+        "pi",
+        "#!/bin/sh\nset -e\ntaskfleet version --json > argv\nexec /bin/sleep 120\n",
+    );
+    let output = success(
+        f.create("partitioned")
+            .args([
+                "--worker-launch",
+                "direct",
+                "--harness",
+                "pi",
+                "--headless",
+                "--notify",
+                "taskfleet version --json > \"$TASKFLEET_HOME/notified\"",
+            ])
+            .output()
+            .unwrap(),
+    );
+    let data = &parse(&output.stdout)["data"];
+    let id = data["run_id"].as_str().unwrap();
+    let store = f.root.path().join("formats/5");
+    let run = store.join("records").join(id);
+    assert_eq!(Path::new(data["dir"].as_str().unwrap()), run);
+    let checkout = Path::new(data["worktree_path"].as_str().unwrap());
+    wait_until("worker's pinned CLI answered", || {
+        std::fs::read(checkout.join("argv"))
+            .is_ok_and(|bytes| serde_json::from_slice::<Value>(&bytes).is_ok())
+    });
+    assert_eq!(
+        read(checkout.join("argv"))["data"]["state_schema_version"],
+        5
+    );
+    assert!(store
+        .join(".stage")
+        .join(format!("message-{id}.ts"))
+        .is_file());
+    assert_eq!(
+        f.run(&["run", "show", id, "--json"])["data"]["manifest"]["run_id"],
+        id
+    );
+    let bin = store.join("bin");
+    let saved_bin = store.join("bin-saved");
+    std::fs::rename(&bin, &saved_bin).unwrap();
+    std::fs::write(&bin, "temporarily unavailable").unwrap();
+    f.run(&["run", "cancel", id, "--json"]);
+    wait_until("notify reports its unavailable CLI binding", || {
+        std::fs::read_to_string(f.root.path().join("logs/taskfleet.log.jsonl"))
+            .is_ok_and(|text| text.contains("cannot bind notify hook to run writer"))
+    });
+    assert!(!std::fs::read_to_string(run.join("events.jsonl"))
+        .unwrap()
+        .contains("run.notified"));
+    std::fs::remove_file(&bin).unwrap();
+    std::fs::rename(saved_bin, bin).unwrap();
+    wait_until("notify retries using the pinned CLI", || {
+        std::fs::read(f.root.path().join("notified"))
+            .is_ok_and(|bytes| serde_json::from_slice::<Value>(&bytes).is_ok())
+    });
+    assert_eq!(
+        read(f.root.path().join("notified"))["data"]["state_schema_version"],
+        5
+    );
+    wait_until("isolated control cleanup", || {
+        !store
+            .join(".stage")
+            .join(format!("message-{id}.ts"))
+            .exists()
+    });
+    assert!(!f.root.path().join("runs").join(id).exists());
 }
 
 #[test]

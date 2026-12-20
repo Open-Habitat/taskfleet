@@ -5,6 +5,7 @@
 //! single `dispatch` entry point called from `cli.rs`.
 
 mod admission;
+pub(crate) use admission::guard_unpartitioned_writer;
 pub mod ask;
 pub mod attach;
 pub mod attention;
@@ -289,12 +290,18 @@ pub enum RunAction {
         #[arg(long, hide = true)]
         skip_materialize: bool,
     },
+    /// Select isolated schema 5 for an empty logical home on Linux, without a predecessor.
+    InitIsolated {
+        /// Maximum seconds to wait for in-flight admissions (0–600).
+        #[arg(long, value_parser = clap::value_parser!(u64).range(0..=600), default_value_t = 10)]
+        wait_secs: u64,
+    },
     /// Exclude new worker admissions and run a trusted fleet activation only when quiescent.
     ///
-    /// A named resident waiting between rounds (round reported, worker exited)
-    /// does not block: its old supervisor is stopped before the activation, its
-    /// worktree and `.creating` files are kept, and the next `run message`
-    /// resumes it with the new release. A resident mid-round still blocks.
+    /// A named resident waiting between rounds does not block. A single-store
+    /// gate stops its supervisor. A partitioned gate stops native waiting
+    /// supervisors and leaves legacy ones to their retained writer. Neither
+    /// changes the worktree or the native session.
     UpgradeLock {
         /// Maximum seconds to wait for in-flight creations (0–600).
         #[arg(long, value_parser = clap::value_parser!(u64).range(0..=600), default_value_t = 10)]
@@ -317,17 +324,23 @@ pub enum RunAction {
         /// Accept live, awaiting-input, or merge-pending runs. Their old
         /// supervisors and workers keep running across the activation, so this
         /// is refused unless --target-state-schema equals this binary's state
-        /// schema and every accepted run is on disk at that schema. Each
-        /// accepted run id is reported and recorded in an override receipt.
+        /// schema and every accepted run matches its store's continuation
+        /// writer. Each accepted run is recorded in an override receipt.
         #[arg(long, requires = "target_state_schema")]
         allow_live_runs: bool,
         /// State schema of the release being activated: `data.state_schema_version`
         /// from the staged binary's `taskfleet version --json`.
         #[arg(long, requires = "allow_live_runs", value_parser = clap::value_parser!(u32).range(1..))]
         target_state_schema: Option<u32>,
-        /// Move unpublished `.creating` creations whose creator is provably gone
+        /// Canonical retained 0.29.1 executable for first schema-5 activation; 0.28.x only for enrolling late legacy work after activation.
+        #[arg(long, requires = "predecessor_sha256")]
+        legacy_predecessor: Option<std::path::PathBuf>,
+        /// Authenticated artifact SHA-256 for --legacy-predecessor.
+        #[arg(long, requires = "legacy_predecessor")]
+        predecessor_sha256: Option<String>,
+        /// Move unpublished staged creations whose creator is provably gone
         /// (staging lock free, materializer lease released, no live recorded
-        /// pid or Pi socket) to `abandoned-creations/<id>/` instead of refusing.
+        /// pid or Pi socket) to the owning store's archive instead of refusing.
         /// A creation that may still be written refuses `upgrade_creation_live`.
         #[arg(long)]
         abandon_stale_creations: bool,
@@ -876,6 +889,9 @@ pub fn dispatch(action: RunAction, spec: &OutputSpec, warnings: &[String]) -> Re
             spec,
             warnings,
         }),
+        RunAction::InitIsolated { wait_secs } => {
+            admission::init_isolated(wait_secs, spec, warnings)
+        }
         RunAction::UpgradeLock {
             wait_secs,
             command_timeout_secs,
@@ -884,6 +900,8 @@ pub fn dispatch(action: RunAction, spec: &OutputSpec, warnings: &[String]) -> Re
             confirm_quiescent,
             allow_live_runs,
             target_state_schema,
+            legacy_predecessor,
+            predecessor_sha256,
             abandon_stale_creations,
         } => admission::upgrade(
             admission::UpgradeArgs {
@@ -894,6 +912,7 @@ pub fn dispatch(action: RunAction, spec: &OutputSpec, warnings: &[String]) -> Re
                 confirm_quiescent,
                 allow_live_runs,
                 target_state_schema,
+                predecessor: legacy_predecessor.zip(predecessor_sha256),
                 abandon_stale_creations,
             },
             spec,
@@ -1221,10 +1240,14 @@ pub fn dispatch(action: RunAction, spec: &OutputSpec, warnings: &[String]) -> Re
             progress,
             poll_interval,
         } => wait::run(wait::Args {
-            run_ids: run_id
-                .into_iter()
-                .map(resident::canonical_run_arg)
-                .collect::<Result<_, _>>()?,
+            run_ids: if crate::store::active().is_some() {
+                run_id
+            } else {
+                run_id
+                    .into_iter()
+                    .map(resident::canonical_run_arg)
+                    .collect::<Result<_, _>>()?
+            },
             any,
             timeout,
             check_in,
@@ -1599,7 +1622,7 @@ pub fn status_kebab(s: taskfleet_core::Status) -> &'static str {
 
 /// `<root>/runs/`.
 pub fn runs_root(root: &Path) -> PathBuf {
-    root.join("runs")
+    taskfleet_core::runs_dir(root)
 }
 
 /// Map a `core::Error` into a `CliError`.

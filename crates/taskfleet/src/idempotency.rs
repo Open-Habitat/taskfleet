@@ -224,7 +224,65 @@ pub struct CallerPlan {
     pub base_sha: String,
 }
 
+/// Distinct versions bind keys to each isolated writer. 0.29.1 understands
+/// version 2 but rejects 3 before it can reclaim a schema-5 reservation.
+const FOUR_RESERVATION: u32 = 2;
+const ISOLATED_RESERVATION: u32 = 3;
+
 impl ReservationRecord {
+    pub fn in_store(mut self, root: &Path) -> Self {
+        if crate::store::isolated(root) {
+            self.schema_version = ISOLATED_RESERVATION;
+        }
+        self
+    }
+
+    pub fn require_owner(&self, root: &Path, may_follow_prior: bool) -> Result<(), CliError> {
+        use crate::store::Owner;
+        match (crate::store::isolated(root), self.schema_version) {
+            (true, ISOLATED_RESERVATION) | (false, 0 | 1) => Ok(()),
+            (true, 0 | 1 | FOUR_RESERVATION) if may_follow_prior => {
+                let stores = crate::store::active().expect("isolated creation has a policy");
+                let owner = if self.schema_version == FOUR_RESERVATION {
+                    Owner::Four
+                } else {
+                    Owner::Legacy
+                };
+                // The original writer owns retry even when publication was
+                // interrupted. Do not reinterpret its lease or stale IDs.
+                for id in std::iter::once(&self.run_id).chain(&self.stale_run_ids) {
+                    let id = crate::run::parse_run_id(id)?;
+                    for (_, foreign) in stores.owners().filter(|(candidate, _)| *candidate != owner)
+                    {
+                        for path in [
+                            taskfleet_core::run_dir(foreign, &id),
+                            taskfleet_core::run_dir(&taskfleet_core::staging_dir(foreign), &id),
+                        ] {
+                            if !matches!(path.symlink_metadata(), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+                            {
+                                return Err(CliError::user(
+                                    "ambiguous_run_store",
+                                    format!(
+                                        "reservation for run {id} overlaps or cannot exclude {}",
+                                        path.display()
+                                    ),
+                                ));
+                            }
+                        }
+                    }
+                }
+                Err(stores.exec(owner))
+            }
+            _ => Err(CliError::user(
+                "idempotency_store_conflict",
+                format!(
+                    "key belongs to another run store (run {}); retry with its owning writer",
+                    self.run_id
+                ),
+            )),
+        }
+    }
+
     pub fn new(run_id: &str, creator: CreatorLease) -> Self {
         Self {
             schema_version: 1,
@@ -242,7 +300,7 @@ pub fn lookup(
     branch: Option<&str>,
     key: &str,
 ) -> Result<Option<ReservationRecord>, CliError> {
-    let root = home::root_dir()?;
+    let root = home::logical_root()?;
     lookup_in(&root, repo, branch, key)
 }
 
@@ -303,7 +361,7 @@ pub fn reserve(
     key: &str,
     record: &ReservationRecord,
 ) -> Result<Reservation, CliError> {
-    let root = home::root_dir()?;
+    let root = home::logical_root()?;
     reserve_in(&root, repo, branch, key, record)
 }
 
@@ -348,7 +406,7 @@ pub fn reclaim(
     replacement: &ReservationRecord,
     published_manifest: &Path,
 ) -> Result<Reclaim, CliError> {
-    let root = home::root_dir()?;
+    let root = home::logical_root()?;
     reclaim_in(
         &root,
         repo,
@@ -439,11 +497,14 @@ fn read_record(path: &Path) -> Result<Option<ReservationRecord>, CliError> {
                 format!("parse {}: {e}", path.display()),
             )
         })?;
-        if record.schema_version != 1 {
+        if !matches!(
+            record.schema_version,
+            1 | FOUR_RESERVATION | ISOLATED_RESERVATION
+        ) {
             return Err(CliError::system(
                 "idempotency_record_unsupported",
                 format!(
-                    "reservation {} has unsupported schema_version {} (supported: 1)",
+                    "reservation {} has unsupported schema_version {} (supported: 1, 2, 3)",
                     path.display(),
                     record.schema_version
                 ),
@@ -548,7 +609,7 @@ pub fn finish_stale_cleanup(
     key: &str,
     run_id: &str,
 ) -> Result<(), CliError> {
-    let root = home::root_dir()?;
+    let root = home::logical_root()?;
     with_key_lock(&root, repo, branch, key, || {
         let path = file_path_in(&root, repo, branch, key);
         let Some(mut record) = read_record(&path)? else {
@@ -586,7 +647,7 @@ pub fn release(
     key: &str,
     run_id: &str,
 ) -> Result<(), CliError> {
-    let root = home::root_dir()?;
+    let root = home::logical_root()?;
     release_in(&root, repo, branch, key, run_id)
 }
 

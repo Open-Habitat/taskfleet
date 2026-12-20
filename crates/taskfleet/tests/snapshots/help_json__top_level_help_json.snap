@@ -1,6 +1,5 @@
 ---
 source: crates/taskfleet/tests/help_json.rs
-assertion_line: 82
 expression: value
 ---
 {
@@ -5392,6 +5391,140 @@ expression: value
             "subcommands": []
           },
           {
+            "command": "taskfleet run init-isolated",
+            "about": "Select isolated schema 5 for an empty logical home on Linux, without a predecessor",
+            "aliases": [],
+            "hidden": false,
+            "deprecated": false,
+            "flags": [
+              {
+                "name": "help",
+                "long": "help",
+                "short": "h",
+                "long_aliases": [],
+                "short_aliases": [],
+                "help": "Print help",
+                "value_names": [],
+                "takes_value": false,
+                "multiple": false,
+                "required": false,
+                "is_global": false,
+                "hidden": false,
+                "deprecated": false,
+                "defaults": [],
+                "accepted_values": [],
+                "accepts_file_paths": false,
+                "conflicts_with": [],
+                "requires": [],
+                "required_unless_present": [],
+                "arity": {
+                  "min": 0,
+                  "max": 0,
+                  "repeated": false,
+                  "multi_value": false,
+                  "require_equals": false
+                }
+              },
+              {
+                "name": "json",
+                "long": "json",
+                "long_aliases": [],
+                "short_aliases": [],
+                "help": "Emit one pretty JSON document to stdout. Shorthand for `--output json` to stdout",
+                "value_names": [],
+                "takes_value": false,
+                "multiple": false,
+                "required": false,
+                "is_global": true,
+                "hidden": false,
+                "deprecated": false,
+                "defaults": [
+                  "false"
+                ],
+                "accepted_values": [],
+                "accepts_file_paths": false,
+                "conflicts_with": [],
+                "requires": [],
+                "required_unless_present": [],
+                "arity": {
+                  "min": 0,
+                  "max": 0,
+                  "repeated": false,
+                  "multi_value": false,
+                  "require_equals": false
+                }
+              },
+              {
+                "name": "output",
+                "long": "output",
+                "long_aliases": [],
+                "short_aliases": [],
+                "help": "Output format. `jsonl` (default) emits one compact JSON envelope per line on stdout — AI-first. `json` emits a single pretty document. `text` emits a human-readable summary. A path-shaped value (`./out.json`, `./out.jsonl`) routes the machine envelope to that file (the format is inferred from the extension)",
+                "value_names": [
+                  "FMT|PATH"
+                ],
+                "takes_value": true,
+                "multiple": false,
+                "required": false,
+                "is_global": true,
+                "hidden": false,
+                "deprecated": false,
+                "defaults": [
+                  "jsonl"
+                ],
+                "accepted_values": [
+                  "json",
+                  "jsonl",
+                  "text"
+                ],
+                "accepts_file_paths": true,
+                "conflicts_with": [],
+                "requires": [],
+                "required_unless_present": [],
+                "arity": {
+                  "min": 1,
+                  "max": 1,
+                  "repeated": false,
+                  "multi_value": false,
+                  "require_equals": false
+                }
+              },
+              {
+                "name": "wait_secs",
+                "long": "wait-secs",
+                "long_aliases": [],
+                "short_aliases": [],
+                "help": "Maximum seconds to wait for in-flight admissions (0–600)",
+                "value_names": [
+                  "WAIT_SECS"
+                ],
+                "takes_value": true,
+                "multiple": false,
+                "required": false,
+                "is_global": false,
+                "hidden": false,
+                "deprecated": false,
+                "defaults": [
+                  "10"
+                ],
+                "accepted_values": [],
+                "accepts_file_paths": false,
+                "conflicts_with": [],
+                "requires": [],
+                "required_unless_present": [],
+                "arity": {
+                  "min": 1,
+                  "max": 1,
+                  "repeated": false,
+                  "multi_value": false,
+                  "require_equals": false
+                }
+              }
+            ],
+            "positionals": [],
+            "subcommands": []
+          },
+          {
             "command": "taskfleet run interrupt",
             "about": "Interrupt a resident worker's current round (ADR 0003): stop its process the way Esc stops your own turn, keeping worktree, branch, uncommitted changes, and native session. Records the round as interrupted first (`run wait` settles with `round_interrupted: true`), then signals the recorded worker only after re-verifying its start identity (Claude SIGINT, Pi SIGTERM; SIGTERM again on a repeat) and waits for its told exit. The next `run message` resumes the same session. A worker that already reported its round or exited is left alone. Example: taskfleet run interrupt proto-login --json",
             "aliases": [],
@@ -8964,7 +9097,7 @@ expression: value
           {
             "command": "taskfleet run upgrade-lock",
             "about": "Exclude new worker admissions and run a trusted fleet activation only when quiescent",
-            "long_about": "Exclude new worker admissions and run a trusted fleet activation only when quiescent.\n\nA named resident waiting between rounds (round reported, worker exited) does not block: its old supervisor is stopped before the activation, its worktree and `.creating` files are kept, and the next `run message` resumes it with the new release. A resident mid-round still blocks.",
+            "long_about": "Exclude new worker admissions and run a trusted fleet activation only when quiescent.\n\nA named resident waiting between rounds does not block. A single-store gate stops its supervisor. A partitioned gate stops native waiting supervisors and leaves legacy ones to their retained writer. Neither changes the worktree or the native session.",
             "aliases": [],
             "hidden": false,
             "deprecated": false,
@@ -8974,7 +9107,7 @@ expression: value
                 "long": "abandon-stale-creations",
                 "long_aliases": [],
                 "short_aliases": [],
-                "help": "Move unpublished `.creating` creations whose creator is provably gone (staging lock free, materializer lease released, no live recorded pid or Pi socket) to `abandoned-creations/<id>/` instead of refusing. A creation that may still be written refuses `upgrade_creation_live`",
+                "help": "Move unpublished staged creations whose creator is provably gone (staging lock free, materializer lease released, no live recorded pid or Pi socket) to the owning store's archive instead of refusing. A creation that may still be written refuses `upgrade_creation_live`",
                 "value_names": [],
                 "takes_value": false,
                 "multiple": false,
@@ -9003,7 +9136,7 @@ expression: value
                 "long": "allow-live-runs",
                 "long_aliases": [],
                 "short_aliases": [],
-                "help": "Accept live, awaiting-input, or merge-pending runs. Their old supervisors and workers keep running across the activation, so this is refused unless --target-state-schema equals this binary's state schema and every accepted run is on disk at that schema. Each accepted run id is reported and recorded in an override receipt",
+                "help": "Accept live, awaiting-input, or merge-pending runs. Their old supervisors and workers keep running across the activation, so this is refused unless --target-state-schema equals this binary's state schema and every accepted run matches its store's continuation writer. Each accepted run is recorded in an override receipt",
                 "value_names": [],
                 "takes_value": false,
                 "multiple": false,
@@ -9149,6 +9282,37 @@ expression: value
                 }
               },
               {
+                "name": "legacy_predecessor",
+                "long": "legacy-predecessor",
+                "long_aliases": [],
+                "short_aliases": [],
+                "help": "Canonical retained 0.29.1 executable for first schema-5 activation; 0.28.x only for enrolling late legacy work after activation",
+                "value_names": [
+                  "LEGACY_PREDECESSOR"
+                ],
+                "takes_value": true,
+                "multiple": false,
+                "required": false,
+                "is_global": false,
+                "hidden": false,
+                "deprecated": false,
+                "defaults": [],
+                "accepted_values": [],
+                "accepts_file_paths": true,
+                "conflicts_with": [],
+                "requires": [
+                  "predecessor_sha256"
+                ],
+                "required_unless_present": [],
+                "arity": {
+                  "min": 1,
+                  "max": 1,
+                  "repeated": false,
+                  "multi_value": false,
+                  "require_equals": false
+                }
+              },
+              {
                 "name": "output",
                 "long": "output",
                 "long_aliases": [],
@@ -9174,6 +9338,37 @@ expression: value
                 "accepts_file_paths": true,
                 "conflicts_with": [],
                 "requires": [],
+                "required_unless_present": [],
+                "arity": {
+                  "min": 1,
+                  "max": 1,
+                  "repeated": false,
+                  "multi_value": false,
+                  "require_equals": false
+                }
+              },
+              {
+                "name": "predecessor_sha256",
+                "long": "predecessor-sha256",
+                "long_aliases": [],
+                "short_aliases": [],
+                "help": "Authenticated artifact SHA-256 for --legacy-predecessor",
+                "value_names": [
+                  "PREDECESSOR_SHA256"
+                ],
+                "takes_value": true,
+                "multiple": false,
+                "required": false,
+                "is_global": false,
+                "hidden": false,
+                "deprecated": false,
+                "defaults": [],
+                "accepted_values": [],
+                "accepts_file_paths": false,
+                "conflicts_with": [],
+                "requires": [
+                  "legacy_predecessor"
+                ],
                 "required_unless_present": [],
                 "arity": {
                   "min": 1,

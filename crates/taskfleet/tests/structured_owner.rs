@@ -19,6 +19,47 @@ use taskfleet_core::{NodeId, RunPaths};
 use uuid::Uuid;
 
 const INPUT: &[u8] = b"private fixture canary\n";
+
+#[test]
+fn isolated_pending_structured_start_blocks_activation_even_with_overrides() {
+    let f = Fixture::new();
+    checked(
+        f.cmd()
+            .args(["run", "init-isolated", "--json"])
+            .output()
+            .unwrap(),
+    );
+    let run = f.publish();
+    let record = f.root().join("formats/5/records").join(&run);
+    let events = std::fs::read(record.join("events.jsonl")).unwrap();
+    assert!(!f.root().join("runs").exists());
+    assert!(!f.manager_log.exists());
+    let activation = f.root().join("activation-ran");
+    let result = f
+        .cmd()
+        .args([
+            "run",
+            "upgrade-lock",
+            "--allow-live-runs",
+            "--target-state-schema",
+            "5",
+            "--abandon-stale-creations",
+            "--",
+            "/usr/bin/touch",
+        ])
+        .arg(&activation)
+        .output()
+        .unwrap();
+    assert!(!result.status.success());
+    let error: Value = serde_json::from_slice(&result.stderr).unwrap();
+    assert_eq!(error["error"]["code"], "upgrade_state_unverifiable");
+    assert!(error["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("pending launch"));
+    assert!(!activation.exists() && !f.root().join(".worker-admission-inhibited").exists());
+    assert_eq!(std::fs::read(record.join("events.jsonl")).unwrap(), events);
+}
 const FIXTURE: &str = "#!/bin/sh\nprintf 'worker entered\n' > .entered\nprintf 'READY\n'\n";
 
 struct Fixture {

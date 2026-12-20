@@ -153,10 +153,10 @@ what each state calls for.
 A named resident run (`run create --resident --name <name>`) is the one
 exception to "one unit, then merge": its worker ends each round with
 `node round-report`, its process exits while the worktree, branch, and native
-session stay, and `run message <name>` resumes the same session after rebasing
-onto the source. `run land <name>` merges a round without ending the run;
-`run interrupt <name>` stops the current round and keeps the worker;
-`run show` exposes `resident.round_state` (`working`, `waiting`, `dormant`).
+session stay, and `run message <run-id>` resumes the same session after rebasing
+onto the source. `run land <run-id>` merges a round without ending the run;
+`run interrupt <run-id>` stops the current round and keeps the worker.
+`run show <name> --json` resolves the full ID and exposes `resident.round_state` (`working`, `waiting`, `dormant`).
 `worktree-spinoff` covers when to use one ("Named support workers").
 
 Inside a worker's worktree, `run show --current` resolves the exact owning run

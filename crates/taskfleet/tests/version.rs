@@ -105,6 +105,7 @@ fn version_json_pins_envelope_and_payload_shape() {
             "supported_schemas_by_name",
             "state_schema_version",
             "supported_state_schemas",
+            "state_transition",
         ]),
         "unexpected data keys: {data_keys:?}"
     );
@@ -134,6 +135,22 @@ fn version_json_pins_envelope_and_payload_shape() {
     assert_eq!(
         data["supported_state_schemas"],
         serde_json::json!([1, 2, 3, 4, 5])
+    );
+
+    let transition = &data["state_transition"];
+    assert_eq!(transition["contract_version"], 1);
+    assert_eq!(transition["policy"], "isolated-5");
+    assert_eq!(transition["new_run_store"], "formats/5/records");
+    assert_eq!(transition["qualified_predecessor_layout"], "isolated-4");
+    assert_eq!(
+        transition["qualified_predecessors"],
+        serde_json::json!(["0.29.1"])
+    );
+    assert_eq!(transition["continuations"][0]["write_schema"], 3);
+    assert_eq!(transition["continuations"][1]["write_schema"], 4);
+    assert_eq!(
+        transition["continuations"][2]["write_schema"],
+        data["state_schema_version"]
     );
 
     // Version matches the CLI crate's Cargo version. Both the test

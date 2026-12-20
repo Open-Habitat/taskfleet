@@ -914,8 +914,16 @@ fn worker_evidence_from_spawn_data(
     }
     let original_cwd = want_str(events_path, ev, data, "pi_session_cwd")?;
     let live_session_path = want_str(events_path, ev, data, "pi_session_path")?;
+    // Derive the control directory from the ledger's store, never from the
+    // event payload. The collection root is the store for a published run and
+    // its staging root while unpublished; both select the same basename.
+    let collection_root = events_path
+        .ancestors()
+        .nth(3)
+        .unwrap_or_else(|| Path::new(""));
+    let staging = crate::paths::staging_basename(collection_root);
     let expected_live_path = format!(
-        ".creating/pi-sessions/{}/pi-session-{session_id}.jsonl",
+        "{staging}/pi-sessions/{}/pi-session-{session_id}.jsonl",
         ev.run_id.as_str()
     );
     if live_session_path != expected_live_path {

@@ -82,6 +82,9 @@ chmod 0400 "$test_tmp/.creating"
 run env TMPDIR="$test_tmp" TASKFLEET_PI_TRUST_DEFAULT=no-approve \
   INSTA_UPDATE=no INSTA_FORCE_PASS=0 \
   cargo test --locked --release -p taskfleet --test envelope_snapshots
+if [[ -z "${TASKFLEET_TEST_PREDECESSOR:-}" || -z "${TASKFLEET_TEST_PREDECESSOR_4:-}" ]]; then
+  echo "note: 0.29.1 → 0.30 store qualification requires TASKFLEET_TEST_PREDECESSOR (published 0.28.1) and TASKFLEET_TEST_PREDECESSOR_4 (published 0.29.1)"
+fi
 run env TMPDIR="$test_tmp" cargo nextest run --locked --release --workspace
 [[ -f "$test_tmp/.creating" && ! -L "$test_tmp/.creating" && ! -s "$test_tmp/.creating" ]] || {
   echo "a test replaced the shared \$TMPDIR/.creating tripwire; give it a private state root" >&2

@@ -23,7 +23,14 @@ pub fn check(ctx: &Ctx) -> Vec<CheckResult> {
     let Some(root) = ctx.root.as_deref() else {
         return Vec::new();
     };
-    let runs_dir = root.join("runs");
+    crate::store::roots(root)
+        .into_iter()
+        .flat_map(|store| check_store(store, store == root))
+        .collect()
+}
+
+fn check_store(root: &Path, may_fix: bool) -> Vec<CheckResult> {
+    let runs_dir = taskfleet_core::runs_dir(root);
 
     let entries = match std::fs::read_dir(&runs_dir) {
         Ok(e) => e,
@@ -93,7 +100,7 @@ pub fn check(ctx: &Ctx) -> Vec<CheckResult> {
             ),
             suggestion,
         );
-        if pid_file_is_stale(&pid_path) {
+        if may_fix && pid_file_is_stale(&pid_path) {
             result = result.with_safe_fix(FixAction::RemoveStaleSupervisorPid {
                 path: pid_path,
                 observed_pid: pid,

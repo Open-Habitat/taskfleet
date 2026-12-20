@@ -1,6 +1,5 @@
 ---
 source: crates/taskfleet/tests/help_json.rs
-assertion_line: 82
 expression: value
 ---
 {
@@ -159,6 +158,14 @@ expression: value
       {
         "command": "taskfleet run escalate",
         "about": "Say you passed a worker's open question on to a person: the question stays open, stops returning `run wait`, and with --extend its deadline moves later (never earlier). Answer it later with `run answer`. Example: taskfleet run escalate <run-id> --ask 42 --extend 4h --json",
+        "aliases": [],
+        "hidden": false,
+        "deprecated": false,
+        "has_subcommands": false
+      },
+      {
+        "command": "taskfleet run init-isolated",
+        "about": "Select isolated schema 5 for an empty logical home on Linux, without a predecessor",
         "aliases": [],
         "hidden": false,
         "deprecated": false,

@@ -71,7 +71,6 @@ fn stillborn_list_grace() -> jiff::SignedDuration {
 
 pub fn run(args: Args<'_>) -> Result<(), CliError> {
     let root = crate::home::root_dir()?;
-    let runs_dir = runs_root(&root);
     // Resolve the selected repository once. Recorded source paths are resolved
     // lazily below and cached by distinct value, so linked worktrees compare by
     // their shared git common-dir without repeating probes for every run.
@@ -115,20 +114,25 @@ pub fn run(args: Args<'_>) -> Result<(), CliError> {
 
     let mut out: Vec<RunSummary> = Vec::new();
     let mut output_warnings = args.warnings.to_vec();
-    let entries = match std::fs::read_dir(&runs_dir) {
-        Ok(e) => e,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            return emit(out, args.spec, args.warnings);
+    let mut inventories = Vec::new();
+    for root in crate::store::roots(&root) {
+        let runs_dir = runs_root(root);
+        match std::fs::read_dir(&runs_dir) {
+            Ok(entries) => inventories.push((root, entries)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+            Err(e) => {
+                return Err(CliError::system(
+                    "io_error",
+                    format!("read_dir {}: {e}", runs_dir.display()),
+                ))
+            }
         }
-        Err(e) => {
-            return Err(CliError::system(
-                "io_error",
-                format!("read_dir {}: {}", runs_dir.display(), e),
-            ));
-        }
-    };
-
-    for ent in entries {
+    }
+    let mut seen = std::collections::HashSet::new();
+    for (root, ent) in inventories
+        .into_iter()
+        .flat_map(|(root, entries)| entries.map(move |ent| (root, ent)))
+    {
         let ent = ent.map_err(|e| CliError::system("io_error", e.to_string()))?;
         if !ent.file_type().is_ok_and(|t| t.is_dir()) {
             continue;
@@ -140,6 +144,12 @@ pub fn run(args: Args<'_>) -> Result<(), CliError> {
         let Ok(paths) = RunPaths::new(ent.path(), run_id) else {
             continue;
         };
+        if !seen.insert(paths.run_id.clone()) {
+            return Err(CliError::user(
+                "ambiguous_run_store",
+                format!("run {} occurs in multiple stores", paths.run_id),
+            ));
+        }
         // Each run carries its own `.lock`; take that run's shared lock for its
         // manifest read so the summary never reflects a manifest a reducer is
         // mid-rewrite on (design.md §4). A run with no `.lock` yet reads
@@ -171,7 +181,7 @@ pub fn run(args: Args<'_>) -> Result<(), CliError> {
                 ));
                 Vec::new()
             });
-            let transcripts = crate::run::transcripts::views(&root, &paths, &m, &nodes);
+            let transcripts = crate::run::transcripts::views(root, &paths, &m, &nodes);
             let supervisor = SupervisorView::probe(&paths);
             // Stillborn: created but never started — pending, a dead/absent
             // supervisor, zero nodes, and no forward progress since creation
@@ -392,6 +402,7 @@ pub fn run(args: Args<'_>) -> Result<(), CliError> {
                 m.run_id
             ));
         }
+        crate::store::Stores::warn_unqualified(root, &paths.run_id, &mut output_warnings);
         out.push(summary.with_telemetry_counts(telemetry_counts, telemetry_warning.is_none()));
     }
 

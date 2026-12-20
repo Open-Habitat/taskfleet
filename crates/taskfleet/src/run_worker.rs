@@ -123,7 +123,7 @@ pub fn dispatch(args: RunWorkerArgs) -> Result<(), CliError> {
         // published nor a staged structured run delegates to this wrapper.
         // Retry the published path if the staging rename raced both reads.
         let staging = RunPaths::from_validated(
-            taskfleet_core::run_dir(&root.join(".creating"), &run_id),
+            taskfleet_core::run_dir(&taskfleet_core::staging_dir(&root), &run_id),
             run_id.clone(),
         )
         .map_err(from_core)?;

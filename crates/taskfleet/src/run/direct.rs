@@ -644,7 +644,7 @@ fn new_pane(
     // both for the worker rather than importing a login shell's environment.
     args.extend([
         "-e".into(),
-        format!("TASKFLEET_HOME={}", text(&crate::home::root_dir()?)?),
+        format!("TASKFLEET_HOME={}", text(&crate::home::logical_root()?)?),
     ]);
     if let Some(path) = std::env::var_os("PATH") {
         let path = path

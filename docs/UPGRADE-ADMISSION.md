@@ -18,7 +18,122 @@ its parent exits. The lock is not process-tree containment. A nonzero exit
 also leaves admission inhibited, even if the installation looks unchanged.
 Keep activation synchronous; no detached installers or post-exit writes.
 
-## Residents waiting between rounds
+## Activating isolated schema 5 on Linux
+
+`version --json` exposes `data.state_transition`: the supported activation
+policy (`isolated-5`), its new-run destination, writer for each store, and the
+qualified predecessor releases, layout and platforms. `active_policy` describes
+what this home actually selected: `isolated-4` before the staged transition,
+`isolated-5` after publication, or `null` in standalone mode. Its writer fields
+report enrollment, not whether the retained artifact is currently reachable.
+`data.state_schema_version` is the executable's native write schema; readable
+schemas do not confer write authority.
+
+| Physical records directory | Writer after activation |
+| --- | --- |
+| `runs/` | The enrolled 0.28.0 or 0.28.1 writer (schema 3); older settled history stays readable. |
+| `formats/4/records/` | The original, retained 0.29.1 (schema 4), if the predecessor store exists. |
+| `formats/5/records/` | 0.30's native writer (schema 5). |
+
+0.29.1 still selects schema 4 when invoked directly on a transitioned home.
+0.28.x still selects `runs/`. Both can start after activation without writing
+schema-5 records. Shared reservation locks and distinct reservation versions
+keep a keyed retry with its first writer, even before publication. The router
+requires full IDs for forwarded mutations and dispatches to the retained bytes,
+not to a binary found on PATH. An unavailable writer still permits inspection;
+its mutations refuse rather than falling back to the native reducer.
+
+Before selecting this router, switch clients from fixed `runs/` reads to
+`run list`, `run show`, `run wait`, and `event tail`. Pin the router explicitly,
+even with a personal CLI earlier on PATH. Always select the canonical logical
+home with `TASKFLEET_HOME`, never the physical store or a symlink alias.
+
+### First install or empty home
+
+Run the authenticated router as the home owner:
+
+```sh
+TASKFLEET_HOME="$canonical_home" "$staged_router" run init-isolated --json
+```
+
+This mode is supported on `empty_home_init_platforms` (Linux). It takes the
+same exclusive admission lock as `upgrade-lock`. An absent home is fine; a run,
+staging entry, reservation, archival evidence, or unrelated inhibit marker is
+not. It publishes the schema-5 store without installing or enrolling any older
+writer. An existing `isolated-4` home instead requires the staged transition,
+even if it has no runs. A late 0.29.1 without its own provisioned store cannot
+use a schema-5-only home. A late 0.28.x can still create in `runs/`; its work
+is visible but unqualified. Enroll the authenticated legacy artifact with the
+staged gate below before managing it through the router.
+
+Repeat `init-isolated` after interruption. It either rechecks emptiness or
+finishes publication of the same complete policy. `data.recovered` and
+`data.already_initialized` distinguish recovery from a repeat after success.
+An incomplete or invalid `formats/` tree refuses rather than falling back to
+`runs/`. A version read reports policy, not admission readiness: check that
+initialization or activation actually succeeded before selecting the router.
+
+### Staged 0.29.1 → 0.30 upgrade
+
+The supported edge is from authenticated **0.29.1 with an active isolated-4
+policy**. There is no direct 0.28.x → 0.30 transition. The published 0.29.0
+wrote schema 4 in `runs/`, not `formats/4/records/`; its unpartitioned state
+is not an eligible origin. Development homes with unpartitioned 5 are also not
+eligible. Keep standalone mode to a single compatible writer family; the
+original single-store gate is not an authorization to mix releases or bypass
+either isolated activation path. macOS isolated activation is not qualified.
+
+Authenticate both artifacts and bind the install plan to their absolute,
+versioned paths and digests before touching the selector. Run the **staged
+successor**, as the home owner, with the original 0.29.1 kept at its canonical
+path:
+
+```sh
+TASKFLEET_HOME="$canonical_home" "$staged_router" run upgrade-lock --json \
+  --legacy-predecessor "$retained_0291" --predecessor-sha256 "$verified_sha256" \
+  -- "$synchronous_activation" [args...]
+```
+
+The gate verifies the retained 0.29.1 and its active layout. It keeps schema 4's
+policy intact and uses its legacy enrollment. Where no legacy writer was
+previously enrolled, repeat this command **after** schema 5 is active with an
+authenticated 0.28.0/0.28.1 executable and its digest to enroll late legacy
+work. This doesn't grant authority to a 0.29.0 executable that used `runs/`.
+Without staged or published legacy records, same-policy activation needs no
+new enrollment. Retain every existing enrolled writer even if its store is
+momentarily empty.
+
+The gate surveys each store against its owning schema. Waiting predecessor
+residents keep their existing supervisors; waiting native supervisors stop and
+restart on their next round. `--allow-live-runs --target-state-schema 5` permits
+classifiable live runs only at their own store's write schema, not by accepting
+4 as the new native target. Unknown ownership, conflicting projections, and
+ambiguous staging refuse before signalling or running activation. Settle
+unfinished predecessor creates with their owning gate before attempting this
+upgrade. `--abandon-stale-creations` on this line archives only provably stale
+native staging. Published structured records still block admission even with
+overrides: the current fixture cannot certify terminal settlement or teardown.
+
+The gate publishes only the new destination and writer pins under durable
+inhibition, then invokes the selector change. No existing records are moved
+or replayed into the new format. The installer must preserve authenticated
+bytes at retained writer paths and at all still-live launcher paths, including
+during the activation program. The before/after checks cannot guard against
+replacing one of those executables temporarily.
+
+A failed activation is inhibited, not rolled back. Recover with the staged
+router and the original plan (`--recover --confirm-quiescent`; repeat the
+predecessor flags if the policy was not published). Restore altered or missing
+writer/launcher artifacts to their original bytes before recovery. Both older
+gates honor the inhibit marker but cannot recover a schema-5 activation. Do
+not remove the marker or policy to make an older gate accept the home.
+
+To roll back the feature after publication, select terminal transport for new
+workers while retaining a schema-5-capable router, its continuation writers
+and live launchers. A bundle pinned back to 0.29.1 alone cannot manage schema-5
+work. Neither rollback nor recovery moves records to a different store.
+
+## Residents waiting between rounds in a single-store upgrade
 
 A named resident (`run create --resident`) whose worker has reported its round
 with `node round-report` and exited (`round_state: waiting` or `dormant` on
@@ -35,8 +150,8 @@ or `upgrade_inhibited` and can be retried). The resident's worktree, branch,
 round marker, Pi message adapter and Pi session under `.creating` are left
 exactly as they were.
 
-The next `run message` resumes the same native session with whatever release
-is then installed: it generates the next attempt's launcher (and Claude hooks)
+The next `run message` resumes the same native session through its owning
+writer (the newly installed release only for its native store): it generates the next attempt's launcher (and Claude hooks)
 from the new executable and starts a supervisor from it. `run merge` and
 `run reattach` also start a supervisor; until one of them runs, idle expiry
 does not act on the resident.
@@ -71,6 +186,10 @@ excluded throughout in every case: the gate is held exclusively and the
 inhibit marker is persisted before anything is moved or activated. A refused
 override changes nothing, not even the marker.
 
+For a partitioned home, the gate applies the overrides below per physical
+store as described above; receipts and inhibition remain in the logical
+home. Native staged creations archive under `formats/4/abandoned/<id>/`.
+
 **`--allow-live-runs --target-state-schema <N>`** activates while runs are live,
 awaiting input, or mid-merge. Their supervisors and workers keep running the
 old executable image (Linux and macOS keep a replaced binary's image mapped),
@@ -98,8 +217,8 @@ disposable, canonical `TASKFLEET_HOME`; do not create fixtures in an
 installation's state home.
 The gate refuses published structured records even with `--allow-live-runs`:
 terminal PIDs cannot establish containment, and the fixture cannot settle or
-tear down a run. Existing terminal state schemas remain readable; a live
-schema-4 writer cannot cross into schema 5.
+tear down a run. Existing terminal state schemas remain readable; the retained schema-4 writer
+never takes ownership of schema 5.
 
 Accepted runs keep calling the executable path that created them: their
 worker launchers and Claude hooks embed it, for example a versioned

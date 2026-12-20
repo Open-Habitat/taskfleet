@@ -140,7 +140,9 @@ pub fn maybe_fire(
     }
 
     // Fire FIRST, record SECOND (at-least-once ordering).
-    spawn_hook(cmd, run_id, status_str, &summary, kind, &title);
+    if !spawn_hook(cmd, run_id, status_str, &summary, kind, &title) {
+        return false;
+    }
     if let Err(e) = append_and_apply_unlocked(
         &lock,
         paths,
@@ -310,7 +312,9 @@ pub fn maybe_fire_round_reported(
             return false;
         }
     }
-    let mut command = std::process::Command::new("sh");
+    let Some(mut command) = hook_command() else {
+        return false;
+    };
     command
         .arg("-c")
         .arg(cmd)
@@ -353,6 +357,34 @@ pub fn maybe_fire_round_reported(
     true
 }
 
+fn hook_command() -> Option<std::process::Command> {
+    let mut command = std::process::Command::new("sh");
+    if let Some(stores) = crate::store::active() {
+        let root = stores.root(crate::store::Owner::Native);
+        let result = crate::self_exec::executable()
+            .map_err(|e| e.to_string())
+            .and_then(|exe| crate::run::spawn::bound_cli_dir(root, &exe).map_err(|e| e.message))
+            .and_then(|bin| {
+                let inherited = std::env::var_os("PATH").unwrap_or_default();
+                std::env::join_paths(std::iter::once(bin).chain(std::env::split_paths(&inherited)))
+                    .map_err(|e| e.to_string())
+            });
+        match result {
+            Ok(path) => {
+                command.env("PATH", path).env(
+                    crate::home::HOME_ENV,
+                    stores.root(crate::store::Owner::Legacy),
+                );
+            }
+            Err(error) => {
+                warn!(target: "taskfleet::supervise", %error, "cannot bind notify hook to run writer; hook not started");
+                return None;
+            }
+        }
+    }
+    Some(command)
+}
+
 fn spawn_awaiting_hook(
     cmd: &str,
     run_id: &str,
@@ -361,7 +393,9 @@ fn spawn_awaiting_hook(
     kind: &str,
     title: &str,
 ) -> bool {
-    let mut command = std::process::Command::new("sh");
+    let Some(mut command) = hook_command() else {
+        return false;
+    };
     command
         .arg("-c")
         .arg(cmd)
@@ -406,8 +440,17 @@ fn spawn_awaiting_hook(
 /// itself. Stdout/stderr go to `/dev/null`: the supervisor's own stderr fd can
 /// be closed out from under a still-running detached hook (→ `EBADF`/`SIGPIPE`
 /// mid-write), and a hook that wants output routes it itself (`>> file 2>&1`).
-fn spawn_hook(cmd: &str, run_id: &str, status: &str, summary: &str, kind: &str, title: &str) {
-    let mut command = std::process::Command::new("sh");
+fn spawn_hook(
+    cmd: &str,
+    run_id: &str,
+    status: &str,
+    summary: &str,
+    kind: &str,
+    title: &str,
+) -> bool {
+    let Some(mut command) = hook_command() else {
+        return false;
+    };
     command
         .arg("-c")
         .arg(cmd)
@@ -433,25 +476,23 @@ fn spawn_hook(cmd: &str, run_id: &str, status: &str, summary: &str, kind: &str, 
                 status = %status,
                 "fired run completion notify hook"
             );
+            true
         }
         Err(e) => {
-            // The marker is already durably recorded, so we will NOT retry —
-            // at-most-once holds. Surface the spawn failure loudly.
             warn!(
                 target: "taskfleet::supervise",
                 run_id = %run_id,
                 error = %e,
-                "run completion notify hook failed to spawn (not retried; marker already recorded)"
+                "run completion notify hook failed to spawn; will retry"
             );
+            false
         }
     }
 }
 
 /// Sanitize a string for use as a process environment value: drop NUL bytes
-/// (which `Command::env` rejects — a NUL in an agent-authored summary would
-/// otherwise fail `spawn` *after* the durable marker, silently dropping the
-/// notification) and bound the length so an oversized value can't trip
-/// `E2BIG`. Truncation is on a char boundary with an ellipsis marker.
+/// (`Command::env` otherwise fails to spawn) and bound the length so an
+/// oversized value can't trip `E2BIG`. Truncation is on a char boundary with an ellipsis marker.
 fn env_safe(s: &str, max_chars: usize) -> String {
     let filtered: String = s.chars().filter(|&c| c != '\0').collect();
     if filtered.chars().count() > max_chars {

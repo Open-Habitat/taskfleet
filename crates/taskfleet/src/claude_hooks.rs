@@ -143,7 +143,7 @@ fn ingest(args: &HookArgs, signal: Signal) -> Result<(), CliError> {
         return Ok(());
     }
     let paths = RunPaths::new(
-        args.state_root.join("runs").join(run.as_str()),
+        taskfleet_core::run_dir(&args.state_root, &run),
         run.as_str(),
     )
     .map_err(from_core)?;

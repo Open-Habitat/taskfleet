@@ -1692,7 +1692,7 @@ pub fn is_simple_skill_name(name: &str) -> bool {
 /// Deliberately rooted at the Taskfleet state dir, not `~/.pi` — the pi
 /// corpus must stay a pure body mirror with no Taskfleet bookkeeping in it.
 fn pi_provenance_path() -> Option<PathBuf> {
-    home::root_dir()
+    home::logical_root()
         .ok()
         .map(|root| root.join("state").join(home::PI_PROVENANCE_FILE_NAME))
 }

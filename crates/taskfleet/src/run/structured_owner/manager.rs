@@ -102,7 +102,10 @@ pub(super) fn start(root: &Path, unit: &str, e: &AttemptEpoch) -> Result<(), Cli
     ]);
     cmd.arg(format!("--unit={unit}"))
         .arg(format!("--working-directory={}", root.display()))
-        .arg(format!("--setenv=TASKFLEET_HOME={}", root.display()))
+        .arg(format!(
+            "--setenv=TASKFLEET_HOME={}",
+            crate::home::logical_root()?.display()
+        ))
         .arg(format!(
             "--setenv=XDG_RUNTIME_DIR={}",
             crate::linux_lifetime::runtime_dir()?.display()

@@ -92,6 +92,9 @@ fn maintain(args: MaintainArgs, spec: &OutputSpec, warnings: &[String]) -> Resul
         results: Vec::new(),
     };
     let mut candidates = scan_candidates(&root, deadline, &mut payload)?;
+    let _binding = (!candidates.is_empty())
+        .then(|| crate::run::guard_unpartitioned_writer(&root))
+        .transpose()?;
     mark_count_expiry(&mut candidates);
     let now = Timestamp::now();
     for candidate in candidates {
@@ -155,7 +158,7 @@ fn scan_candidates(
     deadline: Instant,
     payload: &mut MaintainPayload,
 ) -> Result<Vec<Candidate>, CliError> {
-    let runs = root.join("runs");
+    let runs = taskfleet_core::runs_dir(root);
     let entries = match std::fs::read_dir(&runs) {
         Ok(entries) => entries,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),

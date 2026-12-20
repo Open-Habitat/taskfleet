@@ -49,7 +49,10 @@ pub use events::{
 };
 pub use ids::{format_node_id, new_op_id, new_run_id};
 pub use lock::{Exclusive, LockedRun, RunLock, Shared};
-pub use paths::{nofollow, run_dir, validate_run_id, RunPaths};
+pub use paths::{
+    format_root, nofollow, run_dir, runs_dir, staging_dir, validate_run_id, RunPaths, FORMAT_FIVE,
+    FORMAT_FOUR,
+};
 pub use projections::{read_manifest, read_manifest_opt, read_node, read_node_opt, write_node};
 pub use reducer::{plan_projections, validate_event, KIND_MERGE_ABORTED, KIND_MERGE_STARTED};
 pub use report::{
@@ -75,9 +78,14 @@ pub use telemetry::{
 /// Ensure the taskfleet root directory exists (`<root>/runs`,
 /// `<root>/logs`). Idempotent.
 pub fn ensure_root(root: &std::path::Path) -> Result<()> {
-    for sub in ["runs", "logs"] {
-        let p = root.join(sub);
-        std::fs::create_dir_all(&p).map_err(|e| Error::io(&p, e))?;
+    for p in [runs_dir(root), root.join("logs")] {
+        use std::os::unix::fs::DirBuilderExt as _;
+        let mut builder = std::fs::DirBuilder::new();
+        builder.recursive(true);
+        if format_root(root) || root.parent().is_some_and(format_root) {
+            builder.mode(0o700);
+        }
+        builder.create(&p).map_err(|e| Error::io(&p, e))?;
     }
     Ok(())
 }

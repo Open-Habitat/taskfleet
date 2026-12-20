@@ -309,12 +309,12 @@ fn remove_terminal_control_files(paths: &RunPaths) {
     let Some(runs) = paths.root.parent() else {
         return;
     };
-    if runs.file_name() != Some(std::ffi::OsStr::new("runs")) {
-        return;
-    }
     let Some(state_root) = runs.parent() else {
         return;
     };
+    if runs != taskfleet_core::runs_dir(state_root) {
+        return;
+    }
     let removed =
         crate::run::control_files::remove_for_terminal_run(state_root, paths.run_id.as_str());
     if !removed.is_empty() {

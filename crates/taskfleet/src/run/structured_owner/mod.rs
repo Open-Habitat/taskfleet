@@ -102,7 +102,7 @@ pub(crate) fn dispatch(action: Action) -> Result<(), CliError> {
             follow_up,
         } => {
             let paths = exact(&run)?;
-            fixture_opt_in(outbox::root(&paths))?;
+            fixture_opt_in()?;
             let mut bytes = vec![];
             io::stdin()
                 .take((delivery::MAX_BODY + 1) as u64)
@@ -123,7 +123,7 @@ pub(crate) fn dispatch(action: Action) -> Result<(), CliError> {
         }
         Action::Receipt { run, id } => {
             let paths = exact(&run)?;
-            fixture_opt_in(outbox::root(&paths))?;
+            fixture_opt_in()?;
             print_receipt(&paths, id)
         }
     }
@@ -197,11 +197,12 @@ fn request(paths: &RunPaths) -> Result<Vec<u8>, CliError> {
     Ok(bytes)
 }
 
-fn fixture_opt_in(root: &Path) -> Result<(), CliError> {
+fn fixture_opt_in() -> Result<(), CliError> {
+    let home = crate::home::logical_root()?;
     if std::env::var_os("TASKFLEET_TEST_STRUCTURED_HOME")
         .as_deref()
         .map(Path::new)
-        != Some(root)
+        != Some(home.as_path())
     {
         return Err(error("structured fixture creation is disabled; explicitly select a disposable TASKFLEET_HOME and set TASKFLEET_TEST_STRUCTURED_HOME to that canonical path"));
     }
@@ -217,13 +218,10 @@ fn create(
     pi_rpc_fixture: bool,
 ) -> Result<(), CliError> {
     let root = crate::home::root_dir()?;
-    fixture_opt_in(&root)?;
-    writer_fence::preflight(&root)?;
+    fixture_opt_in()?;
     if root.canonicalize().map_err(error)? != root {
         return Err(error("use a canonical state home"));
     }
-    let keys = root.join(".structured-fixtures");
-    writer_fence::open_directory(&keys, 2, true).map_err(error)?;
     let repo = repo.canonicalize().map_err(error)?;
     let repo_text = repo
         .to_str()
@@ -256,6 +254,10 @@ fn create(
     } else {
         delivery::FIXTURE
     };
+    let admission = admission::admit(&root)?;
+    writer_fence::preflight(&root)?;
+    let keys = root.join(".structured-fixtures");
+    writer_fence::open_directory(&keys, 2, true).map_err(error)?;
     let secret = outbox::create_secret(&root)?;
     let signature = outbox::mac(
         &secret,
@@ -269,7 +271,6 @@ fn create(
         ),
     )?;
     let id = {
-        let _admission = admission::admit(&root)?;
         let proposed = taskfleet_core::new_run_id();
         let lease = MaterializerLease::acquire(&root, &proposed)?;
         let mut reservation = ReservationRecord::new(
@@ -319,7 +320,7 @@ fn create(
         }
         direct::crash_at("reservation");
         let public = exact(&proposed)?;
-        let dir = root.join(".creating/runs").join(&proposed);
+        let dir = taskfleet_core::runs_dir(&taskfleet_core::staging_dir(&root)).join(&proposed);
         writer_fence::open_directory(&dir, 4, true).map_err(error)?;
         let stage = RunPaths::from_validated(&dir, public.run_id.clone()).map_err(from_core)?;
         direct::crash_at("request");
@@ -371,6 +372,7 @@ fn create(
         direct::crash_at("published");
         proposed
     };
+    drop(admission);
     let paths = exact(&id)?;
     let phase = match supervisor_spawn::spawn_for_run(&paths, &id) {
         Ok(supervisor_spawn::SupervisorSpawn::Confirmed { .. }) => "supervisor-confirmed",
@@ -499,7 +501,7 @@ fn locked_inner<T>(
 fn published_root(paths: &RunPaths) -> Result<&Path, CliError> {
     writer_fence::open_directory(&paths.root, 3, false).map_err(error)?;
     let root = outbox::root(paths);
-    if paths.root != root.join("runs").join(paths.run_id.as_str()) {
+    if paths.root != taskfleet_core::run_dir(root, &paths.run_id) {
         return Err(error(
             "attempt is not in the canonical published state home",
         ));

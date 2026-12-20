@@ -507,7 +507,12 @@ pub fn run(args: Args<'_>) -> Result<(), CliError> {
     // surfaces as `unknown_run` here.
     let mut runs: Vec<(String, RunPaths)> = Vec::with_capacity(args.run_ids.len());
     for run_id in &args.run_ids {
-        let paths = run_paths_from_cli_arg(&root, run_id)?;
+        let paths = if let Some(stores) = crate::store::active() {
+            let (owner, id) = stores.selector(run_id, true)?;
+            crate::run::run_paths_exact(stores.root(owner), &id)?
+        } else {
+            run_paths_from_cli_arg(&root, run_id)?
+        };
         if current_status(&paths)?.is_none() {
             return Err(
                 CliError::user("unknown_run", format!("no run with id {run_id}"))

@@ -80,6 +80,14 @@ struct Inputs {
 }
 
 static INPUTS: OnceLock<Inputs> = OnceLock::new();
+static RUN_ROOT: OnceLock<PathBuf> = OnceLock::new();
+
+pub(crate) fn bind_run_root(root: &Path) {
+    assert!(
+        RUN_ROOT.set(root.to_owned()).is_ok(),
+        "run root selected twice"
+    );
+}
 
 pub fn initialize(
     internal_worker_root: Option<PathBuf>,
@@ -121,6 +129,10 @@ pub fn initialize(
 }
 
 pub fn root_dir() -> Result<PathBuf, CliError> {
+    RUN_ROOT.get().cloned().map_or_else(logical_root, Ok)
+}
+
+pub fn logical_root() -> Result<PathBuf, CliError> {
     if let Some(inputs) = INPUTS.get() {
         return Ok(inputs.root.clone());
     }

@@ -189,7 +189,20 @@ fn internal_attempt(args: &[OsString]) -> ExitCode {
         Ok(cmd) => cmd.action,
         Err(err) => return handle_clap_error(err, &[]),
     };
-    match crate::run::structured_owner::dispatch(action) {
+    let result = (|| {
+        let home = crate::home::logical_root()?;
+        if let Some(stores) = crate::store::initialize(&home)? {
+            if !stores.native_selected() {
+                return Err(CliError::user(
+                    "upgrade_predecessor_required",
+                    "schema-5 store is not active",
+                ));
+            }
+            crate::home::bind_run_root(stores.root(crate::store::Owner::Native));
+        }
+        crate::run::structured_owner::dispatch(action)
+    })();
+    match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
             err.emit();
@@ -341,7 +354,9 @@ pub(crate) fn run() -> ExitCode {
         let Command::WorkerHandshake(args) = cli.command else {
             unreachable!("variant checked above")
         };
-        return match crate::worker_handshake::dispatch(args) {
+        return match crate::store::verify_internal_root(&args.state_root)
+            .and_then(|()| crate::worker_handshake::dispatch(args))
+        {
             Ok(()) => ExitCode::SUCCESS,
             Err(error) => {
                 error.emit();
@@ -351,7 +366,9 @@ pub(crate) fn run() -> ExitCode {
     }
 
     if let Command::ClaudeHook(args) = cli.command {
-        return match crate::claude_hooks::dispatch(args) {
+        return match crate::store::verify_internal_root(&args.state_root)
+            .and_then(|()| crate::claude_hooks::dispatch(args))
+        {
             Ok(()) => ExitCode::SUCCESS,
             Err(error) => {
                 error.emit();
@@ -363,6 +380,7 @@ pub(crate) fn run() -> ExitCode {
     let internal_worker_root = matches!(&cli.command, Command::RunWorker(_))
         .then(|| std::env::var_os("TASKFLEET_INTERNAL_WORKER_STATE_ROOT").map(PathBuf::from))
         .flatten();
+    let bound_worker = internal_worker_root.is_some();
     let repository_source = match &cli.command {
         Command::Run {
             action: crate::run::RunAction::Create { source_repo, .. },
@@ -370,6 +388,11 @@ pub(crate) fn run() -> ExitCode {
         _ => crate::home::RepositorySource::NotApplicable,
     };
     if let Err(err) = crate::home::initialize(internal_worker_root, repository_source) {
+        err.emit();
+        return ExitCode::from(err.kind as u8);
+    }
+
+    if let Err(err) = route_command(&cli.command, bound_worker) {
         err.emit();
         return ExitCode::from(err.kind as u8);
     }
@@ -382,7 +405,18 @@ pub(crate) fn run() -> ExitCode {
     let LoggingInit {
         warnings: logging_warnings,
         guard: _log_guard,
-    } = init_logging(command_writes_state(&cli.command));
+    } = if matches!(
+        cli.command,
+        Command::Run {
+            action: crate::run::RunAction::InitIsolated { .. }
+        }
+    ) {
+        // Unlike other commands, first init must not write even a log through
+        // an existing alias before proving which logical home it will lock.
+        finish_logging(Vec::new(), None, None)
+    } else {
+        init_logging(command_writes_state(&cli.command))
+    };
 
     info!(
         target: "taskfleet::cli",
@@ -452,6 +486,155 @@ pub(crate) fn run() -> ExitCode {
     }
 }
 
+/// Resolve the owner before any command can acquire an exclusive run lock
+/// (whose replay is itself a write). Full IDs are required on routed controls.
+fn route_command(command: &Command, bound_worker: bool) -> Result<(), CliError> {
+    use crate::{
+        event::EventAction as Event,
+        node::NodeAction as Node,
+        run::{RunAction as Run, SessionAction as RunSession},
+        store::Owner,
+    };
+
+    let home = crate::home::logical_root()?;
+    if bound_worker {
+        return crate::store::verify_internal_root(&home);
+    }
+    let Some(stores) = crate::store::initialize(&home)? else {
+        return Ok(());
+    };
+    let mut selector = None;
+    let mut names = false;
+    let mut current = false;
+    let mut write = command_writes_state(command);
+    let mut owner = Owner::Native;
+    match command {
+        Command::Run { action } => match action {
+            Run::Create { parent_run_id, .. } => {
+                if let Some(id) = parent_run_id {
+                    owner = stores.exact(&crate::run::parse_run_id(id)?)?;
+                }
+            }
+            Run::Show {
+                run_id,
+                current: here,
+            } => {
+                selector = run_id.as_deref();
+                current = *here;
+                names = true;
+            }
+            Run::Message { run_id, .. }
+            | Run::Answer { run_id, .. }
+            | Run::Escalate { run_id, .. } => {
+                selector = Some(run_id);
+            }
+            Run::Land { run, .. }
+            | Run::Interrupt { run, .. }
+            | Run::Receipt { run, .. }
+            | Run::Dialog { run, .. }
+            | Run::Reply { run, .. } => selector = Some(run),
+            Run::Attach { run_id }
+            | Run::Cancel { run_id, .. }
+            | Run::Merge { run_id, .. }
+            | Run::Salvage { run_id, .. }
+            | Run::Discard { run_id, .. }
+            | Run::SettlementIntent { run_id, .. }
+            | Run::Reattach { run_id, .. } => selector = Some(run_id),
+            Run::Session { action } => {
+                selector = Some(match action {
+                    RunSession::Reserve { run_id, .. }
+                    | RunSession::Bind { run_id, .. }
+                    | RunSession::Update { run_id, .. }
+                    | RunSession::Fence { run_id, .. } => run_id,
+                });
+            }
+            Run::InitIsolated { .. }
+            | Run::UpgradeLock { .. }
+            | Run::List { .. }
+            | Run::Wait { .. } => (),
+        },
+        Command::Node { action } => match action {
+            Node::Ask {
+                run_id,
+                current: here,
+                ..
+            } => {
+                selector = run_id.as_deref();
+                current = *here;
+            }
+            Node::List { run_id, .. }
+            | Node::Show { run_id, .. }
+            | Node::Report { run_id, .. }
+            | Node::RoundReport { run_id, .. } => selector = Some(run_id),
+            Node::Telemetry { .. } => (), // resolves the validated request itself (including stdin)
+        },
+        Command::Event { action } => match action {
+            Event::Create { run_id, .. } | Event::Tail { run_id, .. } => selector = Some(run_id),
+        },
+        Command::Supervise(args) => {
+            if stores.exact(&crate::run::parse_run_id(&args.run_id)?)? != Owner::Native {
+                return Err(CliError::user(
+                    "foreign_run_store",
+                    "supervisor must be launched by the owning writer; use run reattach",
+                ));
+            }
+        }
+        Command::RunWorker(_) => {
+            return Err(CliError::user(
+                "foreign_run_store",
+                "partitioned worker needs its private launcher binding",
+            ))
+        }
+        // doctor repair must not sweep/repair the predecessor's event logs.
+        // Its diagnostic views read every store; repair acts only on native.
+        Command::Doctor(_) | Command::Session { .. } => (),
+        _ => {
+            write = false;
+        }
+    }
+    if let Some(arg) = selector {
+        owner = if write {
+            let id = crate::run::parse_run_id(arg).map_err(|error| {
+                error.with_expected(serde_json::json!({
+                    "selector": "full_run_id",
+                    "lookup": "taskfleet run show <name-or-prefix> --json"
+                }))
+            })?;
+            stores.exact(&id)?
+        } else {
+            stores.selector(arg, names)?.0
+        };
+    } else if current {
+        owner = stores.current()?.0;
+    }
+    if write && owner != Owner::Native {
+        if current {
+            return Err(CliError::user(
+                "run_id_required",
+                "use the full run ID for a control routed to a retained writer",
+            ));
+        }
+        return Err(stores.exec(owner));
+    }
+    if owner == Owner::Native
+        && write
+        && !stores.native_selected()
+        && !matches!(
+            command,
+            Command::Run {
+                action: Run::InitIsolated { .. } | Run::UpgradeLock { .. }
+            }
+        )
+    {
+        return Err(CliError::user(
+            "upgrade_predecessor_required",
+            "schema-5 store is not active; use the staged upgrade-lock with retained 0.29.1",
+        ));
+    }
+    crate::home::bind_run_root(stores.root(owner));
+    Ok(())
+}
+
 fn command_writes_state(command: &Command) -> bool {
     match command {
         Command::Skill { action } => matches!(
@@ -486,6 +669,7 @@ fn command_writes_state(command: &Command) -> bool {
             | crate::run::RunAction::Answer { .. }
             | crate::run::RunAction::Escalate { .. }
             | crate::run::RunAction::Reattach { .. }
+            | crate::run::RunAction::InitIsolated { .. }
             | crate::run::RunAction::UpgradeLock { .. } => true,
             crate::run::RunAction::Session {
                 action: crate::run::SessionAction::Fence { .. },
@@ -623,6 +807,7 @@ struct VersionPayload {
     supported_schemas_by_name: SupportedSchemas,
     state_schema_version: u32,
     supported_state_schemas: &'static [u32],
+    state_transition: crate::store::Transition,
 }
 
 #[derive(Debug, Serialize)]
@@ -650,6 +835,7 @@ fn cmd_version(spec: &OutputSpec, warnings: &[String]) -> Result<(), CliError> {
         },
         state_schema_version: taskfleet_core::STATE_SCHEMA_VERSION,
         supported_state_schemas: taskfleet_core::SUPPORTED_STATE_SCHEMAS,
+        state_transition: crate::store::transition(crate::store::active()),
     };
     match spec.format {
         OutputFormat::Json | OutputFormat::Jsonl => {
@@ -1097,7 +1283,7 @@ fn init_logging(command_writes_state: bool) -> LoggingInit {
 }
 
 fn log_path() -> Option<PathBuf> {
-    crate::home::root_dir()
+    crate::home::logical_root()
         .ok()
         .map(|root| root.join("logs").join(crate::home::LOG_FILE_NAME))
 }

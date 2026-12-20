@@ -9,6 +9,10 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- Linux installations can stage the upgrade from an isolated 0.29.1 home to
+  schema 5 without moving runs. Existing runs keep their original writers.
+  First installs can initialize an empty home without a predecessor executable.
+
 ### Changed
 
 ### Fixed

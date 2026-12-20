@@ -124,6 +124,8 @@ pub(crate) fn discover(paths: &RunPaths, manifest: &Manifest, nodes: &[Node]) ->
     let Some(home) = paths.root.parent().and_then(std::path::Path::parent) else {
         return Attachment::unavailable("state-home-unavailable");
     };
+    let home =
+        crate::store::active().map_or(home, |stores| stores.root(crate::store::Owner::Legacy));
     let command = format!(
         "TASKFLEET_HOME={} {} run attach {}",
         quote(&home.to_string_lossy()),

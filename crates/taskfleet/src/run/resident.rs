@@ -68,7 +68,15 @@ fn resolve_name_or(root: &Path, arg: &str, id_error: CliError) -> Result<RunId, 
         .map_err(|e| CliError::system("io_error", format!("read current directory: {e}")))?;
     let caller = crate::home::creator_session()?;
     match resolve_name(root, arg, &cwd, caller.as_ref()) {
-        Ok(rid) => Ok(rid),
+        Ok(rid) => {
+            // Resolution can wait on Git before scanning runs. Check after
+            // finding a real record: it now prevents empty-home publication,
+            // or a publication that already happened must reject this binding.
+            if crate::store::active().is_none() {
+                crate::store::check_admission_binding(root)?;
+            }
+            Ok(rid)
+        }
         Err(e) if e.code == "ambiguous_run_name" || e.code == "resident_name_other_session" => {
             Err(e)
         }
@@ -201,6 +209,15 @@ pub(crate) fn resolve_name(
     cwd: &Path,
     caller: Option<&CreatorSession>,
 ) -> Result<RunId, CliError> {
+    resolve_name_in(&[root], name, cwd, caller)
+}
+
+pub(crate) fn resolve_name_in(
+    roots: &[&Path],
+    name: &str,
+    cwd: &Path,
+    caller: Option<&CreatorSession>,
+) -> Result<RunId, CliError> {
     let repo = repository_of(cwd)?.ok_or_else(|| {
         CliError::user(
             "resident_name_needs_repository",
@@ -211,7 +228,10 @@ pub(crate) fn resolve_name(
         )
         .with_invalid_value(name)
     })?;
-    let all = live_runs_named(root, name, &repo)?;
+    let mut all = Vec::new();
+    for root in roots {
+        all.extend(live_runs_named(root, name, &repo)?);
+    }
     let (mut own, others): (Vec<NamedRun>, Vec<NamedRun>) =
         all.into_iter().partition(|r| r.creator.as_ref() == caller);
     let scope = scope_label(caller);
@@ -350,9 +370,7 @@ impl ResidentLock {
 /// Marker whose existence tells the bundled Pi adapter of `attempt` to shut
 /// Pi down at its next settled boundary (the attempt reported its round).
 pub(crate) fn round_marker_path(state_root: &Path, run_id: &str, attempt: u32) -> PathBuf {
-    state_root
-        .join(".creating")
-        .join(format!("round-{run_id}-{attempt}.reported"))
+    taskfleet_core::staging_dir(state_root).join(format!("round-{run_id}-{attempt}.reported"))
 }
 
 /// Resident round state as the read surfaces name it.

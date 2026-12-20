@@ -113,8 +113,8 @@ resident worker between rounds (`run create --resident`): any message resumes
 it, Pi or Claude. When the round structure itself is the plan (prototype rounds,
 analysis then fix, a reviewer checking a fix), use one; `/worktree-spinoff`
 describes when and how under "Named support workers". The user never messages
-it directly; you land each round (`run land <name>`) and relay. When a round has
-gone wrong while it runs, `run interrupt <name>` stops it and keeps the worker
+it directly; you land each round (`run land <run-id>`) and relay. When a round has
+gone wrong while it runs, `run interrupt <run-id>` stops it and keeps the worker
 for the next message. `node.awaiting_input` is a prompt waiting at the worker
 itself; `node.input_resolved` only clears it and is neither delivery nor
 approval.

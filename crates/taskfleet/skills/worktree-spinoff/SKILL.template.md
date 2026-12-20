@@ -170,13 +170,15 @@ protocol to the worker's prompt (commit, `taskfleet node round-report <run-id>
 
 The person never messages a worker directly. They talk to you, and you relay.
 `taskfleet run wait <name>` settles as soon as the round is reported
-(`round_reported: true`, the summary in `resident.last_round`). Then:
+(`round_reported: true`, the summary in `resident.last_round`). Use the full
+run ID from the create reply or `taskfleet run show <name> --json` for
+commands that change the run. Then:
 
-1. Land the round with `taskfleet run land <name> --output json`, so every
+1. Land the round with `taskfleet run land <run-id> --output json`, so every
    round's work reaches the source branch when the round ends. A
    `land_conflict` lands nothing and changes nothing; the next message hands
    the conflict to the worker.
-2. Relay the next instruction with `taskfleet run message <name> --body-file
+2. Relay the next instruction with `taskfleet run message <run-id> --body-file
    <file>`: the user's decision, the fix to verify, the follow-up question,
    and what changed since its last round. Taskfleet first rebases the
    worker's branch onto the source tip, so decisions and other landings are
@@ -190,7 +192,7 @@ answered the question the worker is working around, the worker is visibly
 heading down a path you already know is rejected, or the round would take far
 longer than its result is worth. Do not interrupt a round just because it is
 slow; long rounds are normal, and the round report is a better result than a
-half-finished tree. `taskfleet run interrupt <name> --output json` records the
+half-finished tree. `taskfleet run interrupt <run-id> --output json` records the
 round as interrupted, stops the worker's process (Claude and Pi alike) and
 waits for it to exit; the worktree, branch, uncommitted changes and native
 session stay. `run wait <name>` then reports `round_interrupted: true`, and
@@ -204,8 +206,8 @@ already ended its round on its own; read its report instead.
 Stop it when the line of work is done, when the next step needs another
 profile, when its context is near full (ask it for a final `result.md`, then
 continue with a fresh worker), or when it would otherwise idle for days.
-Stopping is `taskfleet run merge <name>`, which lands the last round and ends
-the run, or `taskfleet run cancel <name>` with nothing left to land. A worker
+Stopping is `taskfleet run merge <run-id>`, which lands the last round and ends
+the run, or `taskfleet run cancel <run-id>` with nothing left to land. A worker
 idle past its expiry (default 24 h, `--idle-expiry`) with everything landed
 goes dormant: its worktree is removed and the next message recreates it and
 resumes. With unlanded work it is preserved and raises attention; land it,
@@ -214,7 +216,7 @@ message it, or finish it.
 A name belongs to the repository and to your conversation: Taskfleet scopes it
 by the creator session it records at `run create` (`TASKFLEET_CREATOR_SESSION`),
 so another conversation in the same repository may have its own `reviewer`,
-and your `run message reviewer` reaches yours. If another session holds a name
+and your `run show reviewer` resolves yours. If another session holds a name
 and you have none, the name is refused with `resident_name_other_session` and
 the other run ids; leave that run alone and pick your own name. List your own
 workers with `taskfleet run list --repo . --creator-session current --output

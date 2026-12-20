@@ -207,7 +207,44 @@ impl RunPaths {
 /// handed a `..` or absolute component — closing the same traversal vector the
 /// per-run [`RunPaths`] helpers close for node ids.
 pub fn run_dir(root: &Path, run_id: &RunId) -> PathBuf {
-    root.join("runs").join(run_id.as_str())
+    runs_dir(root).join(run_id.as_str())
+}
+
+/// The private schema-4 store is deliberately not an old-style home, even
+/// when a predecessor is started with its path as `TASKFLEET_HOME`.
+pub const FORMAT_FOUR: &str = "formats/4";
+/// Schema-5 physical store relative to the logical home.
+pub const FORMAT_FIVE: &str = "formats/5";
+
+/// Whether a path names an isolated physical run store, not its logical home.
+pub fn format_root(root: &Path) -> bool {
+    root.ends_with(FORMAT_FOUR) || root.ends_with(FORMAT_FIVE)
+}
+
+/// Published or staging run collection, according to its physical root.
+pub fn runs_dir(root: &Path) -> PathBuf {
+    root.join(if isolated_layout(root) {
+        "records"
+    } else {
+        "runs"
+    })
+}
+
+fn isolated_layout(root: &Path) -> bool {
+    format_root(root) || (root.ends_with(".stage") && root.parent().is_some_and(format_root))
+}
+
+pub(crate) fn staging_basename(root: &Path) -> &'static str {
+    if isolated_layout(root) {
+        ".stage"
+    } else {
+        ".creating"
+    }
+}
+
+/// Unpublished runs and attempt-bound control files for this physical root.
+pub fn staging_dir(root: &Path) -> PathBuf {
+    root.join(staging_basename(root))
 }
 
 #[cfg(test)]

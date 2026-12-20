@@ -496,10 +496,15 @@ fn is_supervisor_process(pid: libc::pid_t) -> bool {
 /// `<home>/runs/*/supervisor.pid`.
 fn scan_supervisor_pids(home: &Path) -> Vec<libc::pid_t> {
     let mut pids = Vec::new();
-    let Ok(entries) = std::fs::read_dir(home.join("runs")) else {
-        return pids;
-    };
-    for entry in entries.flatten() {
+    let stores = [
+        home.join("runs"),
+        home.join("formats/4/records"),
+        home.join("formats/5/records"),
+    ];
+    let entries = stores
+        .into_iter()
+        .filter_map(|dir| std::fs::read_dir(dir).ok());
+    for entry in entries.flatten().flatten() {
         let pid_file = entry.path().join("supervisor.pid");
         if let Some(pid) = read_first_token_pid(&pid_file) {
             if pid > 0 && !pids.contains(&pid) {
