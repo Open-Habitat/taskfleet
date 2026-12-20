@@ -2,7 +2,7 @@
 created: 2026-12-20
 updated: 2026-12-20
 type: feature
-status: untriaged
+status: testing
 priority: normal
 provenance: agent
 source_ref: taskfleet:01ma90nrmyaygnec0k9wfex4sz/adr-0007:pi
