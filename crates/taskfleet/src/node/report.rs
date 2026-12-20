@@ -110,9 +110,7 @@ pub fn run(args: Args<'_>) -> Result<(), CliError> {
     let structured_guard = if manifest.transport.is_terminal() {
         None
     } else {
-        if manifest.kind == taskfleet_core::Kind::Conversation {
-            crate::run::require_terminal_transport(&manifest)?;
-        }
+        crate::run::structured_owner::require_worker(&paths, &manifest, &node_id)?;
         let operation = crate::run::resident::ResidentLock::acquire(
             &paths,
             std::time::Duration::from_secs(30),

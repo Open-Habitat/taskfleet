@@ -155,7 +155,29 @@ fn authorize(
     ))
 }
 
+/// Reject dormant and fixture records before taking a production operation lease.
+pub(crate) fn require_worker(
+    paths: &RunPaths,
+    manifest: &Manifest,
+    node: &NodeId,
+) -> Result<(), CliError> {
+    if manifest.kind != taskfleet_core::Kind::Conversation
+        && taskfleet_core::read_node_opt(paths, node)
+            .map_err(from_core)?
+            .and_then(|n| n.structured_attempt)
+            .is_some_and(|a| pi::released(&a.candidate))
+    {
+        return Ok(());
+    }
+    super::super::require_terminal_transport(manifest)
+}
+
 pub(crate) fn worker_active(paths: &RunPaths, node: &NodeId) -> Result<(), CliError> {
+    require_worker(
+        paths,
+        &taskfleet_core::read_manifest(paths).map_err(from_core)?,
+        node,
+    )?;
     authorize(
         paths,
         &read_state(paths, published_root(paths)?, false)?,

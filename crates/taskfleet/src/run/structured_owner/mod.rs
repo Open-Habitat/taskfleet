@@ -1,6 +1,6 @@
-//! Internal, fixture-only structured path. A published attempt is never handed
-//! to the terminal watchdog. The run supervisor requests one unit and observes
-//! it; only the separately managed owner can touch the harness pipes.
+//! Attempt ownership for opt-in Pi workers and disposable protocol fixtures.
+//! A published structured attempt never reaches the terminal watchdog. The run
+//! supervisor settles work; only the separate owner touches the harness pipes.
 
 mod claude;
 mod codex;
@@ -16,8 +16,8 @@ pub(crate) fn manager_ready() -> Result<(), CliError> {
     manager::preflight()
 }
 pub(crate) use worker::{
-    emit_create, preflight_worker, prepare_worker, verify_worker_checkout, worker_active,
-    worker_authority, worker_cancel, worker_interruptible,
+    emit_create, preflight_worker, prepare_worker, require_worker, verify_worker_checkout,
+    worker_active, worker_authority, worker_cancel, worker_interruptible,
 };
 
 use std::fs::File;

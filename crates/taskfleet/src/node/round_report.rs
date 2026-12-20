@@ -105,16 +105,15 @@ pub fn run(args: Args<'_>) -> Result<(), CliError> {
     let root = crate::home::root_dir()?;
     let paths = run_paths_from_cli_arg(&root, &args.run_id)?;
     #[cfg(target_os = "linux")]
-    let _operation = if read_manifest_opt(&paths)
-        .map_err(from_core)?
-        .is_some_and(|m| !m.transport.is_terminal())
-    {
-        Some(crate::run::resident::ResidentLock::acquire(
-            &paths,
-            std::time::Duration::from_secs(30),
-        )?)
-    } else {
-        None
+    let _operation = match read_manifest_opt(&paths).map_err(from_core)? {
+        Some(m) if !m.transport.is_terminal() => {
+            crate::run::structured_owner::require_worker(&paths, &m, &node_id)?;
+            Some(crate::run::resident::ResidentLock::acquire(
+                &paths,
+                std::time::Duration::from_secs(30),
+            )?)
+        }
+        _ => None,
     };
     let guard = RunLock::acquire_existing(&paths.lock()).map_err(from_core)?;
     let manifest = read_manifest_opt(&paths)

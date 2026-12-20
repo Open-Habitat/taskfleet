@@ -549,6 +549,10 @@ fn execute_with(args: &Args<'_>, on_conflict: OnRebaseConflict) -> Result<MergeO
     // provenance) or self-merge a legacy human-reviewed `code` run.
     crate::run::reject_legacy_kind(manifest.kind, &run_id)?;
     let structured = cfg!(target_os = "linux") && !manifest.transport.is_terminal();
+    #[cfg(target_os = "linux")]
+    if structured {
+        super::structured_owner::require_worker(&paths, &manifest, &node_id)?;
+    }
     let _operation = if structured || (manifest.resident.is_some() && !args.dry_run) {
         Some(crate::run::resident::ResidentLock::acquire(
             &paths,
