@@ -9,13 +9,19 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
-- Manual Pi conversations can load explicitly pinned approval and process extensions and surface their permission questions without enabling extension discovery or MCP.
-- Profile previews identify which harness, native directory and Unix user a sign-in check covered, so Settings can avoid offering the wrong sign-in flow.
-
 ### Changed
 
 ### Fixed
 <!-- oss-changelog:unreleased-end -->
+
+## [0.32.0] - 2026-12-21
+
+### Added
+
+- Manual Pi conversations can load explicitly pinned approval and process extensions and surface their permission questions without enabling extension discovery or MCP.
+- Profile previews identify which harness, native directory and Unix user a sign-in check covered, so Settings can avoid offering the wrong sign-in flow.
+- Manual Pi conversations can load a consumer's reviewed approval and process extensions (`conversation-pi-consumer-extensions`).
+- Profile capabilities attest the probed harness and native store (`capabilities-attest-native-store`).
 
 ## [0.31.0] - 2026-12-21
 

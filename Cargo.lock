@@ -1035,7 +1035,7 @@ dependencies = [
 
 [[package]]
 name = "taskfleet"
-version = "0.31.0"
+version = "0.32.0"
 dependencies = [
  "assert_cmd",
  "clap",
@@ -1067,7 +1067,7 @@ dependencies = [
 
 [[package]]
 name = "taskfleet-core"
-version = "0.31.0"
+version = "0.32.0"
 dependencies = [
  "fs4",
  "insta",
