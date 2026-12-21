@@ -2,7 +2,7 @@
 created: 2026-12-21
 updated: 2026-12-21
 type: feature
-status: open
+status: testing
 priority: normal
 preparation: ready
 lane: conversation-consumers
