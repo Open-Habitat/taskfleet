@@ -298,6 +298,7 @@ def main():
         assert json.loads(stop(keys[winner]).stdout)["data"] == stop_receipt
         events = (record / "events.jsonl").read_text()
         assert "/literal-person-input" not in events and "node.report" not in events and "merge.started" not in events
+        assert "oh-permission:" not in events and "Synthetic permission" not in events
         assert not any(key in events for key in (*keys, "manual-end"))
         assert events.count('"change":"stop_requested"') == events.count('"change":"end_requested"') == 1
         assert call("git", "show-ref").stdout == refs and call("git", "worktree", "list", "--porcelain").stdout == worktrees
