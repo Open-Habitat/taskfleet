@@ -174,25 +174,50 @@ def main():
         denied = reply(active, d["id"], "withdrawn-grant", b"true", False)
         assert denied.returncode and json.loads(denied.stderr)["error"]["code"] == "conversation_policy_denied"
         # Preview cannot commit Stop. Revocation does not disable real Stop.
-        preview_stop = call(binary, "run", "interrupt", rid, "--target", target(active), "--dry-run", "--json", check=False)
+        preview_stop = call(binary, "run", "interrupt", rid, "--target", target(active),
+                            "--idempotency-key", "preview-stop", "--dry-run", "--json", check=False)
         assert preview_stop.returncode and dialog()["id"] == d["id"]
-        def stop(_):
-            return call(binary, "run", "interrupt", rid, "--target", target(active), "--json", check=False)
+
+        def stop(key):
+            return call(binary, "run", "interrupt", rid, "--target", target(active),
+                        "--idempotency-key", key, "--json", check=False)
+
+        keys = ("stop-a", "stop-b")
         with ThreadPoolExecutor(2) as pool:
-            stopped = list(pool.map(stop, (1, 2)))
+            stopped = list(pool.map(stop, keys))
         assert sorted(r.returncode for r in stopped) == [0, 1]
+        winner = next(i for i, out in enumerate(stopped) if out.returncode == 0)
+        stop_receipt = json.loads(stopped[winner].stdout)["data"]
+        assert stop_receipt["phase"] == "stopping" and stop_receipt["receipt_seq"] > 0
         idle = wait(lambda: phase("idle"), "native stop drained")
         assert idle["last_outcome"] == "interrupted", idle
+        assert json.loads(stop(keys[winner]).stdout)["data"] == stop_receipt
+        for command, view in [("interrupt", idle), ("cancel", active)]:
+            conflict = call(binary, "run", command, rid, "--target", target(view),
+                            "--idempotency-key", keys[winner], "--json", check=False)
+            assert conflict.returncode and json.loads(conflict.stderr)["error"]["code"] == "delivery_key_conflict"
+        conflict = send(idle, keys[winner], False)
+        assert conflict.returncode and json.loads(conflict.stderr)["error"]["code"] == "delivery_key_conflict"
         assert send(idle, "revoked", False).returncode
         after = cli("run", "conversation", rid)
         assert after["session_id"] == before["session_id"] and len(after["entries"]) > len(before["entries"])
         assert [row["id"] for row in after["entries"][:len(before["entries"])]] == [row["id"] for row in before["entries"]]
         assert call(binary, "run", "merge", rid, "--json", check=False).returncode
-        cli("run", "cancel", rid, "--target", target(idle))
+        cross_action = call(binary, "run", "cancel", rid, "--target", target(idle),
+                            "--idempotency-key", "next", "--json", check=False)
+        assert cross_action.returncode and json.loads(cross_action.stderr)["error"]["code"] == "delivery_key_conflict"
+        end = ("run", "cancel", rid, "--target", target(idle), "--idempotency-key", "manual-end")
+        with ThreadPoolExecutor(2) as pool:
+            end_receipt, other = pool.map(lambda _: cli(*end), range(2))
+        assert end_receipt == other
+        assert end_receipt["phase"] == "ending" and end_receipt["receipt_seq"] > stop_receipt["receipt_seq"]
         wait(lambda: show()["status"] == "cancelled", "end with verified containment")
-        assert attempt()["contained"]
+        assert attempt()["contained"] and cli(*end) == end_receipt
+        assert json.loads(stop(keys[winner]).stdout)["data"] == stop_receipt
         events = (record / "events.jsonl").read_text()
         assert "/literal-person-input" not in events and "node.report" not in events and "merge.started" not in events
+        assert not any(key in events for key in (*keys, "manual-end"))
+        assert events.count('"change":"stop_requested"') == events.count('"change":"end_requested"') == 1
         assert call("git", "show-ref").stdout == refs and call("git", "worktree", "list", "--porcelain").stdout == worktrees
         assert canary.read_text() == "retain me\n"
         source = record / "pi-rpc-session.jsonl"
@@ -206,8 +231,9 @@ def main():
         wait(lambda: not (record / "supervisor.pid").exists(), "ended supervisor exited")
         call(binary, "run", "upgrade-lock", "--wait-secs", "2", "--command-timeout-secs", "2", "--json", "--", "/usr/bin/true")
         print(json.dumps({"native_session_count": 1, "supervisor_restart": True, "parked_resume": True,
-                          "raced_send_reply_stop": True, "revocation": True, "ended_without_git": True,
-                          "profile_sign_in": preview["native_sign_in"], "loopback_model_requests": server.requests}))
+                          "raced_send_reply_stop": True, "keyed_stop_end": True, "revocation": True,
+                          "ended_without_git": True, "profile_sign_in": preview["native_sign_in"],
+                          "loopback_model_requests": server.requests}))
     finally:
         if reader is not None and reader.poll() is None:
             reader.kill()
@@ -215,7 +241,8 @@ def main():
         if rid:
             current = show().get("capabilities", {})
             if current.get("state", {}).get("phase") not in ("ending", "ended"):
-                call(binary, "run", "cancel", rid, "--target", target(current), "--json", check=False)
+                call(binary, "run", "cancel", rid, "--target", target(current),
+                     "--idempotency-key", "cleanup-end", "--json", check=False)
             if show()["status"] != "cancelled":
                 wait(lambda: show()["status"] == "cancelled", "smoke cleanup")
         server.shutdown()

@@ -9,6 +9,8 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- Retry a conversation's Stop or End with the same operation key and target to recover its original receipt without stopping a newer turn.
+
 ### Changed
 
 ### Fixed

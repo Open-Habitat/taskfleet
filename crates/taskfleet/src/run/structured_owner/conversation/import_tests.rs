@@ -40,6 +40,63 @@ fn prepared(workspace: &BorrowedWorkspace) -> (AgentSelection, AttemptCandidate)
 }
 
 #[test]
+fn keyed_end_recovers_receipt_after_projection_loss_and_containment() {
+    let (_home, root, workspace) = fixture();
+    let (paths, _) = materialize(&root, "chat", "create", "chat", None, &workspace, || {
+        Ok(prepared(&workspace))
+    })
+    .unwrap();
+    let target = locked_inner(&paths, true, |_, _, s| revision(&s)).unwrap();
+    let old_manifest = std::fs::read(paths.manifest()).unwrap();
+    let err = control(&paths, target.clone(), Some(" "), true).unwrap_err();
+    assert_eq!(err.code, "invalid_delivery_key");
+    let receipt = control(&paths, target.clone(), Some("end-key"), true).unwrap();
+    // Simulate the cut with the request durable, before its manifest write.
+    std::fs::write(paths.manifest(), old_manifest).unwrap();
+    assert_eq!(
+        control(&paths, target.clone(), Some("end-key"), true).unwrap(),
+        receipt
+    );
+    supervise(&paths, || false, Some(1)).unwrap();
+    assert_eq!(
+        taskfleet_core::read_manifest(&paths).unwrap().status,
+        taskfleet_core::Status::Cancelled
+    );
+    assert_eq!(
+        control(&paths, target.clone(), Some("end-key"), true).unwrap(),
+        receipt
+    );
+    assert_eq!(
+        control(&paths, target, Some("end-key"), false)
+            .unwrap_err()
+            .code,
+        "delivery_key_conflict"
+    );
+    let ended = locked_inner(&paths, true, |_, _, s| revision(&s)).unwrap();
+    assert_eq!(
+        control(&paths, ended.clone(), Some("end-key"), true)
+            .unwrap_err()
+            .code,
+        "delivery_key_conflict"
+    );
+    assert_eq!(
+        control(&paths, ended, Some("other-key"), true)
+            .unwrap_err()
+            .code,
+        "conversation_already_ending"
+    );
+    let events = taskfleet_core::read_all_events(&paths.events()).unwrap();
+    let [accepted]: [&taskfleet_core::Event; 1] = events
+        .iter()
+        .filter(|e| e.kind == taskfleet_core::conversation::EVENT && e.idempotency_key.is_some())
+        .collect::<Vec<_>>()
+        .try_into()
+        .expect("only the original End created a receipt");
+    assert_eq!(receipt["receipt_seq"], accepted.seq);
+    assert_ne!(accepted.idempotency_key.as_deref(), Some("end-key"));
+}
+
+#[test]
 fn acp_cutover_requires_current_boot_and_process_births() {
     let birth = manager::birth(std::process::id()).unwrap();
     let mut claim = taskfleet_core::structured::AttemptClaim {

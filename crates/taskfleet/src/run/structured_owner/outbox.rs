@@ -199,11 +199,15 @@ fn request(
     }
     Ok(Request {
         id: Uuid::new_v4(),
-        key: mac(secret, &("key-v1", &epoch.run_id, &epoch.node_id, caller))?,
+        key: key_tag(secret, epoch, caller)?,
         digest: body_digest(secret, target, body)?,
         target,
         bytes: body.len(),
     })
+}
+
+fn key_tag(secret: &[u8], epoch: &AttemptEpoch, caller: (&str, &str)) -> Result<String, CliError> {
+    mac(secret, &("key-v1", &epoch.run_id, &epoch.node_id, caller))
 }
 
 fn body_digest(secret: &[u8], target: Target, body: &[u8]) -> Result<String, CliError> {
@@ -293,6 +297,33 @@ pub(super) fn queue(
     queue_checked(paths, w, state, key, target, bytes, None)
 }
 
+fn validate_key(key: &str) -> Result<(), CliError> {
+    if key.trim().is_empty() || key.len() > MAX_KEY || key.chars().any(char::is_control) {
+        return Err(CliError::user(
+            "invalid_delivery_key",
+            "key must be nonblank, at most 256 bytes, without control characters",
+        ));
+    }
+    Ok(())
+}
+
+pub(super) fn client_key(
+    paths: &RunPaths,
+    epoch: &AttemptEpoch,
+    key: &str,
+) -> Result<String, CliError> {
+    validate_key(key)?;
+    let secret = read_key(&dir(paths, false, false)?)?;
+    key_tag(&secret, epoch, ("client", key))
+}
+
+pub(super) fn key_conflict() -> CliError {
+    CliError::user(
+        "delivery_key_conflict",
+        "key already identifies a different operation on this run",
+    )
+}
+
 pub(super) fn queue_checked(
     paths: &RunPaths,
     w: &LockedRun<'_>,
@@ -303,12 +334,7 @@ pub(super) fn queue_checked(
     expected: Option<&taskfleet_core::conversation::Target>,
 ) -> Result<Uuid, CliError> {
     let a = state.attempt()?;
-    if key.trim().is_empty() || key.len() > MAX_KEY || key.chars().any(char::is_control) {
-        return Err(CliError::user(
-            "invalid_delivery_key",
-            "key must be nonblank, at most 256 bytes, without control characters",
-        ));
-    }
+    validate_key(key)?;
     let fd = dir(paths, false, false)?;
     let secret = read_key(&fd)?;
     let padded = target
@@ -318,6 +344,9 @@ pub(super) fn queue_checked(
         .transpose()?;
     let stored = padded.as_deref().unwrap_or(bytes);
     let r = request(&secret, &a.epoch, ("client", key), target, stored)?;
+    if state.chat().is_some() && super::conversation::prior_control(paths, w, &r.key)?.is_some() {
+        return Err(key_conflict());
+    }
     // Logical retry lookup precedes routing and the live/expiry gate. Old
     // unpadded replies still match exactly; neither representation can resend.
     if let Some(prior) = state.ledger.lookup(&r.key) {

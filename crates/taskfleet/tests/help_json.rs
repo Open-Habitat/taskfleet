@@ -167,6 +167,17 @@ fn leaf_verb_help_json() {
 }
 
 #[test]
+fn conversation_control_keys_require_a_target() {
+    for verb in ["interrupt", "cancel"] {
+        bin()
+            .args(["run", verb, "example", "--idempotency-key", "key", "--json"])
+            .assert()
+            .code(1)
+            .stderr(predicate::str::contains("--target"));
+    }
+}
+
+#[test]
 fn cancel_help_distinguishes_nodes_from_fan_out_child_runs() {
     let stdout = help_stdout(&["run", "cancel", "--help", "--json"]);
     let v: Value = serde_json::from_str(stdout.trim()).expect("json");

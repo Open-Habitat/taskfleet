@@ -702,44 +702,103 @@ pub(crate) fn resume(
     )
 }
 
+pub(super) fn prior_control(
+    paths: &RunPaths,
+    w: &LockedRun<'_>,
+    key: &str,
+) -> Result<Option<taskfleet_core::PriorEvent>, CliError> {
+    taskfleet_core::find_prior_with_key(w, paths, taskfleet_core::conversation::EVENT, key)
+        .map_err(from_core)
+}
+
+// The event that fences dispatch is also the receipt. No second write can
+// strand a committed Stop or End without its key after a lost response.
+fn control(
+    paths: &RunPaths,
+    expected: Revision,
+    key: Option<&str>,
+    end: bool,
+) -> Result<serde_json::Value, CliError> {
+    let (change, phase) = if end {
+        (Change::EndRequested, "ending")
+    } else {
+        (Change::StopRequested, "stopping")
+    };
+    locked_inner(paths, true, |paths, w, s| {
+        let c = s.chat().ok_or_else(|| denied("not a conversation"))?;
+        let hashed = key
+            .map(|key| outbox::client_key(paths, &s.attempt()?.epoch, key))
+            .transpose()?;
+        let request = Transition {
+            target: expected,
+            change,
+        };
+        let data = json!(&request);
+        let receipt = |seq| json!({"run_id":paths.run_id,"phase":phase,"receipt_seq":seq});
+        if let Some(key) = &hashed {
+            if let Some(prior) = prior_control(paths, w, key)? {
+                if prior.seq > s.manifest.applied_seq
+                    || prior.node_id.as_deref() != Some(node_id().as_str())
+                    || prior.data != data
+                {
+                    return Err(outbox::key_conflict());
+                }
+                outbox::sync_journal(paths)?;
+                return Ok(receipt(prior.seq));
+            }
+            if s.ledger.lookup(key).is_some() {
+                return Err(outbox::key_conflict());
+            }
+        }
+        compare(&s, &request.target)?;
+        if end && matches!(c.phase, Phase::Ended | Phase::Ending) {
+            if hashed.is_some() {
+                return Err(CliError::user(
+                    "conversation_already_ending",
+                    "retry End with its original key and target to recover the receipt",
+                ));
+            }
+            let phase = if c.phase == Phase::Ended {
+                "ended"
+            } else {
+                "ending"
+            };
+            return Ok(json!({"run_id":paths.run_id,"phase":phase}));
+        }
+        if !end && (s.fenced() || !matches!(c.phase, Phase::Busy { .. })) {
+            return Err(CliError::user(
+                "conversation_not_busy",
+                "no live turn matches this target",
+            ));
+        }
+        let seq = taskfleet_core::append_and_apply_unlocked(
+            w,
+            paths,
+            taskfleet_core::conversation::EVENT,
+            Some(&node_id()),
+            hashed.as_deref(),
+            data,
+        )
+        .map_err(from_core)?;
+        Ok(if hashed.is_some() {
+            receipt(seq)
+        } else {
+            json!({"run_id":paths.run_id,"phase":phase})
+        })
+    })
+}
+
 pub(crate) fn stop(
     run: &str,
-    target: Option<&str>,
+    target: &str,
+    key: Option<&str>,
     end: bool,
     spec: &OutputSpec,
     warnings: &[String],
 ) -> Result<(), CliError> {
     let paths = exact(run)?;
-    let expected = parse_target(target.ok_or_else(|| {
-        CliError::user(
-            "conversation_target_required",
-            "pass --target from run show",
-        )
-    })?)?;
-    let phase = locked_inner(&paths, true, |paths, w, s| {
-        compare(&s, &expected)?;
-        let c = s.chat().ok_or_else(|| denied("not a conversation"))?;
-        if end {
-            match c.phase {
-                Phase::Ended => Ok("ended"),
-                Phase::Ending => Ok("ending"),
-                _ => {
-                    state_change(paths, w, &s, Change::EndRequested)?;
-                    Ok("ending")
-                }
-            }
-        } else if matches!(c.phase, Phase::Busy { .. }) && !s.fenced() {
-            state_change(paths, w, &s, Change::StopRequested)?;
-            Ok("stopping")
-        } else {
-            Err(CliError::user(
-                "conversation_not_busy",
-                "no live turn matches this target",
-            ))
-        }
-    })?;
     emit(
-        &json!({"run_id":paths.run_id,"phase":phase}),
+        &control(&paths, parse_target(target)?, key, end)?,
         spec,
         warnings,
     )

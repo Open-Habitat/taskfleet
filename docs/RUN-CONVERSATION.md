@@ -155,13 +155,23 @@ a settled instruction. A lost acknowledgement blocks new work.
 Read an open decision with `run dialog`, then `run reply` with its exact
 `target`, a stable key, `--origin person`, and one typed JSON answer on stdin
 (or a private `--body-file`). A winning reply closes that decision; it does
-not grant future consent. Stop is `run interrupt --target` against a busy turn;
-it fences subsequent grant claims before asking the current child to abort.
-A reply claimed before Stop won the run lock may still reach the child;
-Stop does not roll back that I/O. End is `run cancel --target`;
-it is not a worker report or a Git operation. On `conversation_target_stale`,
-refresh the view; never reuse an old Stop decision against a different turn.
-Policy withdrawal blocks new
+not grant future consent. Stop is `run interrupt --target … --idempotency-key K`
+against a busy turn. It fences subsequent grant claims before asking the
+current child to abort. A reply claimed before Stop won the run lock may still
+reach the child; Stop does not roll back that I/O. End is
+`run cancel --target … --idempotency-key K`; it is not a worker report or a Git
+operation, and it can close a conversation that failed before readiness.
+
+Retry an ambiguous Stop or End with the **original command, key and target**.
+The keyed response's `receipt_seq` identifies the recorded request; the
+original `stopping` or `ending` phase is returned even after the turn drains
+or the run is cancelled. This is acceptance, not completion: use `run show`
+to track settlement. Keys are scoped to the run and cannot be reused for a
+changed target or another action (including send and reply). A new End key
+cannot claim a receipt for an End already in progress or completed. Legacy
+unkeyed controls still work but cannot recover a receipt. On
+`conversation_target_stale`, refresh the view; never replay an old Stop
+decision against a different turn. Policy withdrawal blocks new
 prompts, resume and grants while leaving Stop, End, and typed confirmation
 refusal available. `run resume-conversation --target` reopens a parked run on
 the exact native history after containment, without sending any prompt.

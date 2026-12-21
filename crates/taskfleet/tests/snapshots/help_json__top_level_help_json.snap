@@ -3819,6 +3819,37 @@ expression: value
                 }
               },
               {
+                "name": "idempotency_key",
+                "long": "idempotency-key",
+                "long_aliases": [],
+                "short_aliases": [],
+                "help": "Conversation only: stable End key; retry with the same target to recover the receipt",
+                "value_names": [
+                  "IDEMPOTENCY_KEY"
+                ],
+                "takes_value": true,
+                "multiple": false,
+                "required": false,
+                "is_global": false,
+                "hidden": false,
+                "deprecated": false,
+                "defaults": [],
+                "accepted_values": [],
+                "accepts_file_paths": false,
+                "conflicts_with": [],
+                "requires": [
+                  "target"
+                ],
+                "required_unless_present": [],
+                "arity": {
+                  "min": 1,
+                  "max": 1,
+                  "repeated": false,
+                  "multi_value": false,
+                  "require_equals": false
+                }
+              },
+              {
                 "name": "json",
                 "long": "json",
                 "long_aliases": [],
@@ -6085,6 +6116,37 @@ expression: value
                 "arity": {
                   "min": 0,
                   "max": 0,
+                  "repeated": false,
+                  "multi_value": false,
+                  "require_equals": false
+                }
+              },
+              {
+                "name": "idempotency_key",
+                "long": "idempotency-key",
+                "long_aliases": [],
+                "short_aliases": [],
+                "help": "Conversation only: stable Stop key; retry with the same target to recover the receipt",
+                "value_names": [
+                  "IDEMPOTENCY_KEY"
+                ],
+                "takes_value": true,
+                "multiple": false,
+                "required": false,
+                "is_global": false,
+                "hidden": false,
+                "deprecated": false,
+                "defaults": [],
+                "accepted_values": [],
+                "accepts_file_paths": false,
+                "conflicts_with": [],
+                "requires": [
+                  "target"
+                ],
+                "required_unless_present": [],
+                "arity": {
+                  "min": 1,
+                  "max": 1,
                   "repeated": false,
                   "multi_value": false,
                   "require_equals": false

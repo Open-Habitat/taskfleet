@@ -570,6 +570,9 @@ pub enum RunAction {
         /// Conversation only: complete active target object from run show.
         #[arg(long, conflicts_with = "dry_run")]
         target: Option<String>,
+        /// Conversation only: stable Stop key; retry with the same target to recover the receipt.
+        #[arg(long, requires = "target")]
+        idempotency_key: Option<String>,
     },
     /// Manage a caller-owned native Pi session association (not writer authority).
     Session {
@@ -604,6 +607,9 @@ pub enum RunAction {
         /// Conversation only: complete target object from run show, to End the conversation.
         #[arg(long, conflicts_with_all = ["node", "reason", "note", "settlement_key"])]
         target: Option<String>,
+        /// Conversation only: stable End key; retry with the same target to recover the receipt.
+        #[arg(long, requires = "target")]
+        idempotency_key: Option<String>,
     },
     /// Merge a worktree run's branch back to its source, then submit the
     /// terminal `node.report` so the supervisor winds the run down and
@@ -1245,18 +1251,22 @@ pub fn dispatch(action: RunAction, spec: &OutputSpec, warnings: &[String]) -> Re
             wait_exit,
             dry_run,
             target,
+            idempotency_key: key,
         } => {
-            if target.is_some() {
+            if let Some(target) = target {
                 #[cfg(target_os = "linux")]
                 if node == "n-0001" {
                     return structured_owner::conversation::stop(
                         &run,
-                        target.as_deref(),
+                        &target,
+                        key.as_deref(),
                         false,
                         spec,
                         warnings,
                     );
                 }
+                #[cfg(not(target_os = "linux"))]
+                let _ = (target, key);
                 return Err(CliError::user(
                     "invalid_conversation_target",
                     "conversation interrupt requires Linux and the single conversation node",
@@ -1278,21 +1288,26 @@ pub fn dispatch(action: RunAction, spec: &OutputSpec, warnings: &[String]) -> Re
             note,
             settlement_key,
             target,
+            idempotency_key: key,
         } => {
-            if target.is_some() {
+            if let Some(target) = target {
                 #[cfg(target_os = "linux")]
                 return structured_owner::conversation::stop(
                     &run_id,
-                    target.as_deref(),
+                    &target,
+                    key.as_deref(),
                     true,
                     spec,
                     warnings,
                 );
                 #[cfg(not(target_os = "linux"))]
-                return Err(CliError::user(
-                    "invalid_conversation_target",
-                    "conversation end requires Linux",
-                ));
+                {
+                    let _ = (target, key);
+                    return Err(CliError::user(
+                        "invalid_conversation_target",
+                        "conversation end requires Linux",
+                    ));
+                }
             }
             cancel::run(
                 &resident::canonical_run_arg(run_id)?,
