@@ -40,13 +40,8 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Enable opt-in terminal-free Pi runs and resident rounds (`structured-pi-release`).
 - Expose structured decisions, receipts and conversation references (`structured-controls`).
 - Fence borrowed workspaces and conversational sessions in format 5 (`conversation-state`).
-- Fence structured worker attempts in durable run state (`structured-attempt-state`).
-- Isolate incompatible run stores under one Taskfleet home (`state-format-stores`).
 - Keep worker pipes alive across run supervisor restarts (`structured-attempt-owner`).
 - Make structured commands recoverable without blind replay (`structured-delivery`).
-- Qualify isolated schema 5 before enabling structured workers (`state-format-five`).
-- Qualify the isolated schema-4 transition for installers (`state-format-admission`).
-- Route commands and keyed retries to the original run store (`state-format-routing`).
 - Run one pinned Codex app-server per attempt (`structured-codex`).
 
 ### Fixed
