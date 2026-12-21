@@ -9,15 +9,20 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
-- Manual Pi conversations can refuse to start or resume if the executable, model,
-  extensions, or native store path differs from the deployment-approved launch.
-  Capability discovery exposes the tuple, mismatches name the differing fields,
-  and retrying an accepted create with the same key and tuple returns the original run.
-
 ### Changed
 
 ### Fixed
 <!-- oss-changelog:unreleased-end -->
+
+## [0.33.0] - 2026-12-21
+
+### Added
+
+- Manual Pi conversations can refuse to start or resume if the executable, model,
+  extensions, or native store path differs from the deployment-approved launch.
+  Capability discovery exposes the tuple, mismatches name the differing fields,
+  and retrying an accepted create with the same key and tuple returns the original run.
+- Bind conversation create to an expected launch tuple (`create-expected-launch-tuple`).
 
 ## [0.32.0] - 2026-12-21
 
