@@ -42,9 +42,15 @@ fn prepared(workspace: &BorrowedWorkspace) -> (AgentSelection, AttemptCandidate)
 #[test]
 fn keyed_end_recovers_receipt_after_projection_loss_and_containment() {
     let (_home, root, workspace) = fixture();
-    let (paths, _) = materialize(&root, "chat", "create", "chat", None, &workspace, || {
-        Ok(prepared(&workspace))
-    })
+    let (paths, _) = materialize(
+        &root,
+        "chat",
+        "create",
+        "chat",
+        CreateRoute::Manual(None),
+        &workspace,
+        || Ok(prepared(&workspace)),
+    )
     .unwrap();
     let target = locked_inner(&paths, true, |_, _, s| revision(&s)).unwrap();
     let old_manifest = std::fs::read(paths.manifest()).unwrap();
@@ -125,7 +131,7 @@ fn acp_adoption_concurrent_writers_and_retry_before_product_switch() {
             "chat",
             key,
             "import",
-            Some("existing-1"),
+            CreateRoute::Import("existing-1"),
             &workspace,
             || Ok(prepared(&workspace)),
         )
@@ -158,7 +164,7 @@ fn acp_adoption_concurrent_writers_and_retry_before_product_switch() {
         "chat",
         key,
         "import",
-        Some("existing-1"),
+        CreateRoute::Import("existing-1"),
         &workspace,
         || Ok(prepared(&workspace)),
     )
@@ -195,7 +201,7 @@ fn acp_adoption_concurrent_writers_and_retry_before_product_switch() {
         "chat",
         key,
         "import",
-        Some("different-native-id"),
+        CreateRoute::Import("different-native-id"),
         &workspace,
         || Ok(prepared(&workspace)),
     ) else {
@@ -213,7 +219,7 @@ fn acp_unpublished_import_recovers_original_claim_after_crash() {
             "chat",
             "one-key",
             "import",
-            Some("existing-1"),
+            CreateRoute::Import("existing-1"),
             &workspace,
             || Ok(prepared(&workspace)),
         )
@@ -251,7 +257,7 @@ fn acp_same_key_contenders_reconcile_to_one_run() {
             "chat",
             "one-key",
             "import",
-            Some("existing-1"),
+            CreateRoute::Import("existing-1"),
             &workspace,
             || Ok(prepared(&workspace)),
         )

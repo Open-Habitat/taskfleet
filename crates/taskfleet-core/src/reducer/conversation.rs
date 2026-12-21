@@ -93,7 +93,15 @@ pub(super) fn check_attempt(
         AttemptChange::Prepared { candidate } => match (&state.phase, &state.binding) {
             (Phase::Starting, None) => node.structured_attempt.is_none(),
             (Phase::Resuming { generation }, Some(binding)) => {
-                *generation == transition.epoch.generation && binding.harness == candidate.harness
+                *generation == transition.epoch.generation
+                    && binding.harness == candidate.harness
+                    && node.structured_attempt.as_deref().is_some_and(|prior| {
+                        use crate::structured::PI_CONVERSATION_EXPECTED_TRUST as BOUND;
+                        // A new epoch cannot silently discard or replace the
+                        // candidate that encodes the reviewed create tuple.
+                        (prior.candidate.trust_policy != BOUND && candidate.trust_policy != BOUND)
+                            || prior.candidate == *candidate
+                    })
             }
             _ => false,
         },

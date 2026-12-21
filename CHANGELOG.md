@@ -9,6 +9,8 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- Manual Pi conversations can require a reviewed launch tuple at create and retain it across keyed retries and resume.
+
 ### Changed
 
 ### Fixed

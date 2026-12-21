@@ -138,6 +138,7 @@ pub struct Args<'a> {
     /// landing. Told by the creator; shapes the worker context and `node ask`.
     pub no_parent: bool,
     pub idempotency_key: Option<String>,
+    pub expected_launch: Option<String>,
     pub dry_run: bool,
     pub spec: &'a OutputSpec,
     pub warnings: &'a [String],
@@ -258,6 +259,12 @@ pub fn run(mut args: Args<'_>) -> Result<(), CliError> {
         return Err(CliError::user(
             "conversation_unsupported",
             "Pi conversations require Linux",
+        ));
+    }
+    if args.expected_launch.is_some() {
+        return Err(CliError::user(
+            "expected_launch_unsupported",
+            "--expected-launch requires a manual Pi conversation",
         ));
     }
     if args.pi_trust_default.is_none() {

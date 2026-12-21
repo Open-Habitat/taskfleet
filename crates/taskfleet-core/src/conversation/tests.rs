@@ -116,7 +116,11 @@ impl FakeOwner {
     }
 
     fn start(&self) {
-        self.start_child();
+        self.start_with("fixture");
+    }
+
+    fn start_with(&self, trust_policy: &str) {
+        self.start_child_with(trust_policy);
         self.attempt(AttemptChange::SessionBound {
             observation: OwnerObservation {
                 invocation_id: self.invocation(),
@@ -128,6 +132,10 @@ impl FakeOwner {
     }
 
     fn start_child(&self) {
+        self.start_child_with("fixture");
+    }
+
+    fn start_child_with(&self, trust_policy: &str) {
         self.attempt(AttemptChange::Prepared {
             candidate: AttemptCandidate {
                 candidate_index: 0,
@@ -138,7 +146,7 @@ impl FakeOwner {
                 adapter_revision: crate::structured::delivery::FIXTURE.into(),
                 model: "fixture".into(),
                 settings_sources: vec![],
-                trust_policy: "fixture".into(),
+                trust_policy: trust_policy.into(),
                 capabilities: vec!["resume".into()],
             },
         })
@@ -335,9 +343,10 @@ fn replacing_the_borrowed_directory_refuses_resume_but_does_not_break_replay() {
 
 #[test]
 fn conversation_resume_and_replies_compare_the_destination_at_claim() {
+    use crate::structured::PI_CONVERSATION_EXPECTED_TRUST as BOUND;
     let home = tempfile::tempdir().unwrap();
     let mut owner = FakeOwner::new(home.path());
-    owner.start();
+    owner.start_with(BOUND);
     owner.bind().unwrap();
     let idle = owner.target();
     let begin = Change::Begin {
@@ -402,7 +411,26 @@ fn conversation_resume_and_replies_compare_the_destination_at_claim() {
     };
     owner.epoch.attempt += 1;
     owner.epoch.generation = generation;
-    owner.start();
+    let recorded = read_node(&owner.paths, &owner.epoch.node_id)
+        .unwrap()
+        .structured_attempt
+        .unwrap()
+        .candidate;
+    for candidate in [
+        AttemptCandidate {
+            model: "other".into(),
+            ..recorded.clone()
+        },
+        AttemptCandidate {
+            trust_policy: "fixture".into(),
+            ..recorded
+        },
+    ] {
+        assert!(owner
+            .attempt(AttemptChange::Prepared { candidate })
+            .is_err());
+    }
+    owner.start_with(BOUND);
     let mut wrong_store = owner.binding.clone();
     wrong_store.store = "/example/another-store".into();
     assert!(owner

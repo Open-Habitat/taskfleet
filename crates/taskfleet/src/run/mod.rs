@@ -291,6 +291,9 @@ pub enum RunAction {
         no_parent: bool,
         #[arg(long)]
         idempotency_key: Option<String>,
+        /// Require the reviewed launch JSON object from `run capabilities` (manual Pi conversations only).
+        #[arg(long)]
+        expected_launch: Option<String>,
         #[arg(long)]
         dry_run: bool,
         /// **Test-only.** Skip the native materializer shell-out and supervisor
@@ -919,6 +922,7 @@ pub fn dispatch(action: RunAction, spec: &OutputSpec, warnings: &[String]) -> Re
             idle_expiry,
             no_parent,
             idempotency_key,
+            expected_launch,
             dry_run,
             skip_materialize,
             pi_trust_default,
@@ -950,6 +954,7 @@ pub fn dispatch(action: RunAction, spec: &OutputSpec, warnings: &[String]) -> Re
             idle_expiry,
             no_parent,
             idempotency_key,
+            expected_launch,
             dry_run,
             spec,
             warnings,

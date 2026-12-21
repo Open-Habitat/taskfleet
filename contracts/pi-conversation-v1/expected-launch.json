@@ -1,0 +1,102 @@
+{
+  "preview": {
+    "schema_version": 1,
+    "data": {
+      "schema_version": 1,
+      "profile": "chat",
+      "harness": "pi",
+      "native_sign_in": "present",
+      "native_sign_in_probe": {
+        "qualification": "qualified",
+        "native_store": {"kind": "pi_agent_dir", "owner_uid": 1000, "relative_path": ".pi/agent", "id": "fs-v1:2049:12345"}
+      },
+      "interactive": true,
+      "worker": false,
+      "automated_input": false,
+      "conversation_policy": "manual_only",
+      "interactive_features": {
+        "interactive": true, "worker": false, "automated_input": false,
+        "resume": true, "history": true, "tools": true, "questions": true,
+        "interrupt": true, "steer": false, "follow_up": false
+      },
+      "worker_features": null,
+      "model": "example/chat-model",
+      "expected_launch_supported": true,
+      "expected_launch": {
+        "harness": "pi",
+        "profile": "chat",
+        "executable_path": "/opt/pi/pi",
+        "executable_sha256": "751cbf0ae60a3783a90c9490798cfdd79fa2e49fda1125ea8a87658af6a1b4f2",
+        "provider": "example",
+        "model": "chat-model",
+        "extensions": [
+          {"path": "/home/alice/private/guard.mjs", "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},
+          {"path": "/home/alice/private/process.mjs", "sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}
+        ],
+        "extension_launch_identity": null,
+        "native_store_path": "/home/alice/.pi/agent"
+      }
+    },
+    "warnings": []
+  },
+  "unqualified_preview": {
+    "schema_version": 1,
+    "data": {
+      "schema_version": 1,
+      "profile": "chat",
+      "harness": "pi",
+      "native_sign_in": "unknown",
+      "native_sign_in_probe": {"qualification": "unqualified", "native_store": null},
+      "interactive": false,
+      "worker": false,
+      "automated_input": false,
+      "conversation_policy": "unavailable",
+      "interactive_features": null,
+      "worker_features": null,
+      "model": null,
+      "expected_launch_supported": true,
+      "expected_launch": null
+    },
+    "warnings": []
+  },
+  "create": {
+    "schema_version": 1,
+    "data": {
+      "run_id": "01j00000000000000000000001",
+      "dir": "/home/alice/.taskfleet/formats/5/records/01j00000000000000000000001",
+      "kind": "conversation",
+      "lifecycle": "interactive",
+      "transport": "structured",
+      "node_id": "n-0001",
+      "phase": "supervisor-confirmed",
+      "idempotent_replay": false
+    },
+    "warnings": []
+  },
+  "replay": {
+    "schema_version": 1,
+    "data": {
+      "run_id": "01j00000000000000000000001",
+      "dir": "/home/alice/.taskfleet/formats/5/records/01j00000000000000000000001",
+      "kind": "conversation",
+      "lifecycle": "interactive",
+      "transport": "structured",
+      "node_id": "n-0001",
+      "phase": "published",
+      "idempotent_replay": true
+    },
+    "warnings": []
+  },
+  "mismatch": {
+    "schema_version": 1,
+    "error": {
+      "code": "expected_launch_mismatch",
+      "message": "conversation launch differs from the reviewed tuple: model",
+      "details": {"differing_fields": ["model"]}
+    }
+  },
+  "key_conflict": {
+    "schema_version": 1,
+    "error": {"code": "idempotency_key_conflict", "message": "conversation key already identifies another operation"}
+  }
+}

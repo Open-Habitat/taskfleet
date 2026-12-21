@@ -35,6 +35,10 @@ pub const PI_WORKER_TRUST: &str = "native-profile-no-project-code-v1";
 pub const PI_CONVERSATION_TRUST: &str = "pi-rpc-manual-conversation-v1";
 /// Manual Pi route with an ordered set of pinned extension files.
 pub const PI_CONVERSATION_EXTENSIONS_TRUST: &str = "pi-rpc-manual-conversation-extensions-v1";
+/// Tuple-bound candidates use the ordered extension encoding, including an
+/// empty list. Older writers preserve this existing string field and refuse
+/// the unrecognized route rather than dropping a safety-bearing field.
+pub const PI_CONVERSATION_EXPECTED_TRUST: &str = "pi-rpc-manual-conversation-expected-v1";
 
 /// Namespace of a single writer, including the state root (not just the run).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

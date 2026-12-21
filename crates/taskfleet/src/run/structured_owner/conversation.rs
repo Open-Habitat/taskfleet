@@ -22,6 +22,7 @@ use taskfleet_core::{
     AgentSelection, LockedRun, Manifest, RunLock, RunPaths, SelectedAgentCandidate,
 };
 
+use super::expected_launch::{require_match, ExpectedLaunch};
 use super::{
     acp, admission, append, codex, error, exact, from_core, home_digest, locked, locked_inner,
     manager, node_id, outbox, pi, read_state, request_launch, supervisor_spawn, tick, transition,
@@ -129,6 +130,16 @@ pub(super) fn policy(m: &Manifest, c: &AttemptCandidate) -> Result<Duration, Cli
         .ok_or_else(|| denied("missing recorded conversation profile"))?;
     let config = Config::load()?;
     let (current, policy) = profile(&config, &selection.profile)?;
+    if pi::expected(c) {
+        if current.selected.harness != c.harness {
+            require_match(vec!["harness"])?;
+        }
+        let proposed = pi::describe_conversation(&config.profiles[&selection.profile].agents[0])?;
+        require_match(
+            ExpectedLaunch::from_pi(&selection.profile, c)
+                .differences(&ExpectedLaunch::from_pi(&current.profile, &proposed)),
+        )?;
+    }
     if current != *selection {
         return Err(denied("recorded conversation profile changed"));
     }
@@ -227,11 +238,16 @@ pub(crate) fn create(args: &crate::run::create::Args<'_>) -> Result<(), CliError
             )
         })?;
     let title = crate::run::require_nonempty(&args.title, "title")?;
+    let expected = args
+        .expected_launch
+        .as_deref()
+        .map(ExpectedLaunch::parse)
+        .transpose()?;
     create_run(
         name,
         key,
         &title,
-        None,
+        CreateRoute::Manual(expected.as_ref()),
         args.dry_run,
         args.spec,
         args.warnings,
@@ -275,18 +291,54 @@ pub(crate) fn adopt(
         profile,
         &import.conversation_id,
         "Imported Antigravity conversation",
-        Some(&import.native_session_id),
+        CreateRoute::Import(&import.native_session_id),
         false,
         spec,
         warnings,
     )
 }
 
+#[derive(Clone, Copy)]
+enum CreateRoute<'a> {
+    Manual(Option<&'a ExpectedLaunch>),
+    Import(&'a str),
+}
+
+fn prepare_candidate(
+    config: &Config,
+    name: &str,
+    route: CreateRoute<'_>,
+) -> Result<(AgentSelection, AttemptCandidate), CliError> {
+    let (selection, _) = profile(config, name)?;
+    let selected = match route {
+        CreateRoute::Import(_) if selection.selected.harness != "agy" => {
+            return Err(denied(
+                "only a private Antigravity profile can adopt a drained ACP binding",
+            ));
+        }
+        CreateRoute::Manual(Some(expected)) => {
+            if selection.selected.harness != "pi" {
+                return Err(CliError::user(
+                    "expected_launch_unsupported",
+                    "--expected-launch requires a manual Pi conversation",
+                ));
+            }
+            let mut selected = pi::describe_conversation(&config.profiles[name].agents[0])?;
+            require_match(expected.differences(&ExpectedLaunch::from_pi(name, &selected)))?;
+            pi::bind_expected(&mut selected);
+            pi::verify_release(&selected)?;
+            selected
+        }
+        _ => candidate(config, name)?,
+    };
+    Ok((selection, selected))
+}
+
 fn create_run(
     name: &str,
     key: &str,
     title: &str,
-    import: Option<&str>,
+    route: CreateRoute<'_>,
     dry_run: bool,
     spec: &OutputSpec,
     warnings: &[String],
@@ -313,8 +365,7 @@ fn create_run(
     };
     if dry_run {
         let config = Config::load()?;
-        profile(&config, name)?;
-        candidate(&config, name)?;
+        prepare_candidate(&config, name, route)?;
         return emit(
             &json!({"kind":"conversation","profile":name,"workspace":workspace.cwd(),"dry_run":true}),
             spec,
@@ -323,19 +374,12 @@ fn create_run(
     }
     let admission = admission::admit(&root)?;
     writer_fence::preflight(&root)?;
-    let (public, replay) = materialize(&root, name, key, title, import, &workspace, || {
-        let config = Config::load()?;
-        let (selection, _) = profile(&config, name)?;
-        if import.is_some() && selection.selected.harness != "agy" {
-            return Err(denied(
-                "only a private Antigravity profile can adopt a drained ACP binding",
-            ));
-        }
-        let candidate = candidate(&config, name)?;
-        if import.is_none() {
+    let (public, replay) = materialize(&root, name, key, title, route, &workspace, || {
+        let selected = prepare_candidate(&Config::load()?, name, route)?;
+        if matches!(route, CreateRoute::Manual(_)) {
             manager::preflight()?;
         }
-        Ok((selection, candidate))
+        Ok(selected)
     })?;
     drop(admission);
     let phase = if !replay
@@ -357,10 +401,14 @@ fn materialize(
     name: &str,
     key: &str,
     title: &str,
-    import: Option<&str>,
+    route: CreateRoute<'_>,
     workspace: &BorrowedWorkspace,
     prepare: impl FnOnce() -> Result<(AgentSelection, AttemptCandidate), CliError>,
 ) -> Result<(RunPaths, bool), CliError> {
+    let import = match route {
+        CreateRoute::Import(session) => Some(session),
+        CreateRoute::Manual(_) => None,
+    };
     let paths = |id: &str| crate::run::run_paths_exact(root, &id.parse().map_err(error)?);
     let mut prepare = Some(prepare);
     let mut prepare = || prepare.take().expect("prepare called once")();
@@ -381,6 +429,17 @@ fn materialize(
             &secret,
             &("conversation-import-v1", name, binding, route, workspace),
         )?
+    } else if let CreateRoute::Manual(Some(expected)) = route {
+        outbox::mac(
+            &secret,
+            &(
+                "conversation-create-expected-v1",
+                name,
+                title,
+                workspace,
+                expected,
+            ),
+        )?
     } else {
         outbox::mac(
             &secret,
@@ -400,8 +459,9 @@ fn materialize(
         CliError::user(
             "conversation_reserved",
             format!(
-                "conversation {} is reserved but unpublished; retry the same import key",
-                paths.run_id
+                "conversation {} is reserved but unpublished; retry the same {} key",
+                paths.run_id,
+                if import.is_some() { "import" } else { "create" }
             ),
         )
     };
@@ -672,7 +732,6 @@ pub(crate) fn resume(
     let paths = exact(run)?;
     let expected = parse_target(target)?;
     let _admission = admission::admit(outbox::root(&paths))?;
-    manager::preflight()?;
     locked(&paths, |paths, w, s| {
         compare(&s, &expected)?;
         if !matches!(s.chat().map(|c| &c.phase), Some(Phase::Parked))
@@ -685,6 +744,7 @@ pub(crate) fn resume(
         }
         policy(&s.manifest, &s.attempt()?.candidate)?;
         verify_release(&s.attempt()?.candidate)?;
+        manager::preflight()?;
         state_change(
             paths,
             w,
@@ -974,6 +1034,11 @@ pub(crate) fn effective(
         "policy": if allowed { "permitted" } else { "revoked" },
         "features": features(&a.candidate, allowed, a.session.is_some()), "model": a.candidate.model});
     if let Some(chat) = chat {
+        view["expected_launch"] = json!(m
+            .agent_selection
+            .as_ref()
+            .filter(|_| pi::expected(&a.candidate))
+            .map(|s| ExpectedLaunch::from_pi(&s.profile, &a.candidate)));
         if pi::conversation(&a.candidate) {
             view["pinned_extensions"] = pi::extension_inventory(&a.candidate);
         }
@@ -1083,6 +1148,9 @@ pub(crate) fn preview(name: &str, spec: &OutputSpec, warnings: &[String]) -> Res
         "native_sign_in":probe.status(),"native_sign_in_probe":probe.attestation(),"interactive":chat.is_some(),
         "worker":worker.is_some(),"automated_input":worker.is_some(),
         "conversation_policy": if chat.is_some() { "manual_only" } else { "unavailable" },
+        "expected_launch_supported":true,
+        "expected_launch":chat.as_ref().filter(|c| pi::conversation(c) && pi::canonical_executable(c))
+            .map(|c| ExpectedLaunch::from_pi(name, c)),
         "interactive_features":chat.as_ref().map(|a| features(a,true,true)),
         "worker_features":worker.map(|a| features(a,true,true)),
         "model":selected.map(|a| &a.model)}),

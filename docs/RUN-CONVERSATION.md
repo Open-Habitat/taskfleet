@@ -79,6 +79,69 @@ Agent SDK route has no qualified native status probe in this build; no Claude
 credential lookup or terminal CLI fallback is attempted. Use the profile
 preview, not `run show`'s per-attempt status, to match Settings.
 
+### Bind create to a deployment-reviewed Pi launch
+
+`run capabilities --profile chat --json` returns `data.expected_launch_supported`
+(`true` means this CLI implements the check; absent on older binaries) and
+`data.expected_launch` (the qualified manual Pi tuple or JSON `null`). Do not
+fall back to an unbound create when the tuple is absent or null. Compare the
+whole preview object against the independently deployment-approved tuple for
+this account. A fresh preview describes what is configured, not what is approved.
+Worker and non-Pi routes do not supply a tuple.
+
+From the intended workspace, pass the **whole approved JSON object** as one
+argument. Use the same CLI and logical state home as for preview:
+
+```sh
+taskfleet run create --kind conversation --interactive --profile chat \
+  --title 'Manual conversation' --idempotency-key "$create_key" \
+  --expected-launch "$approved_launch_json" --json
+```
+
+The object includes the exact executable path and SHA-256, profile, harness,
+provider and model (separate strings, unlike `data.model`), the ordered list of
+extension path/SHA-256 objects (`[]` for none), `extension_launch_identity`
+(`null` if unset, or `"open-habitat"`), and the native Pi **agent** directory
+path (`native_store_path`, not a session file or the Settings probe's `id`).
+Every key is required, including the nullable one. The complete [consumer
+exchange fixture](../contracts/pi-conversation-v1/expected-launch.json) shows
+both preview envelopes, create, replay and refusals. An example refusal (exit
+1, JSON on stderr, no stdout):
+
+```json
+{"schema_version":1,"error":{"code":"expected_launch_mismatch","message":"conversation launch differs from the reviewed tuple: model","details":{"differing_fields":["model"]}}}
+```
+
+`invalid_expected_launch` means malformed input; `expected_launch_unsupported`
+means the command or route does not accept a tuple. For an otherwise selectable
+Pi route, `expected_launch_mismatch` lists different tuple members, or fields
+whose file pins or paths cannot be verified. Treat `extensions` as one ordered
+field. An unavailable or malformed route can instead report
+`conversation_policy_denied` or `structured_candidate_unqualified`. A mismatch
+before reservation does not consume the key. Never clear a refusal by silently
+switching to the current tuple; reconcile it with deployment policy first.
+
+On an ambiguous create, retry the same key, profile, title, workspace and tuple.
+A published retry gives the original run ID (`idempotent_replay: true`,
+`phase: "published"`), without re-reading the live profile to decide whether
+to replay or starting another supervisor. `idempotency_key_conflict` means
+that key identifies a different request; changing or omitting the tuple
+counts as a different request. `conversation_reserved` means the original
+operation is not published; do not generate a replacement key to get around
+it. Neither publication nor supervisor confirmation means ready for input.
+
+`run show` returns the recorded tuple in `capabilities.expected_launch`, or
+`null` on an unbound conversation. A replacement supervisor can reconnect to
+the existing owner; that does not launch a new Pi or resend input. Any actual
+launch, including explicit parked resume on the same native history, must
+still match the recorded tuple. A mismatch refused by `run resume-conversation`
+leaves the conversation parked. Stop and End remain available after policy
+withdrawal. With no tuple the previous create, replay and resume rules apply.
+
+These are launch pins, not an immutable snapshot of the native agent store,
+provider endpoint, extension dependencies or same-user files. The Settings
+probe and Habitat's ownership checks remain separate.
+
 ### Opt in to reviewed Pi extensions
 
 Append up to eight `"--extension", "/absolute/path/hook.mjs", "--extension-sha256", "<sha256>"`

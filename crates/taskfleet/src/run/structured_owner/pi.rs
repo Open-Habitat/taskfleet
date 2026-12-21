@@ -34,8 +34,9 @@ const CHAT: &str = taskfleet_core::structured::PI_CONVERSATION_TRUST;
 // A separate policy prevents a writer that only understands the legacy
 // single-.ts shape from launching a new extension set as a legacy profile.
 const CHAT_EXTENSIONS: &str = taskfleet_core::structured::PI_CONVERSATION_EXTENSIONS_TRUST;
+const CHAT_EXPECTED: &str = taskfleet_core::structured::PI_CONVERSATION_EXPECTED_TRUST;
 const HABITAT_IDENTITY: &str = "open-habitat";
-const MAX_EXTENSIONS: usize = 8;
+pub(super) const MAX_EXTENSIONS: usize = 8;
 const CHAT_CAPS: &[&str] = &[
     "interactive",
     "resume",
@@ -50,7 +51,22 @@ pub(super) fn released(c: &AttemptCandidate) -> bool {
 }
 
 pub(super) fn conversation(c: &AttemptCandidate) -> bool {
-    native_release(c, CHAT, CHAT_CAPS) || native_release(c, CHAT_EXTENSIONS, CHAT_CAPS)
+    native_release(c, CHAT, CHAT_CAPS)
+        || native_release(c, CHAT_EXTENSIONS, CHAT_CAPS)
+        || expected(c)
+}
+
+pub(super) fn expected(c: &AttemptCandidate) -> bool {
+    native_release(c, CHAT_EXPECTED, CHAT_CAPS)
+}
+
+pub(super) fn bind_expected(c: &mut AttemptCandidate) {
+    debug_assert!(conversation(c));
+    c.trust_policy = CHAT_EXPECTED.into();
+}
+
+fn ordered_extensions(policy: &str) -> bool {
+    matches!(policy, CHAT_EXTENSIONS | CHAT_EXPECTED)
 }
 
 pub(super) fn native(c: &AttemptCandidate) -> bool {
@@ -67,9 +83,10 @@ fn native_release(c: &AttemptCandidate, policy: &str, caps: &[&str]) -> bool {
         && c.settings_sources
             .first()
             .is_some_and(|p| Path::new(p).is_absolute())
-        && ((policy == CHAT_EXTENSIONS && !extension_sources(c).is_empty())
-            || (policy != CHAT_EXTENSIONS && matches!(c.settings_sources.len(), 1 | 3)))
-        && validate_pins(extension_sources(c), policy == CHAT_EXTENSIONS).is_ok()
+        && (policy != CHAT_EXTENSIONS || !extension_sources(c).is_empty())
+        && (ordered_extensions(policy) || matches!(c.settings_sources.len(), 1 | 3))
+        && (extension_identity(c).is_none() || !extension_sources(c).is_empty())
+        && validate_pins(extension_sources(c), ordered_extensions(policy)).is_ok()
         && c.capabilities
             .iter()
             .map(String::as_str)
@@ -81,26 +98,24 @@ fn native_release(c: &AttemptCandidate, policy: &str, caps: &[&str]) -> bool {
 // pairs, then an optional launch identity tag. No environment values are stored.
 fn extension_sources(c: &AttemptCandidate) -> &[String] {
     let sources = c.settings_sources.get(1..).unwrap_or_default();
-    if c.trust_policy == CHAT_EXTENSIONS {
-        sources
-            .split_last()
-            .filter(|(tag, _)| tag.as_str() == HABITAT_IDENTITY)
-            .map_or(sources, |(_, pairs)| pairs)
+    if extension_identity(c).is_some() {
+        &sources[..sources.len() - 1]
     } else {
         sources
     }
 }
 
-fn extension_pairs(c: &AttemptCandidate) -> &[[String; 2]] {
+pub(super) fn extension_pairs(c: &AttemptCandidate) -> &[[String; 2]] {
     // Only read the inventory from an already qualified candidate.
     extension_sources(c).as_chunks::<2>().0
 }
 
-fn habitat_identity(c: &AttemptCandidate) -> bool {
-    c.trust_policy == CHAT_EXTENSIONS
-        && c.settings_sources
-            .last()
-            .is_some_and(|s| s == HABITAT_IDENTITY)
+pub(super) fn extension_identity(c: &AttemptCandidate) -> Option<&str> {
+    c.settings_sources
+        .get(1..)?
+        .last()
+        .filter(|s| ordered_extensions(&c.trust_policy) && *s == HABITAT_IDENTITY)
+        .map(String::as_str)
 }
 
 fn validate_pins(pairs: &[String], manual: bool) -> Result<(), String> {
@@ -148,7 +163,7 @@ pub(super) fn configure_extension_identity(
     session: &AttemptSession,
     generation: Uuid,
 ) {
-    if habitat_identity(c) {
+    if extension_identity(c).is_some() {
         cmd.env(
             "OPEN_HABITAT_CONVERSATION_ID",
             format!("pi:{}", session.session_id),
@@ -157,7 +172,7 @@ pub(super) fn configure_extension_identity(
     }
 }
 
-fn parse_model(value: &str) -> Option<(&str, &str)> {
+pub(super) fn parse_model(value: &str) -> Option<(&str, &str)> {
     let (provider, model) = value.split_once('/')?;
     [provider, model]
         .into_iter()
@@ -169,7 +184,7 @@ fn parse_model(value: &str) -> Option<(&str, &str)> {
         .then_some((provider, model))
 }
 
-fn valid_digest(text: &str) -> bool {
+pub(super) fn valid_digest(text: &str) -> bool {
     text.len() == 64
         && text
             .bytes()
@@ -194,12 +209,32 @@ fn qualify(
     profile: &crate::config::AgentCandidate,
     interactive: bool,
 ) -> Result<AttemptCandidate, CliError> {
-    let reject = |why: &str| {
-        CliError::user(
-            "structured_candidate_unqualified",
-            format!("structured candidate {index}: {why}"),
-        )
-    };
+    let c = describe(index, profile, interactive)?;
+    verify_release(&c).map_err(|why| unqualified(index, &why.message))?;
+    Ok(c)
+}
+
+fn unqualified(index: usize, why: &str) -> CliError {
+    CliError::user(
+        "structured_candidate_unqualified",
+        format!("structured candidate {index}: {why}"),
+    )
+}
+
+/// Parse exactly the same argv for preview, comparison and launch. File pins
+/// still have to be verified before an attempt can be published or launched.
+pub(super) fn describe_conversation(
+    profile: &crate::config::AgentCandidate,
+) -> Result<AttemptCandidate, CliError> {
+    describe(0, profile, true)
+}
+
+fn describe(
+    index: usize,
+    profile: &crate::config::AgentCandidate,
+    interactive: bool,
+) -> Result<AttemptCandidate, CliError> {
+    let reject = |why: &str| unqualified(index, why);
     let [exe, agent_flag, agent_dir, model_flag, model, remaining @ ..] =
         profile.command.as_slice()
     else {
@@ -261,16 +296,39 @@ fn qualify(
     if !native(&c) {
         return Err(reject("require a pinned standalone Pi executable on a supported platform and an absolute native agent directory"));
     }
-    verify_release(&c).map_err(|why| reject(&why.message))?;
     Ok(c)
 }
 
 pub(super) fn verify_release(c: &AttemptCandidate) -> Result<(), CliError> {
-    use std::os::unix::fs::PermissionsExt;
     if !native(c) {
         return Err(error("unrecognized pinned Pi route"));
     }
-    let path = Path::new(&c.executable);
+    if expected(c) {
+        return super::expected_launch::require_match(pin_failures(c));
+    }
+    verify_agent_dir(c)?;
+    verify_executable_path(c, false)?;
+    verify_executable_digest(c)?;
+    verify_extensions(c)
+}
+
+pub(super) fn pin_failures(c: &AttemptCandidate) -> Vec<&'static str> {
+    let mut fields = Vec::new();
+    if verify_executable_path(c, true).is_err() {
+        fields.push("executable_path");
+    } else if verify_executable_digest(c).is_err() {
+        fields.push("executable_sha256");
+    }
+    if verify_extensions(c).is_err() {
+        fields.push("extensions");
+    }
+    if verify_agent_dir(c).is_err() {
+        fields.push("native_store_path");
+    }
+    fields
+}
+
+fn verify_agent_dir(c: &AttemptCandidate) -> Result<(), CliError> {
     let dir = Path::new(&c.settings_sources[0]);
     writer_fence::open_directory(dir, 1, false).map_err(|why| {
         error(format!(
@@ -278,15 +336,44 @@ pub(super) fn verify_release(c: &AttemptCandidate) -> Result<(), CliError> {
             c.settings_sources[0]
         ))
     })?;
+    Ok(())
+}
+
+fn verify_executable_path(c: &AttemptCandidate, exact: bool) -> Result<(), CliError> {
+    use std::os::unix::fs::PermissionsExt;
+    let path = Path::new(&c.executable);
     if !path.is_absolute()
-        || path.canonicalize().map_err(error)? != path
+        || {
+            let canonical = path.canonicalize().map_err(error)?;
+            if exact {
+                canonical.as_os_str() != path.as_os_str()
+            } else {
+                canonical != path
+            }
+        }
         || !path
             .metadata()
             .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
-        || super::digest(&mut std::fs::File::open(path).map_err(error)?)? != c.executable_digest
     {
         return Err(error("Pi executable differs from its reviewed pin"));
     }
+    Ok(())
+}
+
+pub(super) fn canonical_executable(c: &AttemptCandidate) -> bool {
+    verify_executable_path(c, true).is_ok()
+}
+
+fn verify_executable_digest(c: &AttemptCandidate) -> Result<(), CliError> {
+    if super::digest(&mut std::fs::File::open(&c.executable).map_err(error)?)?
+        != c.executable_digest
+    {
+        return Err(error("Pi executable differs from its reviewed pin"));
+    }
+    Ok(())
+}
+
+fn verify_extensions(c: &AttemptCandidate) -> Result<(), CliError> {
     for pair in extension_pairs(c) {
         let ext = Path::new(&pair[0]);
         verify_extension(ext, &pair[1], conversation(c)).map_err(|why| {
@@ -1185,7 +1272,7 @@ mod tests {
         ];
         assert_eq!(conversation(&c), !RELEASE_DIGEST.is_empty());
         assert!(!released(&c));
-        assert!(habitat_identity(&c));
+        assert_eq!(extension_identity(&c), Some(HABITAT_IDENTITY));
         assert_eq!(
             extension_inventory(&c)[0]["path"],
             "/private/hooks/guard.mjs"

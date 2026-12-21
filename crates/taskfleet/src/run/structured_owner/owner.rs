@@ -761,7 +761,11 @@ pub(super) fn held_exec(paths: &RunPaths, generation: Uuid) -> Result<(), CliErr
         }
         Ok(())
     };
-    verify_executable()?;
+    // A reviewed Pi launch uses the stronger pin check below, with the
+    // same field-level refusal as create and resume.
+    if !pi::expected(&candidate) {
+        verify_executable()?;
+    }
     let mut cmd = Command::new(path);
     cmd.env_clear().env("PATH", "/usr/bin:/bin");
     if chat.is_none() {

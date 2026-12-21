@@ -7,6 +7,7 @@ mod claude;
 mod codex;
 pub(crate) mod conversation;
 mod duplex;
+mod expected_launch;
 mod manager;
 mod native_sign_in;
 mod outbox;

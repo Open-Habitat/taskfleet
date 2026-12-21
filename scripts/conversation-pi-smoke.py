@@ -162,24 +162,66 @@ def main():
             "kind": "pi_agent_dir", "owner_uid": os.geteuid(), "relative_path": "agent",
             "id": f"fs-v1:{agent_stat.st_dev}:{agent_stat.st_ino}",
         }}
+        assert preview["expected_launch_supported"] is True
+        review = preview["expected_launch"]
+        assert review == {
+            "harness": "pi", "profile": "chat", "provider": "smoke", "model": "local-smoke",
+            "executable_path": str(pi), "executable_sha256": hashlib.sha256(pi.read_bytes()).hexdigest(),
+            "extensions": inventory, "extension_launch_identity": "open-habitat", "native_store_path": str(agent),
+        }
         create = ("run", "create", "--kind", "conversation", "--interactive", "--profile", "chat",
                   "--title", "Manual smoke", "--idempotency-key", "create")
+        reviewed_create = (*create, "--expected-launch", json.dumps(review))
+
+        def refusal(cmd, code, fields=None):
+            out = call(binary, *cmd, "--json", check=False)
+            failure = json.loads(out.stderr)["error"]
+            assert out.returncode == 1 and not out.stdout and failure["code"] == code, failure
+            if fields is not None:
+                assert failure["details"]["differing_fields"] == fields, failure
+
+        changed = (config + policy).replace("smoke/local-smoke", "smoke/other")
+        (state / "config.toml").write_text(changed)
+        refusal(reviewed_create, "expected_launch_mismatch", ["model"])
+        assert not list((state / "formats/5/records").iterdir()) and server.requests == 0
+        (state / "config.toml").write_text(config + policy)
+        # Every tuple field is significant, including relationship to --profile
+        # and the extension order rather than just membership.
+        for field, value in {
+            "harness": "codex", "profile": "other", "provider": "other", "model": "other",
+            "executable_path": "/opt/other/pi", "executable_sha256": "0" * 64,
+            "extensions": inventory[::-1], "extension_launch_identity": None,
+            "native_store_path": "/home/alice/native-agent",
+        }.items():
+            refusal((*create, "--expected-launch", json.dumps(dict(review, **{field: value}))),
+                    "expected_launch_mismatch", [field])
+        changed_pin = [dict(inventory[0], sha256="0" * 64), *inventory[1:]]
+        refusal((*create, "--expected-launch", json.dumps(dict(review, extensions=changed_pin))),
+                "expected_launch_mismatch", ["extensions"])
+        without_identity = {k: v for k, v in review.items() if k != "extension_launch_identity"}
+        refusal((*create, "--expected-launch", json.dumps(without_identity)), "invalid_expected_launch")
         last = extensions[-1]
         approved = last.read_bytes()
         last.write_bytes(approved + b"\n// unreviewed bytes\n")
         unqualified = cli("run", "capabilities", "--profile", "chat")
         assert unqualified["harness"] == "pi" and unqualified["native_sign_in"] == "unknown"
         assert unqualified["native_sign_in_probe"] == {"qualification": "unqualified", "native_store": None}
+        assert unqualified["expected_launch"] is None and unqualified["expected_launch_supported"] is True
+        refusal(reviewed_create, "expected_launch_mismatch", ["extensions"])
         refused = call(binary, *create, "--json", check=False)
         failure = json.loads(refused.stderr)["error"]
         assert refused.returncode and failure["code"] == "structured_candidate_unqualified", failure
         assert last.name in failure["message"] and "SHA-256" in failure["message"], failure
         last.write_bytes(approved)
-        result = cli(*create)
+        result = cli(*reviewed_create)
         rid, record = result["run_id"], Path(result["dir"])
-        assert cli(*create)["run_id"] == rid
+        replay = cli(*reviewed_create)
+        assert replay["run_id"] == rid and replay["idempotent_replay"]
+        refusal(create, "idempotency_key_conflict")
+        refusal((*create, "--expected-launch", json.dumps(dict(review, model="other"))), "idempotency_key_conflict")
         idle = wait(lambda: phase("idle"), "session ready")
         assert idle["native_sign_in"] == "present" and idle["pinned_extensions"] == inventory
+        assert idle["expected_launch"] == review
         reader = subprocess.Popen([binary, "run", "conversation", rid, "--follow", "--output", "jsonl"],
                                   cwd=workspace, env=env, stdout=subprocess.PIPE)
         assert select.select([reader.stdout], [], [], 5)[0], "initial follower snapshot timed out"
@@ -231,9 +273,14 @@ def main():
         allowed = workspace / "allowed.json"
         assert not allowed.exists(), "denied tool executed"
         resume = ("run", "resume-conversation", rid, "--target", target(parked))
+        (state / "config.toml").write_text(changed)
+        refusal(resume, "expected_launch_mismatch", ["model"])
+        # Replay reads the original binding even while the live config disagrees.
+        assert cli(*reviewed_create)["run_id"] == rid
+        (state / "config.toml").write_text(config + policy)
         last.write_bytes(approved + b"\n// changed while parked\n")
-        refused = call(binary, *resume, "--json", check=False)
-        assert refused.returncode and b"SHA-256" in refused.stderr and phase("parked")
+        refusal(resume, "expected_launch_mismatch", ["extensions"])
+        assert phase("parked") and attempt()["epoch"] == live["epoch"]
         last.write_bytes(approved)
         cli(*resume)
         idle = wait(lambda: phase("idle"), "same native session resumed")
@@ -316,7 +363,8 @@ def main():
         print(json.dumps({"native_session_count": 1, "supervisor_restart": True, "parked_resume": True,
                           "raced_send_reply_stop": True, "keyed_stop_end": True, "revocation": True,
                           "ended_without_git": True, "profile_sign_in": preview["native_sign_in"],
-                          "pin_refusals": True, "typed_permission": True, "discovery_and_mcp_off": True,
+                          "pin_refusals": True, "expected_launch": True,
+                          "typed_permission": True, "discovery_and_mcp_off": True,
                           "habitat_hooks": bool(args.habitat_daemon_dir),
                           "loopback_model_requests": server.requests}))
     finally:

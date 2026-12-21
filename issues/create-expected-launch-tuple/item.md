@@ -2,7 +2,7 @@
 created: 2026-12-21
 updated: 2026-12-21
 type: feature
-status: open
+status: testing
 priority: normal
 reporter: conductor
 preparation: ready
@@ -23,8 +23,8 @@ Add an optional create-time **expected launch tuple** to the manual conversation
 
 ## Acceptance Criteria
 
-- [ ] Create with a matching tuple succeeds and records it; mismatch in each field is refused with a typed reason before any launch.
-- [ ] Same key + same tuple replays; same key + different tuple is a conflict.
-- [ ] Resume enforces the recorded tuple.
-- [ ] Capability discovery advertises the field; docs and consumer fixtures updated.
-- [ ] The tagged conversation smoke (standalone Pi, loopback model) exercises one matching and one mismatching create.
+- [x] Create with a matching tuple succeeds and records it; mismatch in each field is refused with a typed reason before any launch.
+- [x] Same key + same tuple replays; same key + different tuple is a conflict.
+- [x] Resume enforces the recorded tuple.
+- [x] Capability discovery advertises the field; docs and consumer fixtures updated.
+- [x] The tagged conversation smoke (standalone Pi, loopback model) exercises one matching and one mismatching create.
