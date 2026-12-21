@@ -9,15 +9,39 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
-- Linux installations can stage the upgrade from an isolated 0.29.1 home to
-  schema 5 without moving runs. Existing runs keep their original writers.
-  First installs can initialize an empty home without a predecessor executable.
+- On Linux, [stage the upgrade to isolated schema 5](docs/UPGRADE-ADMISSION.md) from an active isolated 0.29.1 home without moving runs or changing their writers, or initialize an empty home directly with `run init-isolated`.
 - Opt in to [terminal-free Pi workers](docs/STRUCTURED-PI.md) on Linux with a pinned structured profile. Workers keep running when their creator disconnects, and residents can land and resume rounds in the same native Pi session. Terminal profiles remain the default.
+- Parents of structured workers can inspect delivery receipts, answer typed native dialogs, and see pending decisions and exhausted model errors in run status without using a terminal.
+- [Manual Pi conversations](docs/RUN-CONVERSATION.md) are off by default; on Linux, a qualified pinned profile can opt in to private history, typed extension dialogs, Stop, and same-session resume in an existing workspace. Automated sends and blanket tool approvals are not supported.
+- The Codex app-server conversation adapter can preview native sign-in status for a pinned profile; opening Codex conversations, sending input, and launching structured Codex workers remain disabled.
+- The Claude Agent SDK helper can probe native subscription sign-in for qualification; neither conversations nor structured workers are enabled through it, and existing terminal Claude profiles are unchanged.
+- The Antigravity ACP adapter can preview native sign-in status for a pinned private profile; new conversations, import of existing sessions, and worker or automated input remain disabled.
+- Release maintainers can plan and cut from a named maintenance branch with `--branch` without merging it into the default branch.
 
 ### Changed
 
+- After isolated activation, use the router's run and transcript views instead of assuming records live under `runs/`; record and Pi transcript locators are relative to the logical Taskfleet home.
+- Terminal non-resident worktrees can be removed without an explicit merge when the checkout is clean and stash-free and both its HEAD and recorded branch are already contained in local Git refs; unproven work is preserved and the run is not marked merged.
+
 ### Fixed
+
+- Pi workers using the account's default agent directory can create child runs without a spurious `worker_model_required` refusal; custom directories still follow resolver policy.
 <!-- oss-changelog:unreleased-end -->
+
+## [0.29.1] - 2026-12-18
+
+### Added
+
+- On Linux, installers can activate isolated schema-4 storage from 0.28.0 or 0.28.1 without migrating runs. The staged admission gate checks and retains the legacy writer before changing the selector. Existing and late legacy runs stay in their original store; new runs from the router use a separate store.
+- On Linux, `taskfleet run init-isolated` lets an installer select isolated schema-4 storage for an empty home without shipping a legacy executable. Legacy runs created later stay visible, but the router refuses to manage them until an authenticated predecessor is enrolled.
+- Start an empty home directly in the isolated layout (`state-format-empty-home`).
+
+### Changed
+
+- Isolate incompatible run stores under one Taskfleet home (`state-format-stores`).
+- Qualify isolated schema 5 before enabling structured workers (`state-format-five`).
+- Qualify the isolated schema-4 transition for installers (`state-format-admission`).
+- Route commands and keyed retries to the original run store (`state-format-routing`).
 
 ## [0.29.0] - 2026-12-17
 
