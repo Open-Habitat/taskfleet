@@ -9,6 +9,15 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+### Changed
+
+### Fixed
+<!-- oss-changelog:unreleased-end -->
+
+## [0.30.0] - 2026-12-21
+
+### Added
+
 - On Linux, [stage the upgrade to isolated schema 5](docs/UPGRADE-ADMISSION.md) from an active isolated 0.29.1 home without moving runs or changing their writers, or initialize an empty home directly with `run init-isolated`.
 - Opt in to [terminal-free Pi workers](docs/STRUCTURED-PI.md) on Linux with a pinned structured profile. Workers keep running when their creator disconnects, and residents can land and resume rounds in the same native Pi session. Terminal profiles remain the default.
 - Parents of structured workers can inspect delivery receipts, answer typed native dialogs, and see pending decisions and exhausted model errors in run status without using a terminal.
@@ -17,16 +26,33 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - The Claude Agent SDK helper can probe native subscription sign-in for qualification; neither conversations nor structured workers are enabled through it, and existing terminal Claude profiles are unchanged.
 - The Antigravity ACP adapter can preview native sign-in status for a pinned private profile; new conversations, import of existing sessions, and worker or automated input remain disabled.
 - Release maintainers can plan and cut from a named maintenance branch with `--branch` without merging it into the default branch.
+- Discard preserved work automatically once every commit is already landed or published (`auto-discard-contained-work`).
+- Drive Antigravity ACP and adopt existing native session bindings (`conversation-acp`).
+- Qualify the Codex thread adapter for both conversation and worker controls (`conversation-codex`).
+- Run person-driven Pi conversations through the structured worker adapter (`conversation-pi`).
+- Use a pinned Claude Agent SDK permission helper in both roles (`conversation-claude`).
 
 ### Changed
 
 - After isolated activation, use the router's run and transcript views instead of assuming records live under `runs/`; record and Pi transcript locators are relative to the logical Taskfleet home.
 - Terminal non-resident worktrees can be removed without an explicit merge when the checkout is clean and stash-free and both its HEAD and recorded branch are already contained in local Git refs; unproven work is preserved and the run is not marked merged.
+- Drive Pi RPC with one activity and error source (`structured-pi-rpc`).
+- Enable opt-in terminal-free Pi runs and resident rounds (`structured-pi-release`).
+- Expose structured decisions, receipts and conversation references (`structured-controls`).
+- Fence borrowed workspaces and conversational sessions in format 5 (`conversation-state`).
+- Fence structured worker attempts in durable run state (`structured-attempt-state`).
+- Isolate incompatible run stores under one Taskfleet home (`state-format-stores`).
+- Keep worker pipes alive across run supervisor restarts (`structured-attempt-owner`).
+- Make structured commands recoverable without blind replay (`structured-delivery`).
+- Qualify isolated schema 5 before enabling structured workers (`state-format-five`).
+- Qualify the isolated schema-4 transition for installers (`state-format-admission`).
+- Route commands and keyed retries to the original run store (`state-format-routing`).
+- Run one pinned Codex app-server per attempt (`structured-codex`).
 
 ### Fixed
 
 - Pi workers using the account's default agent directory can create child runs without a spurious `worker_model_required` refusal; custom directories still follow resolver policy.
-<!-- oss-changelog:unreleased-end -->
+- Worker cannot create a child run: worker_model_required (`nested-create-model-required`).
 
 ## [0.29.1] - 2026-12-18
 
