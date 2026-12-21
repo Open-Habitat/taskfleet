@@ -48,10 +48,13 @@ def main():
     parser.add_argument("--opt-in", action="store_true", required=True)
     parser.add_argument("--habitat-daemon-dir", type=Path,
                         help="also pin unchanged process-extension.mjs and microsoft-permission.mjs from this source directory")
+    parser.add_argument("--pre-tuple-taskfleet", type=Path,
+                        help="also require a pre-tuple format-5 writer to refuse reattach")
     parser.add_argument("taskfleet", type=Path)
     parser.add_argument("pi", type=Path)
     args = parser.parse_args()
     binary = args.taskfleet.resolve(strict=True)
+    older = args.pre_tuple_taskfleet.resolve(strict=True) if args.pre_tuple_taskfleet else None
     pi = args.pi.resolve(strict=True)
     root = Path(tempfile.mkdtemp(prefix="tf-chat-", dir=os.environ.get("TMPDIR", "/var/tmp")))
     state, workspace, agent = (root / n for n in ("state", "workspace", "agent"))
@@ -241,6 +244,11 @@ def main():
         reader = None
         pid = int((record / "supervisor.pid").read_text().split()[0])
         send_exact(pid, process(pid)[1], [binary, "supervise", rid])
+        if older:
+            refused = call(older, "run", "reattach", rid, "--json", check=False)
+            assert refused.returncode == 1 and not refused.stdout, refused
+            assert json.loads(refused.stderr)["error"]["code"] == "conversation_inactive"
+            assert attempt()["claim"] == live["claim"]
         cli("run", "reattach", rid)
         assert attempt()["claim"] == live["claim"]
         reader = subprocess.Popen([binary, "run", "conversation", rid, "--follow", "--output", "jsonl"],
@@ -366,6 +374,7 @@ def main():
                           "pin_refusals": True, "expected_launch": True,
                           "typed_permission": True, "discovery_and_mcp_off": True,
                           "habitat_hooks": bool(args.habitat_daemon_dir),
+                          "older_writer_refused": True if older else None,
                           "loopback_model_requests": server.requests}))
     finally:
         if reader is not None and reader.poll() is None:

@@ -128,7 +128,9 @@ to replay or starting another supervisor. `idempotency_key_conflict` means
 that key identifies a different request; changing or omitting the tuple
 counts as a different request. `conversation_reserved` means the original
 operation is not published; do not generate a replacement key to get around
-it. Neither publication nor supervisor confirmation means ready for input.
+it. If the reservation persists after the creator exits, the consumer needs
+operator reconciliation; normal create does not rebuild abandoned staging.
+Neither publication nor supervisor confirmation means ready for input.
 
 `run show` returns the recorded tuple in `capabilities.expected_launch`, or
 `null` on an unbound conversation. A replacement supervisor can reconnect to
@@ -136,7 +138,9 @@ the existing owner; that does not launch a new Pi or resend input. Any actual
 launch, including explicit parked resume on the same native history, must
 still match the recorded tuple. A mismatch refused by `run resume-conversation`
 leaves the conversation parked. Stop and End remain available after policy
-withdrawal. With no tuple the previous create, replay and resume rules apply.
+withdrawal on a tuple-aware writer. Keep that writer until these conversations
+have ended: pre-tuple binaries cannot supervise or control the recorded route.
+With no tuple the previous create, replay and resume rules apply.
 
 These are launch pins, not an immutable snapshot of the native agent store,
 provider endpoint, extension dependencies or same-user files. The Settings
@@ -168,8 +172,10 @@ details stay on the private read and do not enter the event stream.
 
 To qualify the consumer hooks with the pinned standalone Pi, use
 `scripts/conversation-pi-smoke.py --opt-in --habitat-daemon-dir <source-dir> <built-taskfleet> <pinned-pi>`.
-Omit `--habitat-daemon-dir` for the self-contained fixture. The consumer
-variant uses a synthetic guarded tool, not a real integration or account.
+Omit `--habitat-daemon-dir` for the self-contained fixture. Optionally add
+`--pre-tuple-taskfleet <format-5-binary>` to also check that the older writer
+refuses supervisor replacement. The consumer variant uses a synthetic guarded
+tool, not a real integration or account.
 
 ### Codex qualification (input disabled)
 
