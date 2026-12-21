@@ -6,7 +6,7 @@ expression: "serde_json::to_string_pretty(&error).unwrap()"
 {
   "error": {
     "code": "structured_candidate_unqualified",
-    "message": "structured candidate 0: cannot verify the pinned standalone Pi executable or the private native agent directory"
+    "message": "structured candidate 0: Pi executable differs from its reviewed pin"
   },
   "schema_version": 1
 }
