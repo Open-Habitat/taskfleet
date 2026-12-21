@@ -83,6 +83,9 @@ pub(super) fn open_directory(
     if !path.is_absolute() {
         return Err("state root is not absolute".into());
     }
+    if private_count != 0 && path.parent().is_none() {
+        return Err("the filesystem root is not a private directory".into());
+    }
     let parts: Vec<_> = path.components().collect();
     for (index, part) in parts.iter().enumerate() {
         if let std::path::Component::Normal(name) = part {

@@ -112,6 +112,12 @@ mod tests {
             Probe::observe(&path, "pi_agent_dir", || panic!("missing store")),
             Probe::Unqualified
         ));
+        assert!(matches!(
+            Probe::observe(Path::new("/"), "pi_agent_dir", || panic!(
+                "nonprivate store"
+            )),
+            Probe::Unqualified
+        ));
         create();
         let probe = Probe::observe(&path, "pi_agent_dir", || Some(Status::Required));
         let m = path.metadata().unwrap();
