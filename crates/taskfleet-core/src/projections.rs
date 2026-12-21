@@ -165,6 +165,11 @@ fn check_conversation(path: &Path, m: &Manifest) -> Result<()> {
                 && c.revision > 0
                 && match c.phase {
                     crate::conversation::Phase::Starting => c.binding.is_none(),
+                    // End can fence a failed or not-yet-started attempt.
+                    crate::conversation::Phase::Ending | crate::conversation::Phase::Ended => c
+                        .binding
+                        .as_ref()
+                        .is_none_or(crate::conversation::NativeBinding::valid),
                     _ => c
                         .binding
                         .as_ref()

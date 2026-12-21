@@ -116,6 +116,18 @@ impl FakeOwner {
     }
 
     fn start(&self) {
+        self.start_child();
+        self.attempt(AttemptChange::SessionBound {
+            observation: OwnerObservation {
+                invocation_id: self.invocation(),
+                seq: 2,
+            },
+            session: self.binding.session.clone(),
+        })
+        .unwrap();
+    }
+
+    fn start_child(&self) {
         self.attempt(AttemptChange::Prepared {
             candidate: AttemptCandidate {
                 candidate_index: 0,
@@ -164,14 +176,6 @@ impl FakeOwner {
             },
         })
         .unwrap();
-        self.attempt(AttemptChange::SessionBound {
-            observation: OwnerObservation {
-                invocation_id,
-                seq: 2,
-            },
-            session: self.binding.session.clone(),
-        })
-        .unwrap();
     }
 
     fn control(&self, fact: crate::structured::AttemptControlFact) -> Result<()> {
@@ -217,6 +221,31 @@ impl FakeOwner {
         .unwrap();
         self.transition(Change::Park).unwrap();
     }
+}
+
+#[test]
+fn conversation_can_end_after_child_exits_before_binding() {
+    let home = tempfile::tempdir().unwrap();
+    let owner = FakeOwner::new(home.path());
+    owner.start_child();
+    let invocation_id = owner.invocation();
+    owner.append("worker.exited", json!({
+        "attempt": 0, "exit_code": 2,
+        "structured_exit": {"epoch": owner.epoch, "observation": {"invocation_id": invocation_id, "seq": 2}}
+    })).unwrap();
+    owner
+        .attempt(AttemptChange::Contained {
+            invocation_id: Some(invocation_id),
+        })
+        .unwrap();
+    owner.transition(Change::EndRequested).unwrap();
+    assert_eq!(owner.state().phase, Phase::Ending);
+    owner.transition(Change::End).unwrap();
+    let manifest = read_manifest(&owner.paths).unwrap();
+    assert_eq!(manifest.status, crate::Status::Cancelled);
+    let chat = manifest.conversation.unwrap();
+    assert_eq!(chat.phase, Phase::Ended);
+    assert!(chat.binding.is_none());
 }
 
 #[test]

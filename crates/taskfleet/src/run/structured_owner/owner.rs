@@ -771,18 +771,21 @@ pub(super) fn held_exec(paths: &RunPaths, generation: Uuid) -> Result<(), CliErr
         // This is the single-threaded held-exec shim, not the owner process.
         unsafe { libc::umask(0o077) };
         let expected = pi::verify_session(paths, &checkout)?;
-        let mut probe = Command::new(path);
-        probe
-            .current_dir(&paths.root)
-            .env_clear()
-            .env("PATH", "/usr/bin:/bin")
-            .env("HOME", &paths.root)
-            .arg("--version");
-        pi::check_version(probe)?;
-        verify_executable()?;
         cmd.env("HOME", &paths.root);
         if pi::native(&candidate) {
+            // The standalone release bytes are the identity; that build's
+            // embedded --version can report 0.0.0.
             pi::verify_release(&candidate)?;
+        } else {
+            let mut probe = Command::new(path);
+            probe
+                .current_dir(&paths.root)
+                .env_clear()
+                .env("PATH", "/usr/bin:/bin")
+                .env("HOME", &paths.root)
+                .arg("--version");
+            pi::check_version(probe)?;
+            verify_executable()?;
         }
         if pi::released(&candidate) {
             let root = super::outbox::root(paths);

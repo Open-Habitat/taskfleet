@@ -12,6 +12,8 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ### Changed
 
 ### Fixed
+
+- Start manual conversations with the pinned standalone Pi release, and allow End to close a conversation even if Pi exited before it opened a session.
 <!-- oss-changelog:unreleased-end -->
 
 ## [0.30.0] - 2026-12-21
