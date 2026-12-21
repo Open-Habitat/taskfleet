@@ -67,9 +67,9 @@ fn native_release(c: &AttemptCandidate, policy: &str, caps: &[&str]) -> bool {
         && c.settings_sources
             .first()
             .is_some_and(|p| Path::new(p).is_absolute())
-        && ((policy == CHAT_EXTENSIONS && !extension_pairs(c).is_empty())
+        && ((policy == CHAT_EXTENSIONS && !extension_sources(c).is_empty())
             || (policy != CHAT_EXTENSIONS && matches!(c.settings_sources.len(), 1 | 3)))
-        && validate_pins(extension_pairs(c), policy == CHAT_EXTENSIONS).is_ok()
+        && validate_pins(extension_sources(c), policy == CHAT_EXTENSIONS).is_ok()
         && c.capabilities
             .iter()
             .map(String::as_str)
@@ -79,7 +79,7 @@ fn native_release(c: &AttemptCandidate, policy: &str, caps: &[&str]) -> bool {
 
 // The recorded sources hold the native agent directory, ordered path/digest
 // pairs, then an optional launch identity tag. No environment values are stored.
-fn extension_pairs(c: &AttemptCandidate) -> &[String] {
+fn extension_sources(c: &AttemptCandidate) -> &[String] {
     let sources = c.settings_sources.get(1..).unwrap_or_default();
     if c.trust_policy == CHAT_EXTENSIONS {
         sources
@@ -91,6 +91,11 @@ fn extension_pairs(c: &AttemptCandidate) -> &[String] {
     }
 }
 
+fn extension_pairs(c: &AttemptCandidate) -> &[[String; 2]] {
+    // Only read the inventory from an already qualified candidate.
+    extension_sources(c).as_chunks::<2>().0
+}
+
 fn habitat_identity(c: &AttemptCandidate) -> bool {
     c.trust_policy == CHAT_EXTENSIONS
         && c.settings_sources
@@ -99,11 +104,12 @@ fn habitat_identity(c: &AttemptCandidate) -> bool {
 }
 
 fn validate_pins(pairs: &[String], manual: bool) -> Result<(), String> {
-    if !pairs.len().is_multiple_of(2) || pairs.len() / 2 > MAX_EXTENSIONS {
+    let (pairs, remainder) = pairs.as_chunks::<2>();
+    if !remainder.is_empty() || pairs.len() > MAX_EXTENSIONS {
         return Err("invalid recorded Pi extension list".into());
     }
     let mut paths = BTreeSet::new();
-    for pair in pairs.chunks_exact(2) {
+    for pair in pairs {
         let path = Path::new(&pair[0]);
         let suffix = path.extension().and_then(|e| e.to_str());
         if !path.is_absolute()
@@ -131,7 +137,7 @@ fn validate_pins(pairs: &[String], manual: bool) -> Result<(), String> {
 
 pub(super) fn extension_inventory(c: &AttemptCandidate) -> serde_json::Value {
     json!(extension_pairs(c)
-        .chunks_exact(2)
+        .iter()
         .map(|p| json!({"path":p[0], "sha256":p[1]}))
         .collect::<Vec<_>>())
 }
@@ -225,16 +231,15 @@ fn qualify(
         }
         args => (args, false),
     };
-    if !args.len().is_multiple_of(4)
-        || args.len() / 4 > if interactive { MAX_EXTENSIONS } else { 1 }
-    {
+    let (args, remainder) = args.as_chunks::<4>();
+    if !remainder.is_empty() || args.len() > if interactive { MAX_EXTENSIONS } else { 1 } {
         return Err(reject(if interactive {
             "supply up to eight --extension PATH --extension-sha256 DIGEST pairs"
         } else {
             "extra arguments are forbidden except one explicitly pinned extension"
         }));
     }
-    for pair in args.chunks_exact(4) {
+    for pair in args {
         if pair[0] != "--extension" || pair[2] != "--extension-sha256" {
             return Err(reject(
                 "only --extension PATH --extension-sha256 DIGEST pairs are allowed after the model",
@@ -245,7 +250,7 @@ fn qualify(
     }
     validate_pins(&c.settings_sources[1..], interactive).map_err(|why| reject(&why))?;
     if interactive
-        && (identity || args.len() > 4 || args.get(1).is_some_and(|p| p.ends_with(".mjs")))
+        && (identity || args.len() > 1 || validate_pins(&c.settings_sources[1..], false).is_err())
     {
         c.trust_policy = CHAT_EXTENSIONS.into();
         if identity {
@@ -269,7 +274,8 @@ pub(super) fn verify_release(c: &AttemptCandidate) -> Result<(), CliError> {
     let dir = Path::new(&c.settings_sources[0]);
     writer_fence::open_directory(dir, 1, false).map_err(|why| {
         error(format!(
-            "cannot verify native Pi agent directory {dir:?}: {why}"
+            "cannot verify native Pi agent directory {:?}: {why}",
+            c.settings_sources[0]
         ))
     })?;
     if !path.is_absolute()
@@ -281,7 +287,7 @@ pub(super) fn verify_release(c: &AttemptCandidate) -> Result<(), CliError> {
     {
         return Err(error("Pi executable differs from its reviewed pin"));
     }
-    for pair in extension_pairs(c).chunks_exact(2) {
+    for pair in extension_pairs(c) {
         let ext = Path::new(&pair[0]);
         verify_extension(ext, &pair[1], conversation(c)).map_err(|why| {
             CliError::user(
@@ -464,7 +470,7 @@ pub(super) fn configure(
     .arg("--agent-dir");
     if native(c) {
         cmd.arg(&c.settings_sources[0]);
-        for pair in extension_pairs(c).chunks_exact(2) {
+        for pair in extension_pairs(c) {
             cmd.args(["--extension", &pair[0]]);
         }
     } else {
@@ -1188,7 +1194,7 @@ mod tests {
             extension_inventory(&c)[1]["path"],
             "/private/hooks/process.ts"
         );
-        assert!(validate_pins(extension_pairs(&c), false).is_err());
+        assert!(validate_pins(extension_sources(&c), false).is_err());
         c.settings_sources[3] = c.settings_sources[1].clone();
         assert!(!conversation(&c));
         c.settings_sources[3] = "/private/hooks/process.ts".into();
