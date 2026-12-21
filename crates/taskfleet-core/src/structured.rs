@@ -33,6 +33,7 @@ impl WorkerTransport {
 pub const PI_WORKER_TRUST: &str = "native-profile-no-project-code-v1";
 /// Trust contract for the manual-only native Pi conversation owner.
 pub const PI_CONVERSATION_TRUST: &str = "pi-rpc-manual-conversation-v1";
+pub const PI_CONVERSATION_EXTENSIONS_TRUST: &str = "pi-rpc-manual-conversation-extensions-v1";
 
 /// Namespace of a single writer, including the state root (not just the run).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

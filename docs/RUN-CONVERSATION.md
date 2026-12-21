@@ -56,6 +56,35 @@ questions or confirmations; this is **not** a universal tool permission gate.
 No automatic origin, live steering, follow-up, attachments or model switching
 is enabled by this profile.
 
+### Opt in to reviewed Pi extensions
+
+Append up to eight `"--extension", "/absolute/path/hook.mjs", "--extension-sha256", "<sha256>"`
+pairs to the Pi `command` array, in launch order. `.ts` and `.mjs` files are
+supported; discovery and MCP remain disabled. Use canonical paths to same-user
+0600 regular files in same-user 0700 directories, without symlinked or
+untrusted ancestors. A missing, changed or invalid pin refuses create or
+resume, and the attempt owner rechecks before launching Pi. `run show`
+reports the recorded paths and hashes in `capabilities.pinned_extensions`;
+this is the launch list, not a readiness signal. Use self-contained,
+reviewed code (including its use of Pi and built-in runtime APIs). These pins
+cover entry files only; they are not a sandbox or a way to pin arbitrary
+imports and packages.
+
+The Habitat process companion and Microsoft permission hook can be loaded
+as individual pinned `.mjs` files. For the companion's session checks, append
+`"--extension-launch-identity", "open-habitat"` after the pins. Taskfleet
+then derives `OPEN_HABITAT_CONVERSATION_ID` from the exact native Pi session
+and `OPEN_HABITAT_LAUNCH_GENERATION` from the current attempt, not inherited
+environment values. It does not configure Habitat membership, a process
+socket, a process-manager package or any integrations. See the `run dialog`
+and `run reply` flow below: a Pi confirmation uses a JSON boolean. Extension
+details stay on the private read and do not enter the event stream.
+
+To qualify the consumer hooks with the pinned standalone Pi, use
+`scripts/conversation-pi-smoke.py --opt-in --habitat-daemon-dir <source-dir> <built-taskfleet> <pinned-pi>`.
+Omit `--habitat-daemon-dir` for the self-contained fixture. The consumer
+variant uses a synthetic guarded tool, not a real integration or account.
+
 ### Codex qualification (input disabled)
 
 Codex uses the same commands and the existing stdio app-server adapter. It

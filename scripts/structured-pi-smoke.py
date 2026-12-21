@@ -88,14 +88,15 @@ class Model(BaseHTTPRequestHandler):
             return
         self.server.requests += 1
         request = json.loads(self.rfile.read(size))
-        if not any(t.get("function", {}).get("name") == "smoke_step"
+        tool = getattr(self.server, "fixture_tool", "smoke_step")
+        if not any(t.get("function", {}).get("name") == tool
                    for t in request.get("tools", [])):
             self.send_error(400)
             return
         after_tool = request["messages"][-1].get("role") == "tool"
         delta = {"content": "OK"} if after_tool else {"tool_calls": [
             {"index": 0, "id": "call_smoke", "type": "function",
-             "function": {"name": "smoke_step", "arguments": "{}"}}]}
+             "function": {"name": tool, "arguments": "{}"}}]}
         chunk = {"id": "chatcmpl-smoke", "object": "chat.completion.chunk",
                  "created": 1, "model": "local-smoke"}
         self.send_response(200)

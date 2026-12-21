@@ -974,6 +974,9 @@ pub(crate) fn effective(
         "policy": if allowed { "permitted" } else { "revoked" },
         "features": features(&a.candidate, allowed, a.session.is_some()), "model": a.candidate.model});
     if let Some(chat) = chat {
+        if pi::conversation(&a.candidate) {
+            view["pinned_extensions"] = pi::extension_inventory(&a.candidate);
+        }
         if acp::recorded(&a.candidate) {
             // An Idle projection survives an owner crash, and Bind precedes
             // Authorize. Neither proves that a cutover can dispatch input.

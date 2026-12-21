@@ -278,7 +278,11 @@ fn read_run(paths: &RunPaths, id: &str, deadline: Instant) -> Result<RunFacts, C
         let settled = quiescent
             && if manifest.kind == taskfleet_core::Kind::Conversation {
                 attempt.is_some_and(|a| {
-                    a.candidate.trust_policy == taskfleet_core::structured::PI_CONVERSATION_TRUST
+                    matches!(
+                        a.candidate.trust_policy.as_str(),
+                        taskfleet_core::structured::PI_CONVERSATION_TRUST
+                            | taskfleet_core::structured::PI_CONVERSATION_EXTENSIONS_TRUST
+                    )
                 }) && manifest.conversation.as_ref().is_some_and(|c| {
                     c.phase == taskfleet_core::conversation::Phase::Ended
                         && c.revision <= manifest.applied_seq

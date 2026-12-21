@@ -9,6 +9,8 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- Manual Pi conversations can load explicitly pinned approval and process extensions and surface their permission questions without enabling extension discovery or MCP.
+
 ### Changed
 
 ### Fixed

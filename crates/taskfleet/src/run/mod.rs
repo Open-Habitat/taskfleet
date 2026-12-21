@@ -194,7 +194,8 @@ pub enum RunAction {
         /// `$TASKFLEET_HOME/config.toml`.
         /// Overrides environment and
         /// repository/user defaults. Conflicts with the legacy `--harness`
-        /// alias at the same precedence level.
+        /// alias at the same precedence level. Manual Pi conversations only
+        /// load extensions explicitly pinned in this profile.
         #[arg(long)]
         profile: Option<String>,
         /// Per-run workspace default for a Taskfleet worker whose selected

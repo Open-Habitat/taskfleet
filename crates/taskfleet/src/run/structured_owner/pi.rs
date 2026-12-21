@@ -3,7 +3,7 @@
 
 use std::collections::BTreeSet;
 use std::io::{BufRead, BufReader, Read, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
 
@@ -30,6 +30,11 @@ const RELEASE_DIGEST: &str = "751cbf0ae60a3783a90c9490798cfdd79fa2e49fda1125ea8a
 const RELEASE_DIGEST: &str = "";
 
 const CHAT: &str = taskfleet_core::structured::PI_CONVERSATION_TRUST;
+// A separate policy prevents a writer that only understands the legacy
+// single-.ts shape from launching a new extension set as a legacy profile.
+const CHAT_EXTENSIONS: &str = taskfleet_core::structured::PI_CONVERSATION_EXTENSIONS_TRUST;
+const HABITAT_IDENTITY: &str = "open-habitat";
+const MAX_EXTENSIONS: usize = 8;
 const CHAT_CAPS: &[&str] = &[
     "interactive",
     "resume",
@@ -44,7 +49,7 @@ pub(super) fn released(c: &AttemptCandidate) -> bool {
 }
 
 pub(super) fn conversation(c: &AttemptCandidate) -> bool {
-    native_release(c, CHAT, CHAT_CAPS)
+    native_release(c, CHAT, CHAT_CAPS) || native_release(c, CHAT_EXTENSIONS, CHAT_CAPS)
 }
 
 pub(super) fn native(c: &AttemptCandidate) -> bool {
@@ -58,16 +63,91 @@ fn native_release(c: &AttemptCandidate, policy: &str, caps: &[&str]) -> bool {
         && c.trust_policy == policy
         && c.executable_digest == RELEASE_DIGEST
         && !RELEASE_DIGEST.is_empty()
-        && matches!(c.settings_sources.len(), 1 | 3)
-        && std::path::Path::new(&c.settings_sources[0]).is_absolute()
-        && (c.settings_sources.len() == 1
-            || (std::path::Path::new(&c.settings_sources[1]).is_absolute()
-                && valid_digest(&c.settings_sources[2])))
+        && c.settings_sources
+            .first()
+            .is_some_and(|p| Path::new(p).is_absolute())
+        && ((policy == CHAT_EXTENSIONS && !extension_pairs(c).is_empty())
+            || (policy != CHAT_EXTENSIONS && matches!(c.settings_sources.len(), 1 | 3)))
+        && validate_pins(extension_pairs(c), policy == CHAT_EXTENSIONS).is_ok()
         && c.capabilities
             .iter()
             .map(String::as_str)
             .eq(caps.iter().copied())
         && parse_model(&c.model).is_some()
+}
+
+// The recorded sources hold the native agent directory, ordered path/digest
+// pairs, then an optional launch identity tag. No environment values are stored.
+fn extension_pairs(c: &AttemptCandidate) -> &[String] {
+    let sources = c.settings_sources.get(1..).unwrap_or_default();
+    if c.trust_policy == CHAT_EXTENSIONS {
+        sources
+            .split_last()
+            .filter(|(tag, _)| tag.as_str() == HABITAT_IDENTITY)
+            .map_or(sources, |(_, pairs)| pairs)
+    } else {
+        sources
+    }
+}
+
+fn habitat_identity(c: &AttemptCandidate) -> bool {
+    c.trust_policy == CHAT_EXTENSIONS
+        && c.settings_sources
+            .last()
+            .is_some_and(|s| s == HABITAT_IDENTITY)
+}
+
+fn validate_pins(pairs: &[String], manual: bool) -> Result<(), String> {
+    if !pairs.len().is_multiple_of(2) || pairs.len() / 2 > MAX_EXTENSIONS {
+        return Err("invalid recorded Pi extension list".into());
+    }
+    let mut paths = BTreeSet::new();
+    for pair in pairs.chunks_exact(2) {
+        let path = Path::new(&pair[0]);
+        let suffix = path.extension().and_then(|e| e.to_str());
+        if !path.is_absolute()
+            || pair[0].chars().any(char::is_control)
+            || !(suffix == Some("ts") || manual && suffix == Some("mjs"))
+        {
+            return Err(format!(
+                "expected a canonical absolute {} extension file, got {:?}",
+                if manual { ".ts or .mjs" } else { ".ts" },
+                pair[0]
+            ));
+        }
+        if !paths.insert(path) {
+            return Err(format!("duplicate Pi extension path: {:?}", pair[0]));
+        }
+        if !valid_digest(&pair[1]) {
+            return Err(format!(
+                "Pi extension {:?} requires a 64-digit lowercase SHA-256 pin",
+                pair[0]
+            ));
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn extension_inventory(c: &AttemptCandidate) -> serde_json::Value {
+    json!(extension_pairs(c)
+        .chunks_exact(2)
+        .map(|p| json!({"path":p[0], "sha256":p[1]}))
+        .collect::<Vec<_>>())
+}
+
+pub(super) fn configure_extension_identity(
+    cmd: &mut Command,
+    c: &AttemptCandidate,
+    session: &AttemptSession,
+    generation: Uuid,
+) {
+    if habitat_identity(c) {
+        cmd.env(
+            "OPEN_HABITAT_CONVERSATION_ID",
+            format!("pi:{}", session.session_id),
+        )
+        .env("OPEN_HABITAT_LAUNCH_GENERATION", generation.to_string());
+    }
 }
 
 fn parse_model(value: &str) -> Option<(&str, &str)> {
@@ -135,35 +215,62 @@ fn qualify(
         c.capabilities = CHAT_CAPS.iter().map(|s| (*s).into()).collect();
     }
     c.settings_sources = vec![agent_dir.clone()];
-    match remaining {
-        [] => (),
-        [flag, path, digest_flag, digest]
-            if flag == "--extension" && digest_flag == "--extension-sha256" =>
-        {
-            c.settings_sources.extend([path.clone(), digest.clone()]);
+    let (args, identity) = match remaining {
+        [args @ .., flag, identity] if interactive && flag == "--extension-launch-identity" => {
+            if identity != HABITAT_IDENTITY || args.is_empty() {
+                return Err(reject("--extension-launch-identity requires pinned extensions and the value open-habitat"));
+            }
+            (args, true)
         }
-        _ => {
+        args => (args, false),
+    };
+    if !args.len().is_multiple_of(4)
+        || args.len() / 4 > if interactive { MAX_EXTENSIONS } else { 1 }
+    {
+        return Err(reject(if interactive {
+            "supply up to eight --extension PATH --extension-sha256 DIGEST pairs"
+        } else {
+            "extra arguments are forbidden except one explicitly pinned extension"
+        }));
+    }
+    for pair in args.chunks_exact(4) {
+        if pair[0] != "--extension" || pair[2] != "--extension-sha256" {
             return Err(reject(
-                "extra arguments are forbidden except one explicitly pinned extension",
-            ))
+                "only --extension PATH --extension-sha256 DIGEST pairs are allowed after the model",
+            ));
+        }
+        c.settings_sources
+            .extend([pair[1].clone(), pair[3].clone()]);
+    }
+    validate_pins(&c.settings_sources[1..], interactive).map_err(|why| reject(&why))?;
+    if interactive
+        && (identity || args.len() > 4 || args.get(1).is_some_and(|p| p.ends_with(".mjs")))
+    {
+        c.trust_policy = CHAT_EXTENSIONS.into();
+        if identity {
+            c.settings_sources.push(HABITAT_IDENTITY.into());
         }
     }
     c.model.clone_from(model);
     if !native(&c) {
-        return Err(reject(
-            "this executable tuple is not supported on this platform",
-        ));
+        return Err(reject("require a pinned standalone Pi executable on a supported platform and an absolute native agent directory"));
     }
-    verify_release(&c).map_err(|_| reject("cannot verify the pinned standalone Pi executable or the private native agent directory"))?;
+    verify_release(&c).map_err(|why| reject(&why.message))?;
     Ok(c)
 }
 
 pub(super) fn verify_release(c: &AttemptCandidate) -> Result<(), CliError> {
     use std::os::unix::fs::PermissionsExt;
-    use std::path::Path;
+    if !native(c) {
+        return Err(error("unrecognized pinned Pi route"));
+    }
     let path = Path::new(&c.executable);
     let dir = Path::new(&c.settings_sources[0]);
-    writer_fence::open_directory(dir, 1, false).map_err(error)?;
+    writer_fence::open_directory(dir, 1, false).map_err(|why| {
+        error(format!(
+            "cannot verify native Pi agent directory {dir:?}: {why}"
+        ))
+    })?;
     if !path.is_absolute()
         || path.canonicalize().map_err(error)? != path
         || !path
@@ -173,27 +280,51 @@ pub(super) fn verify_release(c: &AttemptCandidate) -> Result<(), CliError> {
     {
         return Err(error("Pi executable differs from its reviewed pin"));
     }
-    if let [_, extension, pin] = c.settings_sources.as_slice() {
-        let ext = Path::new(extension);
-        let parent = ext
-            .parent()
-            .ok_or_else(|| error("no extension parent directory"))?;
-        let fd = writer_fence::open_directory(parent, 1, false).map_err(error)?;
-        let name = ext
-            .file_name()
-            .and_then(|n| n.to_str())
-            .ok_or_else(|| error("invalid extension filename"))?;
-        if ext.extension().and_then(|e| e.to_str()) != Some("ts") {
-            return Err(error("expected one pinned .ts extension file"));
-        }
-        let mut file = writer_fence::open_at(&fd, name, libc::O_RDONLY | libc::O_NONBLOCK, 0)?;
-        ensure_private_file(&file)?;
-        if super::digest(&mut file)? != *pin {
-            return Err(error("Pi extension differs from its recorded pin"));
-        }
+    for pair in extension_pairs(c).chunks_exact(2) {
+        let ext = Path::new(&pair[0]);
+        verify_extension(ext, &pair[1], conversation(c)).map_err(|why| {
+            CliError::user(
+                "pi_extension_unverified",
+                format!("Pi extension {:?}: {}", pair[0], why.message),
+            )
+        })?;
     }
     Ok(())
 }
+fn verify_extension(path: &Path, pin: &str, manual: bool) -> Result<(), CliError> {
+    use std::os::unix::fs::MetadataExt;
+    let parent = path
+        .parent()
+        .ok_or_else(|| error("missing parent directory"))?;
+    let fd = writer_fence::open_directory(parent, 1, false).map_err(error)?;
+    if manual {
+        // Pi reopens this path after exec. The reviewed operator/Unix owner
+        // must not replace it; no other unprivileged user may swap an ancestor.
+        for dir in parent.ancestors() {
+            let m = dir.symlink_metadata().map_err(error)?;
+            if !m.is_dir()
+                || (m.uid() != 0 && m.uid() != super::uid())
+                || (m.mode() & 0o022 != 0 && m.mode() & 0o1000 == 0)
+            {
+                return Err(error("extension has an untrusted ancestor directory"));
+            }
+        }
+    }
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| error("invalid filename"))?;
+    let mut file = writer_fence::open_at(&fd, name, libc::O_RDONLY | libc::O_NONBLOCK, 0)?;
+    ensure_private_file(&file)?;
+    if manual && path.canonicalize().map_err(error)?.as_os_str() != path.as_os_str() {
+        return Err(error("extension path must be canonical"));
+    }
+    if super::digest(&mut file)? != pin {
+        return Err(error("SHA-256 differs from its recorded pin"));
+    }
+    Ok(())
+}
+
 use crate::run::transcripts::STRUCTURED_PI_FILE as SESSION;
 const CONFIG: &str = "pi-rpc-config";
 const CAPS: &[&str] = &["correlated-delivery", "typed-dialog", "worker-v1"];
@@ -332,8 +463,8 @@ pub(super) fn configure(
     .arg("--agent-dir");
     if native(c) {
         cmd.arg(&c.settings_sources[0]);
-        if let [_, extension, _] = c.settings_sources.as_slice() {
-            cmd.args(["--extension", extension]);
+        for pair in extension_pairs(c).chunks_exact(2) {
+            cmd.args(["--extension", &pair[0]]);
         }
     } else {
         cmd.arg(paths.root.join(CONFIG));
@@ -1001,6 +1132,59 @@ fn classify(value: &Value) -> FixtureActivity {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn manual_extension_pins_are_ordered_and_do_not_expand_worker_permissions() {
+        let pin = "a".repeat(64);
+        let mut c = candidate("/opt/pi", RELEASE_DIGEST.into());
+        c.trust_policy = CHAT_EXTENSIONS.into();
+        c.capabilities = CHAT_CAPS.iter().map(|s| (*s).into()).collect();
+        c.settings_sources = vec![
+            "/private/agent".into(),
+            "/private/hooks/guard.mjs".into(),
+            pin.clone(),
+            "/private/hooks/process.ts".into(),
+            pin.clone(),
+            HABITAT_IDENTITY.into(),
+        ];
+        assert_eq!(conversation(&c), !RELEASE_DIGEST.is_empty());
+        assert!(!released(&c));
+        assert!(habitat_identity(&c));
+        assert_eq!(
+            extension_inventory(&c)[0]["path"],
+            "/private/hooks/guard.mjs"
+        );
+        assert_eq!(
+            extension_inventory(&c)[1]["path"],
+            "/private/hooks/process.ts"
+        );
+        assert!(validate_pins(extension_pairs(&c), false).is_err());
+        c.settings_sources[3] = c.settings_sources[1].clone();
+        assert!(!conversation(&c));
+        c.settings_sources[3] = "/private/hooks/process.ts".into();
+        c.settings_sources[4] = "unpinned".into();
+        assert!(!conversation(&c));
+    }
+
+    #[test]
+    fn manual_extension_refuses_symlinks_and_changed_bytes() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        let directory = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let file = directory.path().join("guard.mjs");
+        std::fs::write(&file, b"reviewed").unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let pin = format!("{:x}", Sha256::digest(b"reviewed"));
+        verify_extension(&file, &pin, true).unwrap();
+        let link = directory.path().join("other.mjs");
+        symlink(&file, &link).unwrap();
+        assert!(verify_extension(&link, &pin, true).is_err());
+        std::fs::write(&file, b"changed").unwrap();
+        assert!(verify_extension(&file, &pin, true)
+            .unwrap_err()
+            .message
+            .contains("SHA-256"));
+    }
 
     #[test]
     fn pacing_coalesces_activity_and_latches_shutdown_with_no_metadata_leak() {

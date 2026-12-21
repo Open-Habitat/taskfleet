@@ -651,7 +651,7 @@ expression: value
         "long": "profile",
         "long_aliases": [],
         "short_aliases": [],
-        "help": "Select a user-owned executable profile from `$TASKFLEET_HOME/config.toml`. Overrides environment and repository/user defaults. Conflicts with the legacy `--harness` alias at the same precedence level",
+        "help": "Select a user-owned executable profile from `$TASKFLEET_HOME/config.toml`. Overrides environment and repository/user defaults. Conflicts with the legacy `--harness` alias at the same precedence level. Manual Pi conversations only load extensions explicitly pinned in this profile",
         "value_names": [
           "PROFILE"
         ],

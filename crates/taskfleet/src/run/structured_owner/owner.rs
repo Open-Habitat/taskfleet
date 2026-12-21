@@ -804,6 +804,7 @@ pub(super) fn held_exec(paths: &RunPaths, generation: Uuid) -> Result<(), CliErr
                 );
         }
         pi::configure(&mut cmd, paths, &expected, &candidate);
+        pi::configure_extension_identity(&mut cmd, &candidate, &expected, generation);
     } else if codex::qualified(&candidate) || codex::conversation(&candidate) {
         unsafe { libc::umask(0o077) };
         let native_home = if codex::conversation(&candidate) {

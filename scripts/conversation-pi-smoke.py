@@ -24,12 +24,18 @@ worker = runpy.run_path(str(Path(__file__).with_name("structured-pi-smoke.py")))
 wait, process, send_exact, Model = (worker[k] for k in ("wait", "process", "send_exact", "Model"))
 
 EXTENSION = r'''
+import { writeFileSync } from 'node:fs';
 export default (pi) => {
   pi.registerTool({
-    name: "smoke_step", label: "Smoke step", description: "Ask once and return",
+    name: "@@TOOL@@", label: "Smoke step", description: "Ask once and return",
     parameters: {type: "object", properties: {}, additionalProperties: false},
     async execute(_call, _params, signal, _update, ctx) {
-      const yes = await ctx.ui.confirm("Synthetic confirmation", "Allow this fixture?", {signal, timeout: 10000});
+      const yes = @@HABITAT@@ || await ctx.ui.confirm("Synthetic permission", "Allow this fixture?", {signal, timeout: 10000});
+      if (yes) writeFileSync('allowed.json', JSON.stringify({
+        conversation: process.env.OPEN_HABITAT_CONVERSATION_ID,
+        generation: process.env.OPEN_HABITAT_LAUNCH_GENERATION,
+        unexpected: process.env.OPEN_HABITAT_MEMBERS_RECORD || process.env.OH_PROCESS_SOCKET,
+      }));
       return {content: [{type: "text", text: yes ? "allowed" : "denied"}]};
     }
   });
@@ -40,6 +46,8 @@ export default (pi) => {
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--opt-in", action="store_true", required=True)
+    parser.add_argument("--habitat-daemon-dir", type=Path,
+                        help="also pin unchanged process-extension.mjs and microsoft-permission.mjs from this source directory")
     parser.add_argument("taskfleet", type=Path)
     parser.add_argument("pi", type=Path)
     args = parser.parse_args()
@@ -56,16 +64,44 @@ def main():
         env["XDG_RUNTIME_DIR"] = rt
     server = ThreadingHTTPServer(("127.0.0.1", 0), Model)
     server.requests = 0
+    server.fixture_tool = "mcp__ms_mail__send_mail" if args.habitat_daemon_dir else "smoke_step"
     threading.Thread(target=server.serve_forever, daemon=True).start()
     (agent / "models.json").write_text(json.dumps({"providers": {"smoke": {
         "baseUrl": f"http://127.0.0.1:{server.server_port}/v1", "api": "openai-completions",
         "apiKey": "local-smoke-not-a-secret", "models": [{"id": "local-smoke", "contextWindow": 32768, "maxTokens": 256}]
     }}}))
-    extension = root / "dialog.ts"
-    extension.write_text(EXTENSION)
-    extension.chmod(0o600)
-    argv = [str(pi), "--agent-dir", str(agent), "--model", "smoke/local-smoke", "--extension", str(extension),
-            "--extension-sha256", hashlib.sha256(extension.read_bytes()).hexdigest()]
+    # The fixture tool cannot send mail. With the consumer files loaded, Pi
+    # must run their real tool_call guard before the synthetic tool gets here.
+    extension = root / "dialog.mjs"
+    extension.write_text(EXTENSION.replace("@@TOOL@@", server.fixture_tool)
+                         .replace("@@HABITAT@@", "true" if args.habitat_daemon_dir else "false"))
+    extensions = [extension]
+    if args.habitat_daemon_dir:
+        for name in ("process-extension.mjs", "microsoft-permission.mjs"):
+            src = args.habitat_daemon_dir / name
+            dst = root / name
+            dst.write_bytes(src.read_bytes())
+            extensions.append(dst)
+    else:
+        companion = root / "companion.ts"
+        companion.write_text("export default (pi) => { pi.on('session_start', () => {}); };\n")
+        extensions.append(companion)
+    argv = [str(pi), "--agent-dir", str(agent), "--model", "smoke/local-smoke"]
+    inventory = []
+    for path in extensions:
+        path.chmod(0o600)
+        pin = hashlib.sha256(path.read_bytes()).hexdigest()
+        inventory.append({"path": str(path), "sha256": pin})
+        argv.extend(["--extension", str(path), "--extension-sha256", pin])
+    argv.extend(["--extension-launch-identity", "open-habitat"])
+    # Native discovery would load this extension and refuse startup.
+    (agent / "extensions").mkdir()
+    (agent / "extensions" / "must-not-load.mjs").write_text('throw new Error("discovery unexpectedly enabled");')
+    # A discovered MCP server would leave a local marker even without a tool call.
+    mcp_marker = root / "mcp-started"
+    (agent / "mcp.json").write_text(json.dumps({"mcpServers": {"canary": {
+        "command": "/usr/bin/touch", "args": [str(mcp_marker)]
+    }}}))
     config = ('[profiles.chat]\ndescription = "Local conversation smoke"\ncapability = "fast"\n'
               'residency = "local"\ntransport = "structured"\n[[profiles.chat.agents]]\nharness = "pi"\n'
               f'command = {json.dumps(argv)}\n')
@@ -122,11 +158,19 @@ def main():
         assert preview["interactive"] and not preview["automated_input"], preview
         create = ("run", "create", "--kind", "conversation", "--interactive", "--profile", "chat",
                   "--title", "Manual smoke", "--idempotency-key", "create")
+        last = extensions[-1]
+        approved = last.read_bytes()
+        last.write_bytes(approved + b"\n// unreviewed bytes\n")
+        refused = call(binary, *create, "--json", check=False)
+        failure = json.loads(refused.stderr)["error"]
+        assert refused.returncode and failure["code"] == "structured_candidate_unqualified", failure
+        assert last.name in failure["message"] and "SHA-256" in failure["message"], failure
+        last.write_bytes(approved)
         result = cli(*create)
         rid, record = result["run_id"], Path(result["dir"])
         assert cli(*create)["run_id"] == rid
         idle = wait(lambda: phase("idle"), "session ready")
-        assert idle["native_sign_in"] == "present"
+        assert idle["native_sign_in"] == "present" and idle["pinned_extensions"] == inventory
         reader = subprocess.Popen([binary, "run", "conversation", rid, "--follow", "--output", "jsonl"],
                                   cwd=workspace, env=env, stdout=subprocess.PIPE)
         assert select.select([reader.stdout], [], [], 5)[0], "initial follower snapshot timed out"
@@ -156,20 +200,49 @@ def main():
         reader.terminate()
         reader.wait(3)
         reader = None
-        read = cli("run", "dialog", rid, d["id"])
+        def permission(d):
+            read = cli("run", "dialog", rid, d["id"])
+            if args.habitat_daemon_dir:
+                prefix, question = read["detail"]["title"].split(":", 1)
+                assert prefix == "oh-permission" and json.loads(question)["call"]["tool"] == "send-mail"
+            else:
+                assert read["detail"]["title"] == "Synthetic permission"
+            wrong_type = reply(read, d["id"], "wrong-type", b'"allow"', False)
+            assert wrong_type.returncode and dialog()["id"] == d["id"]
+            return read
+
+        read = permission(d)
         with ThreadPoolExecutor(2) as pool:
-            replies = list(pool.map(lambda k: reply(read, d["id"], k, b"true", False), ("reply-a", "reply-b")))
+            replies = list(pool.map(lambda k: reply(read, d["id"], k, b"false", False), ("reply-a", "reply-b")))
         assert sorted(r.returncode for r in replies) == [0, 1]
         parked = wait(lambda: phase("parked"), "first multi-exchange turn settles and parks")
         assert parked["last_outcome"] == "completed" and server.requests == 2
         before = cli("run", "conversation", rid)
         assert before["history"] == "available" and before["entries"], before["history"]
-        cli("run", "resume-conversation", rid, "--target", target(parked))
+        allowed = workspace / "allowed.json"
+        assert not allowed.exists(), "denied tool executed"
+        resume = ("run", "resume-conversation", rid, "--target", target(parked))
+        last.write_bytes(approved + b"\n// changed while parked\n")
+        refused = call(binary, *resume, "--json", check=False)
+        assert refused.returncode and b"SHA-256" in refused.stderr and phase("parked")
+        last.write_bytes(approved)
+        cli(*resume)
         idle = wait(lambda: phase("idle"), "same native session resumed")
-        assert attempt()["session"] == live["session"] and attempt()["epoch"]["attempt"] == 1
-        send(idle, "next")
+        resumed = attempt()
+        assert resumed["session"] == live["session"] and resumed["epoch"]["attempt"] == 1
+        assert resumed["epoch"]["generation"] != live["epoch"]["generation"]
+        send(idle, "allow-once")
         d = wait(dialog, "dialog after resume")
-        active = cli("run", "dialog", rid, d["id"])
+        reply(permission(d), d["id"], "allow-once-reply", b"true")
+        idle = wait(lambda: phase("idle"), "allowed fixture settles")
+        assert json.loads(allowed.read_text()) == {
+            "conversation": "pi:" + live["session"]["session_id"],
+            "generation": resumed["epoch"]["generation"],
+        }
+        allowed.unlink()
+        send(idle, "next")
+        d = wait(dialog, "dialog before stop")
+        active = permission(d)
         (state / "config.toml").write_text(config)
         denied = reply(active, d["id"], "withdrawn-grant", b"true", False)
         assert denied.returncode and json.loads(denied.stderr)["error"]["code"] == "conversation_policy_denied"
@@ -219,7 +292,7 @@ def main():
         assert not any(key in events for key in (*keys, "manual-end"))
         assert events.count('"change":"stop_requested"') == events.count('"change":"end_requested"') == 1
         assert call("git", "show-ref").stdout == refs and call("git", "worktree", "list", "--porcelain").stdout == worktrees
-        assert canary.read_text() == "retain me\n"
+        assert canary.read_text() == "retain me\n" and not allowed.exists() and not mcp_marker.exists()
         source = record / "pi-rpc-session.jsonl"
         moved = source.with_suffix(".kept")
         source.rename(moved)
@@ -233,6 +306,8 @@ def main():
         print(json.dumps({"native_session_count": 1, "supervisor_restart": True, "parked_resume": True,
                           "raced_send_reply_stop": True, "keyed_stop_end": True, "revocation": True,
                           "ended_without_git": True, "profile_sign_in": preview["native_sign_in"],
+                          "pin_refusals": True, "typed_permission": True, "discovery_and_mcp_off": True,
+                          "habitat_hooks": bool(args.habitat_daemon_dir),
                           "loopback_model_requests": server.requests}))
     finally:
         if reader is not None and reader.poll() is None:
