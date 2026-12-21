@@ -30,6 +30,15 @@ command = ["/example/pinned/codex"]
 [conversation.chat]
 manual_model = "fixture-model"
 codex_home = {native:?}
+
+[profiles.claude]
+description = "Unqualified Claude route"
+capability = "fast"
+residency = "local"
+transport = "structured"
+[[profiles.claude.agents]]
+harness = "claude"
+command = ["/example/pinned/claude"]
 "#
             ),
         )
@@ -59,9 +68,24 @@ codex_home = {native:?}
     let preview = cmd(&["run", "capabilities", "--profile", "chat"]);
     assert!(preview.status.success(), "{:?}", preview.stderr);
     let result: Value = serde_json::from_slice(&preview.stdout).unwrap();
+    assert_eq!(result["data"]["harness"], "codex");
+    assert_eq!(result["data"]["native_sign_in"], "unknown");
+    assert_eq!(
+        result["data"]["native_sign_in_probe"],
+        json!({"qualification":"unqualified", "native_store":null})
+    );
     for flag in ["interactive", "worker", "automated_input"] {
         assert_eq!(result["data"][flag], false);
     }
+    let preview = cmd(&["run", "capabilities", "--profile", "claude"]);
+    assert!(preview.status.success(), "{:?}", preview.stderr);
+    let result: Value = serde_json::from_slice(&preview.stdout).unwrap();
+    assert_eq!(result["data"]["harness"], "claude");
+    assert_eq!(result["data"]["native_sign_in"], "unknown");
+    assert_eq!(
+        result["data"]["native_sign_in_probe"],
+        json!({"qualification":"unqualified", "native_store":null})
+    );
     denied(
         &[
             "run",

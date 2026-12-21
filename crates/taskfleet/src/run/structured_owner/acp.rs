@@ -13,6 +13,7 @@ use taskfleet_core::structured::delivery::{Answer, Dialog, Target, AGY_ACP};
 use taskfleet_core::structured::{AttemptCandidate, AttemptSession};
 use uuid::Uuid;
 
+use super::native_sign_in::{Probe, Status};
 use super::{duplex, error, writer_fence};
 use crate::error::CliError;
 
@@ -177,14 +178,18 @@ pub(super) fn configure(cmd: &mut Command, home: &Path) {
     }
 }
 
-pub(super) fn probe_sign_in(c: &AttemptCandidate) -> &'static str {
-    use crate::proc::{run_with_timeout, TimedOutcome};
+pub(super) fn probe_sign_in(c: &AttemptCandidate) -> Probe {
     if c.executable_digest != PROBE_DIGEST || verify_binary(c).is_err() {
-        return "unknown";
+        return Probe::Unqualified;
     }
     let Ok(home) = native_home(c) else {
-        return "unknown";
+        return Probe::Unqualified;
     };
+    Probe::observe(home, "agy_home", || login_status(c, home))
+}
+
+fn login_status(c: &AttemptCandidate, home: &Path) -> Option<Status> {
+    use crate::proc::{run_with_timeout, TimedOutcome};
     // `login --status` is the native read-only status command, not login.
     let mut cmd = Command::new(&c.executable);
     configure(&mut cmd, home);
@@ -196,18 +201,18 @@ pub(super) fn probe_sign_in(c: &AttemptCandidate) -> &'static str {
             stderr,
         } if !stdout.truncated && !stderr.truncated => {
             if status.success() {
-                "present"
+                Some(Status::Present)
             } else if status.code() == Some(1)
                 && String::from_utf8_lossy(&stderr.bytes)
                     .lines()
                     .any(|line| line == "Error: not signed in; run 'antigravity login' to sign in")
             {
-                "required"
+                Some(Status::Required)
             } else {
-                "unknown"
+                None
             }
         }
-        _ => "unknown",
+        _ => None,
     }
 }
 

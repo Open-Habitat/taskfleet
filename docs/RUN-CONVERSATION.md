@@ -47,14 +47,37 @@ idle_seconds = 300
 
 Authorize only a deployment-reviewed native route. Availability of a model
 isn't provider approval. `run capabilities --profile chat --json` previews
-qualified roles; `run show` returns a `capabilities` object with the effective
-role, current target and state, and latest settled instruction outcome. Pi
-reports native model availability as sign-in `present`, `required` or
-`unknown`. Product Settings owns native sign-in; Taskfleet never runs a login
-flow or forwards a token or code. A pinned extension may present typed
+qualified roles. `run show` returns a `capabilities` object with the effective
+role, current target and state, and latest settled instruction outcome. Product
+Settings owns native sign-in; Taskfleet never runs a login flow or forwards a
+token or code. A pinned extension may present typed
 questions or confirmations; this is **not** a universal tool permission gate.
 No automatic origin, live steering, follow-up, attachments or model switching
 is enabled by this profile.
+
+### Match a sign-in probe to Settings
+
+The profile preview reports `harness` (`pi`, `codex`, `claude`, `acp`, or
+`null` for no single identified route) and `native_sign_in_probe` alongside
+`native_sign_in`. Treat `present` and `required` as actionable only if the probe
+is `qualified` and its `native_store` matches the Settings route's harness,
+store kind and Unix UID. The store kinds identify the native directory passed
+to the probe: `pi_agent_dir`, `codex_home`, or `agy_home`. `relative_path` is
+relative to the invoking user's `HOME` (`.` means HOME itself, `null` means
+no such relative path). For a filesystem match, compare `id` against the
+configured directory's `fs-v1:<device>:<inode>` from `stat` (decimal numbers).
+Do not treat the ID as an account identity, an authorization token, or a
+persistent ID across directory replacement.
+
+`unqualified` means there is no verified probe route, and `unknown` means a
+verified route did not give conclusive status for the same store. Both yield
+`native_sign_in: "unknown"` and `native_store: null`; don't offer a sign-in link
+from either. Pi checks whether the exact configured model is available to its
+native process, not whether a provider would accept a request. Codex and ACP
+can qualify for native status without qualifying for model input. The Claude
+Agent SDK route has no qualified native status probe in this build; no Claude
+credential lookup or terminal CLI fallback is attempted. Use the profile
+preview, not `run show`'s per-attempt status, to match Settings.
 
 ### Opt in to reviewed Pi extensions
 

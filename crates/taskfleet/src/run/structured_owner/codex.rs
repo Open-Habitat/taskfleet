@@ -14,6 +14,7 @@ use taskfleet_core::structured::{AttemptCandidate, AttemptSession, FixtureActivi
 use taskfleet_core::RunPaths;
 use uuid::Uuid;
 
+use super::native_sign_in::{Probe, Status};
 use super::{duplex, error, writer_fence};
 use crate::error::CliError;
 use crate::run::transcripts::codex_history::Entry;
@@ -135,29 +136,28 @@ pub(super) fn verify_conversation(c: &AttemptCandidate) -> Result<(), CliError> 
     check_executable(c)
 }
 
-fn native_command(c: &AttemptCandidate) -> Result<Command, CliError> {
-    let home = native_home(c)?;
+pub(super) fn probe_sign_in(c: &AttemptCandidate) -> Probe {
+    if PROBE_DIGEST.is_empty()
+        || c.executable_digest != PROBE_DIGEST
+        || check_executable(c).is_err()
+    {
+        return Probe::Unqualified;
+    }
+    let Ok(home) = native_home(c) else {
+        return Probe::Unqualified;
+    };
+    Probe::observe(home, "codex_home", || login_status(c, home))
+}
+
+fn login_status(c: &AttemptCandidate, home: &Path) -> Option<Status> {
+    use crate::proc::{run_with_timeout, TimedOutcome};
     let mut cmd = Command::new(&c.executable);
     cmd.current_dir(home)
         .env_clear()
         .env("PATH", "/usr/bin:/bin")
         .env("HOME", home)
-        .env("CODEX_HOME", home);
-    Ok(cmd)
-}
-
-pub(super) fn probe_sign_in(c: &AttemptCandidate) -> &'static str {
-    use crate::proc::{run_with_timeout, TimedOutcome};
-    if PROBE_DIGEST.is_empty()
-        || c.executable_digest != PROBE_DIGEST
-        || check_executable(c).is_err()
-    {
-        return "unknown";
-    }
-    let Ok(mut cmd) = native_command(c) else {
-        return "unknown";
-    };
-    cmd.args(["login", "status"]);
+        .env("CODEX_HOME", home)
+        .args(["login", "status"]);
     match run_with_timeout(cmd, Duration::from_secs(2), 128) {
         TimedOutcome::Exited {
             status,
@@ -170,14 +170,14 @@ pub(super) fn probe_sign_in(c: &AttemptCandidate) -> &'static str {
                 .unwrap_or_default()
                 .trim();
             if status.success() && text == "Logged in using ChatGPT" {
-                "present"
+                Some(Status::Present)
             } else if status.code() == Some(1) && text == "Not logged in" {
-                "required"
+                Some(Status::Required)
             } else {
-                "unknown"
+                None
             }
         }
-        _ => "unknown",
+        _ => None,
     }
 }
 

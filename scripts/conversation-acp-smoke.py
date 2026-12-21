@@ -87,7 +87,12 @@ private_owner_only = true
             code, out, _ = run([args.taskfleet.resolve(strict=True), "run", "capabilities", "--profile", "chat", "--json"])
             assert code == 0, "profile preview failed"
             data = json.loads(out)["data"]
-            assert data["native_sign_in"] == "required"
+            assert data["harness"] == "acp" and data["native_sign_in"] == "required"
+            store = home.stat()
+            assert data["native_sign_in_probe"] == {"qualification": "qualified", "native_store": {
+                "kind": "agy_home", "owner_uid": os.geteuid(), "relative_path": ".",
+                "id": f"fs-v1:{store.st_dev}:{store.st_ino}",
+            }}
             assert all(data[k] is False for k in ("interactive", "worker", "automated_input"))
         print("Antigravity 1.5.28 ACP v1: load advertised, missing unsigned load unavailable, sign-in required, no prompt sent")
 

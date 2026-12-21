@@ -8,6 +8,7 @@ mod codex;
 pub(crate) mod conversation;
 mod duplex;
 mod manager;
+mod native_sign_in;
 mod outbox;
 mod owner;
 pub(super) mod parent;

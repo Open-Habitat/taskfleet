@@ -115,10 +115,35 @@ def rpc(binary, workspace, env):
             p.wait(timeout=3)
 
 
-def smoke(binary, root):
+def smoke(binary, root, taskfleet):
     home, workspace = root / "native", root / "workspace"
     home.mkdir(mode=0o700)
     workspace.mkdir(mode=0o700)
+    if taskfleet:
+        (root / "config.toml").write_text(f'''
+[profiles.chat]
+description = "Unsigned Codex fixture"
+capability = "fast"
+residency = "local"
+transport = "structured"
+[[profiles.chat.agents]]
+harness = "codex"
+command = [{json.dumps(str(binary))}]
+[conversation.chat]
+manual_model = "{MODEL}"
+codex_home = {json.dumps(str(home))}
+''')
+        output = subprocess.run([taskfleet, "run", "capabilities", "--profile", "chat", "--json"],
+                                cwd=workspace, capture_output=True, check=True, timeout=5,
+                                env={"PATH": "/usr/bin:/bin", "HOME": str(workspace), "TASKFLEET_HOME": str(root)})
+        data = json.loads(output.stdout)["data"]
+        assert data["harness"] == "codex" and data["native_sign_in"] == "required"
+        store = home.stat()
+        assert data["native_sign_in_probe"] == {"qualification": "qualified", "native_store": {
+            "kind": "codex_home", "owner_uid": os.geteuid(), "relative_path": None,
+            "id": f"fs-v1:{store.st_dev}:{store.st_ino}",
+        }}
+        assert all(data[k] is False for k in ("interactive", "worker", "automated_input"))
     with http.server.ThreadingHTTPServer(("127.0.0.1", 0), Model) as model:
         model.requests = []
         threading.Thread(target=model.serve_forever, daemon=True).start()
@@ -184,6 +209,7 @@ stream_max_retries = 0
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--opt-in", action="store_true", required=True)
+    parser.add_argument("--taskfleet", type=Path, help="also verify the built CLI profile preview")
     parser.add_argument("binary", type=Path)
     args = parser.parse_args()
     binary = args.binary.resolve(strict=True)
@@ -198,7 +224,7 @@ def main():
     signal.alarm(45)
     os.umask(0o077)
     with tempfile.TemporaryDirectory(prefix="codex-smoke-") as temp:
-        smoke(binary, Path(temp).resolve())
+        smoke(binary, Path(temp).resolve(), args.taskfleet.resolve(strict=True) if args.taskfleet else None)
     print("Codex 0.156.1: sign-in required, read-only policy, second writer refused, "
           "two settled loopback turns, fresh-process exact resume")
 

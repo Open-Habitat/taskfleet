@@ -14,6 +14,7 @@ use taskfleet_core::structured::{AttemptCandidate, AttemptSession, FixtureActivi
 use taskfleet_core::{RunPaths, TelemetryState};
 use uuid::Uuid;
 
+use super::native_sign_in::{Probe, Status};
 use super::{duplex, ensure_private_file, error, writer_fence};
 use crate::error::CliError;
 
@@ -472,26 +473,31 @@ pub(super) fn configure(
 }
 
 /// Probe Pi itself, without a session, extensions, prompts or credential reads.
-pub(super) fn probe_sign_in(c: &AttemptCandidate) -> &'static str {
+pub(super) fn probe_sign_in(c: &AttemptCandidate) -> Probe {
+    // The preview passes only release-verified Pi candidates here. Record the
+    // exact agent directory passed to the native command, not the caller's HOME.
+    if !native(c) {
+        return Probe::Unqualified;
+    }
+    let home = Path::new(&c.settings_sources[0]);
+    Probe::observe(home, "pi_agent_dir", || probe_models(c, home))
+}
+
+fn probe_models(c: &AttemptCandidate, home: &Path) -> Option<Status> {
     use crate::proc::{run_with_timeout_input, TimedOutcome};
     use std::os::fd::OwnedFd;
     use std::os::unix::net::UnixStream;
     use std::process::Stdio;
-    let (Some((provider, model)), Ok((mut input, peer))) =
-        (parse_model(&c.model), UnixStream::pair())
-    else {
-        return "unknown";
-    };
+    let (provider, model) = parse_model(&c.model)?;
+    let (mut input, peer) = UnixStream::pair().ok()?;
     let id = Uuid::new_v4();
-    if writeln!(input, "{}", json!({"type":"get_available_models","id":id})).is_err() {
-        return "unknown";
-    }
+    writeln!(input, "{}", json!({"type":"get_available_models","id":id})).ok()?;
     drop(input);
     let mut cmd = Command::new(&c.executable);
-    cmd.current_dir(&c.settings_sources[0])
+    cmd.current_dir(home)
         .env_clear()
         .env("PATH", "/usr/bin:/bin")
-        .env("HOME", &c.settings_sources[0]);
+        .env("HOME", home);
     cmd.args([
         "--mode",
         "rpc",
@@ -507,8 +513,8 @@ pub(super) fn probe_sign_in(c: &AttemptCandidate) -> &'static str {
         "--no-skills",
         "--no-themes",
         "--agent-dir",
-        &c.settings_sources[0],
-    ]);
+    ])
+    .arg(home);
     let result = run_with_timeout_input(
         cmd,
         Duration::from_secs(3),
@@ -517,7 +523,7 @@ pub(super) fn probe_sign_in(c: &AttemptCandidate) -> &'static str {
     );
     if let TimedOutcome::Exited { stdout, status, .. } = result {
         if stdout.truncated || !status.success() {
-            return "unknown";
+            return None;
         }
         for line in stdout.bytes.split(|b| *b == b'\n') {
             let Ok(row) = serde_json::from_slice::<Value>(line) else {
@@ -528,20 +534,27 @@ pub(super) fn probe_sign_in(c: &AttemptCandidate) -> &'static str {
                 && row["command"] == "get_available_models"
                 && row["success"] == true
             {
-                if let Some(models) = row["data"]["models"].as_array() {
-                    return if models
-                        .iter()
-                        .any(|m| m["provider"] == provider && m["id"] == model)
-                    {
-                        "present"
-                    } else {
-                        "required"
-                    };
-                }
+                return model_status(&row["data"]["models"], provider, model);
             }
         }
     }
-    "unknown"
+    None
+}
+
+fn model_status(models: &Value, provider: &str, model: &str) -> Option<Status> {
+    let mut found = false;
+    for row in models.as_array()? {
+        let (p, m) = (row["provider"].as_str()?, row["id"].as_str()?);
+        if p.is_empty() || m.is_empty() {
+            return None;
+        }
+        found |= p == provider && m == model;
+    }
+    Some(if found {
+        Status::Present
+    } else {
+        Status::Required
+    })
 }
 
 pub(super) fn check_version(cmd: Command) -> Result<(), CliError> {
@@ -1132,6 +1145,23 @@ fn classify(value: &Value) -> FixtureActivity {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn malformed_model_inventory_is_not_missing_sign_in() {
+        assert!(model_status(&json!([{"provider":"example"}]), "example", "model").is_none());
+        assert!(matches!(
+            model_status(&json!([]), "example", "model"),
+            Some(Status::Required)
+        ));
+        assert!(matches!(
+            model_status(
+                &json!([{"provider":"example", "id":"model"}]),
+                "example",
+                "model"
+            ),
+            Some(Status::Present)
+        ));
+    }
 
     #[test]
     fn manual_extension_pins_are_ordered_and_do_not_expand_worker_permissions() {

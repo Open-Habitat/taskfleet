@@ -142,7 +142,7 @@ expression: value
       },
       {
         "command": "taskfleet run capabilities",
-        "about": "Preview the qualified roles and policy of an explicit profile",
+        "about": "Preview an explicit profile's qualified roles, policy and native sign-in probe",
         "aliases": [],
         "hidden": false,
         "deprecated": false,

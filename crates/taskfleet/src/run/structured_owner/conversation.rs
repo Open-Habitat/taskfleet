@@ -1059,15 +1059,28 @@ pub(crate) fn preview(name: &str, spec: &OutputSpec, warnings: &[String]) -> Res
         .or(worker)
         .or(codex_route.as_ref())
         .or(acp_route.as_ref());
-    let sign_in = if let Some(c) = codex_route.as_ref() {
+    let probe = if let Some(c) = codex_route.as_ref() {
         codex::probe_sign_in(c)
     } else if let Some(c) = acp_route.as_ref() {
         acp::probe_sign_in(c)
     } else {
-        selected.map_or("unknown", pi::probe_sign_in)
+        selected.map_or(super::native_sign_in::Probe::Unqualified, pi::probe_sign_in)
+    };
+    let configured = p
+        .agents
+        .first()
+        .filter(|first| p.agents.iter().all(|a| a.harness == first.harness));
+    let harness = match selected
+        .map(|c| c.harness.as_str())
+        .or_else(|| configured.map(|a| a.harness.as_str()))
+    {
+        Some(name @ ("pi" | "codex" | "claude")) => Some(name),
+        Some("agy") => Some("acp"),
+        _ => None,
     };
     emit(
-        &json!({"schema_version":1,"profile":name,"native_sign_in":sign_in,"interactive":chat.is_some(),
+        &json!({"schema_version":1,"profile":name,"harness":harness,
+        "native_sign_in":probe.status(),"native_sign_in_probe":probe.attestation(),"interactive":chat.is_some(),
         "worker":worker.is_some(),"automated_input":worker.is_some(),
         "conversation_policy": if chat.is_some() { "manual_only" } else { "unavailable" },
         "interactive_features":chat.as_ref().map(|a| features(a,true,true)),

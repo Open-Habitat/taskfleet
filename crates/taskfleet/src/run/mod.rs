@@ -474,7 +474,7 @@ pub enum RunAction {
         #[arg(long)]
         follow: bool,
     },
-    /// Preview the qualified roles and policy of an explicit profile.
+    /// Preview an explicit profile's qualified roles, policy and native sign-in probe.
     Capabilities {
         #[arg(long)]
         profile: String,

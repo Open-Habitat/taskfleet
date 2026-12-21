@@ -156,11 +156,20 @@ def main():
         cli("run", "init-isolated")
         preview = cli("run", "capabilities", "--profile", "chat")
         assert preview["interactive"] and not preview["automated_input"], preview
+        agent_stat = agent.stat()
+        assert preview["harness"] == "pi" and preview["native_sign_in"] == "present"
+        assert preview["native_sign_in_probe"] == {"qualification": "qualified", "native_store": {
+            "kind": "pi_agent_dir", "owner_uid": os.geteuid(), "relative_path": "agent",
+            "id": f"fs-v1:{agent_stat.st_dev}:{agent_stat.st_ino}",
+        }}
         create = ("run", "create", "--kind", "conversation", "--interactive", "--profile", "chat",
                   "--title", "Manual smoke", "--idempotency-key", "create")
         last = extensions[-1]
         approved = last.read_bytes()
         last.write_bytes(approved + b"\n// unreviewed bytes\n")
+        unqualified = cli("run", "capabilities", "--profile", "chat")
+        assert unqualified["harness"] == "pi" and unqualified["native_sign_in"] == "unknown"
+        assert unqualified["native_sign_in_probe"] == {"qualification": "unqualified", "native_store": None}
         refused = call(binary, *create, "--json", check=False)
         failure = json.loads(refused.stderr)["error"]
         assert refused.returncode and failure["code"] == "structured_candidate_unqualified", failure
