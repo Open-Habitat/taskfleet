@@ -1,0 +1,9 @@
+# Result: pinned Pi starts and End no longer needs a session
+
+Reproduced on Linux x86-64 with the Linux user manager, a disposable format-5 home and the loopback model: both the released Taskfleet 0.30.0 (archive matched the Open Habitat pin) and pre-fix main `f0afdd1e` timed out at session readiness, then timed out during End cleanup. Pi's executable matched the documented standalone 1.10.0 SHA-256.
+
+The first failure was before RPC: after `child-registered`, the held-exec shim ran `pi --version`; the exact pinned executable printed `0.0.0` and exited successfully, but the shim rejected it and exited 2 before executing Pi in RPC mode. The same version output was reproduced outside the user manager under the shim's minimal environment. This was not a user-manager, temporary-directory or sandbox failure. Held-exec now verifies the pinned native executable and extension bytes without requiring a second, inaccurate self-reported version. The scripted fixture keeps its version check.
+
+After the child exited and the supervisor proved containment, End appended `end_requested` but the manifest writer rejected `Ending` without a native binding. The persisted manifest was still readable as `Starting`; replay continually hit the rejected projection, so the end never settled. Ending and ended manifests now permit a missing binding; an existing binding must still be valid, and End still requires containment. A core regression covers the unbound child-exit → containment → End sequence. Reattaching the fixed writer to a disposable released-binary failure replayed the pending request and reached `cancelled` with no binding and no new native launch.
+
+The unchanged native smoke passed with the fix: idle, raced sends, typed reply, reconnect, same-session park/resume, Stop after policy withdrawal, and End with verified containment, private history retained and Git unchanged. One Pi session, three loopback model requests, no credentials or provider spend.
