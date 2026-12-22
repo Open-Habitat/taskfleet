@@ -35,6 +35,7 @@ const CHAT: &str = taskfleet_core::structured::PI_CONVERSATION_TRUST;
 // single-.ts shape from launching a new extension set as a legacy profile.
 const CHAT_EXTENSIONS: &str = taskfleet_core::structured::PI_CONVERSATION_EXTENSIONS_TRUST;
 const CHAT_EXPECTED: &str = taskfleet_core::structured::PI_CONVERSATION_EXPECTED_TRUST;
+const CHAT_CHECKOUT: &str = taskfleet_core::structured::PI_CONVERSATION_CHECKOUT_TRUST;
 const HABITAT_IDENTITY: &str = "open-habitat";
 pub(super) const MAX_EXTENSIONS: usize = 8;
 const CHAT_CAPS: &[&str] = &[
@@ -57,16 +58,25 @@ pub(super) fn conversation(c: &AttemptCandidate) -> bool {
 }
 
 pub(super) fn expected(c: &AttemptCandidate) -> bool {
-    native_release(c, CHAT_EXPECTED, CHAT_CAPS)
+    native_release(c, CHAT_EXPECTED, CHAT_CAPS) || checkout_reviewed(c)
 }
 
-pub(super) fn bind_expected(c: &mut AttemptCandidate) {
+pub(super) fn checkout_reviewed(c: &AttemptCandidate) -> bool {
+    native_release(c, CHAT_CHECKOUT, CHAT_CAPS)
+}
+
+pub(super) fn bind_expected(c: &mut AttemptCandidate, checkout: bool) {
     debug_assert!(conversation(c));
-    c.trust_policy = CHAT_EXPECTED.into();
+    c.trust_policy = if checkout {
+        CHAT_CHECKOUT
+    } else {
+        CHAT_EXPECTED
+    }
+    .into();
 }
 
 fn ordered_extensions(policy: &str) -> bool {
-    matches!(policy, CHAT_EXTENSIONS | CHAT_EXPECTED)
+    matches!(policy, CHAT_EXTENSIONS | CHAT_EXPECTED | CHAT_CHECKOUT)
 }
 
 pub(super) fn native(c: &AttemptCandidate) -> bool {

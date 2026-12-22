@@ -205,7 +205,7 @@ pub fn detached_supervise_command(
     #[cfg(target_os = "linux")]
     {
         let _ = readiness_write_fd;
-        linux_supervise_command(run_id, log_path, None)
+        linux_supervise_command(run_id, log_path, None, None)
     }
     #[cfg(not(target_os = "linux"))]
     {
@@ -258,6 +258,7 @@ fn linux_supervise_command(
     run_id: &str,
     log_path: &Path,
     ready_path: Option<&Path>,
+    recovery_seq: Option<u64>,
 ) -> Result<Command, CliError> {
     let cwd = run_working_dir(log_path)?;
     // append: properties use systemd specifiers, so escape literal percent.
@@ -282,6 +283,9 @@ fn linux_supervise_command(
         .arg("--");
     let inner = supervise_command()?;
     cmd.arg(inner.get_program()).arg("supervise").arg(run_id);
+    if let Some(seq) = recovery_seq {
+        cmd.arg("--conversation-recovery-seq").arg(seq.to_string());
+    }
     Ok(cmd)
 }
 
@@ -401,18 +405,20 @@ fn append_spawn_diag(log_path: &Path, msg: &str) {
 /// forever behind a stuck `claim_pid_atomic` flock). `run create` turns every
 /// `Unconfirmed` into a loud `supervisor_spawn_failed`; lenient callers never
 /// use this path.
-pub fn spawn_for_run(paths: &RunPaths, run_id: &str) -> Result<SupervisorSpawn, CliError> {
+#[cfg(target_os = "linux")]
+fn spawn_linux(
+    paths: &RunPaths,
+    run_id: &str,
+    recovery_seq: Option<u64>,
+) -> Result<SupervisorSpawn, CliError> {
     let log_path = paths.root.join("supervisor.stderr.log");
-
-    #[cfg(target_os = "linux")]
-    {
-        let receipt = tempfile::NamedTempFile::new_in(crate::linux_lifetime::private_dir()?)
-            .map_err(|e| CliError::system("io_error", e.to_string()))?;
-        let mut cmd = linux_supervise_command(run_id, &log_path, Some(receipt.path()))?;
-        let launch = spawn_and_reap(&mut cmd, run_id);
-        let frame = std::fs::read(receipt.path()).unwrap_or_default();
-        use crate::run::supervisor_readiness::{parse_readiness, Readiness};
-        let outcome = match (launch, parse_readiness(&frame)) {
+    let receipt = tempfile::NamedTempFile::new_in(crate::linux_lifetime::private_dir()?)
+        .map_err(|e| CliError::system("io_error", e.to_string()))?;
+    let mut cmd = linux_supervise_command(run_id, &log_path, Some(receipt.path()), recovery_seq)?;
+    let launch = spawn_and_reap(&mut cmd, run_id);
+    let frame = std::fs::read(receipt.path()).unwrap_or_default();
+    use crate::run::supervisor_readiness::{parse_readiness, Readiness};
+    let outcome = match (launch, parse_readiness(&frame)) {
             (Ok(()), Readiness::Ready { pid }) => SupervisorSpawn::Confirmed { pid },
             (_, Readiness::Error { code, message }) => SupervisorSpawn::Unconfirmed {
                 reason: format!("supervisor reported a boot error: {code}: {message}"),
@@ -422,13 +428,28 @@ pub fn spawn_for_run(paths: &RunPaths, run_id: &str) -> Result<SupervisorSpawn, 
                 reason: "user service confirmed boot without a valid private PID receipt; inspect supervisor.stderr.log".into(),
             },
         };
-        if let SupervisorSpawn::Unconfirmed { reason } = &outcome {
-            append_spawn_diag(&log_path, reason);
-        }
-        Ok(outcome)
+    if let SupervisorSpawn::Unconfirmed { reason } = &outcome {
+        append_spawn_diag(&log_path, reason);
+    }
+    Ok(outcome)
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn spawn_conversation_replacement(
+    paths: &RunPaths,
+    seq: u64,
+) -> Result<SupervisorSpawn, CliError> {
+    spawn_linux(paths, paths.run_id.as_str(), Some(seq))
+}
+
+pub fn spawn_for_run(paths: &RunPaths, run_id: &str) -> Result<SupervisorSpawn, CliError> {
+    #[cfg(target_os = "linux")]
+    {
+        spawn_linux(paths, run_id, None)
     }
     #[cfg(not(target_os = "linux"))]
     {
+        let log_path = paths.root.join("supervisor.stderr.log");
         // Readiness pipe first, so its write-end fd can be uncloaked in `pre_exec`
         // (CLOEXEC cleared only for the intended grandchild — see `apply_detach`).
         let mut pipe = match ReadinessPipe::new() {

@@ -39,6 +39,8 @@ pub const PI_CONVERSATION_EXTENSIONS_TRUST: &str = "pi-rpc-manual-conversation-e
 /// empty list. Older writers preserve this existing string field and refuse
 /// the unrecognized route rather than dropping a safety-bearing field.
 pub const PI_CONVERSATION_EXPECTED_TRUST: &str = "pi-rpc-manual-conversation-expected-v1";
+/// Manual Pi requires the browser's reviewed checkout and the v2 dispatch fence.
+pub const PI_CONVERSATION_CHECKOUT_TRUST: &str = "pi-rpc-manual-conversation-checkout-v2";
 
 /// Namespace of a single writer, including the state root (not just the run).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

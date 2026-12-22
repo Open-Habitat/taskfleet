@@ -96,10 +96,19 @@ pub(super) fn check_attempt(
                 *generation == transition.epoch.generation
                     && binding.harness == candidate.harness
                     && node.structured_attempt.as_deref().is_some_and(|prior| {
-                        use crate::structured::PI_CONVERSATION_EXPECTED_TRUST as BOUND;
+                        use crate::structured::{
+                            PI_CONVERSATION_CHECKOUT_TRUST, PI_CONVERSATION_EXPECTED_TRUST,
+                        };
+                        let reviewed = |trust| {
+                            matches!(
+                                trust,
+                                PI_CONVERSATION_EXPECTED_TRUST | PI_CONVERSATION_CHECKOUT_TRUST
+                            )
+                        };
                         // A new epoch cannot silently discard or replace the
-                        // candidate that encodes the reviewed create tuple.
-                        (prior.candidate.trust_policy != BOUND && candidate.trust_policy != BOUND)
+                        // reviewed tuple or its checkout-aware dispatch fence.
+                        (!reviewed(prior.candidate.trust_policy.as_str())
+                            && !reviewed(candidate.trust_policy.as_str()))
                             || prior.candidate == *candidate
                     })
             }

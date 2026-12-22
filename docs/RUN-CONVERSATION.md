@@ -1,4 +1,14 @@
-# Private conversation reads and controls (version 1)
+# Private conversation reads and controls (manual Pi contract version 2)
+
+Manual Pi v2 is additive: the outer CLI envelope and private window retain
+`schema_version: 1`; `conversation_contract_version: 2` is the negotiated
+feature version. Other adapters and Pi runs created without a reviewed checkout
+keep their existing contracts. A browser must require `2` from the exact selected
+profile before reserving anything and from the bound run before acting. Old
+binaries may omit it; an unqualified profile returns `null`. Neither qualifies.
+A pre-v2 writer cannot operate a checkout-bound v2 run.
+See the [v2 consumer fixtures](../contracts/pi-conversation-v2/exchange.json)
+for complete examples, including explicit nulls.
 
 `run conversation <run-id> --json` returns an owner-checked, bounded window from
 native Pi history or a bound adapter's normalized display fallback.
@@ -146,6 +156,62 @@ These are launch pins, not an immutable snapshot of the native agent store,
 provider endpoint, extension dependencies or same-user files. The Settings
 probe and Habitat's ownership checks remain separate.
 
+### Bind the browser's checkout and reconcile startup
+
+For v2, also pass `--expected-checkout "$approved_checkout_json"` to the
+reviewed create above. The object has exactly `cwd` (UTF-8 canonical absolute
+path), `dev` and `ino` (unsigned filesystem identity integers), and `created`
+(the filesystem birth time, an RFC 3339 timestamp with full available precision).
+Capture these independently from the approved, opened directory; don't
+substitute mtime/ctime or infer the identity from a run's worktree field. On
+filesystems without birth time the route is unavailable. The CLI compares the
+capture to its actual launch directory and fails with `expected_checkout_mismatch`
+before reserving a new key. The attempt checks the recorded identity again and
+enters it by descriptor. The original workspace is not created, removed, or
+otherwise managed by Taskfleet.
+
+Keep the original workspace, title, profile, launch tuple and checkout identity
+with the key. A same-key retry cannot change or drop the checkout object. Read
+`data.checkout` in `run conversation` as the **recorded** binding, including
+when the history is unsafe or the run has parked or ended; that field alone is
+not a fresh authority check. The private window carries `data.conversation.target`
+and `data.conversation.ready_for_input` on the same state cut as its cursor.
+`run show` also exposes `capabilities.ready_for_input` for its exact target.
+An Idle projection and a live supervisor are not proof: the native owner and
+child births, boot, authorization, exact session/checkout, policy, and unsettled
+delivery are checked under the run lock. Both prompt admission and the native
+write claim check again. A process can die after either check; an accepted intent
+is still not a promise of native delivery. Require a usable window with the same
+target and exact checkout before displaying a ready browser composer.
+
+A successful reviewed create retains the legacy publication `phase` and adds
+`startup: {"phase": ..., "reason": ...}`. Once published, poll this object in
+`run show` or the private window. `published` means no native start request is
+recorded; `starting` means not yet verified; `ready` is positive dispatch
+readiness. `active`, `parking`, `parked` and `retired` describe a run not admitting a new
+prompt. `refused` has a reason such as `native_launch_pin_unverified`,
+`conversation_policy_denied`, `native_sign_in_required`,
+`expected_checkout_mismatch` or `native_binding_unavailable`.
+The supervisor retains a typed reason for a startup check that actually refused
+launch. `native_owner_start_or_transport_failed` means failure evidence exists,
+but no more specific cause can safely be attributed to that invocation. Do not infer a
+specific native refusal from a child exit, and do not parse supervisor logs.
+`uncertain` (for example `native_invocation_unverified`) is not evidence that a
+start was prevented or containment proven. A timed-out or unconfirmed supervisor
+start is not another native launch permit. For a known published run that never
+requested native startup, an operator can use the existing unscoped `run reattach`
+to start supervision of **that run**, not create another one. The browser does not
+use that unscoped verb.
+
+The `conversation_reserved` refusal carries `error.details.phase: "reserved"`
+and the reserved `run_id`. An operator can repeat exactly the same reviewed v2
+create with `--recover-reservation` once its creator has stopped. That flag can
+recover only an existing unpublished reservation with a verifiable unlocked
+materializer lease. It rebuilds private staging and publishes the original run ID
+with the same checkout and pins; it never creates another reservation, removes a
+published record, or invents a fallback binding. A failed verification preserves
+all evidence. The flag is not an automatic browser retry.
+
 ### Opt in to reviewed Pi extensions
 
 Append up to eight `"--extension", "/absolute/path/hook.mjs", "--extension-sha256", "<sha256>"`
@@ -171,9 +237,9 @@ and `run reply` flow below: a Pi confirmation uses a JSON boolean. Extension
 details stay on the private read and do not enter the event stream.
 
 To qualify the consumer hooks with the pinned standalone Pi, use
-`scripts/conversation-pi-smoke.py --opt-in --habitat-daemon-dir <source-dir> <built-taskfleet> <pinned-pi>`.
+`python3 scripts/conversation-pi-smoke.py --opt-in --habitat-daemon-dir <source-dir> <built-taskfleet> <pinned-pi>`.
 Omit `--habitat-daemon-dir` for the self-contained fixture. Optionally add
-`--pre-tuple-taskfleet <format-5-binary>` to also check that the older writer
+`--pre-v2-taskfleet <format-5-binary>` to also check that the older writer
 refuses supervisor replacement. The consumer variant uses a synthetic guarded
 tool, not a real integration or account.
 
@@ -296,3 +362,76 @@ decision against a different turn. Policy withdrawal blocks new
 prompts, resume and grants while leaving Stop, End, and typed confirmation
 refusal available. `run resume-conversation --target` reopens a parked run on
 the exact native history after containment, without sending any prompt.
+
+### Reconcile v2 operations without repeating a write
+
+Use `run conversation-operation <full-run-id> <verb> --target "$original_target"
+--idempotency-key "$original_key" --json`, with `--dialog-id <uuid>` for `reply`.
+Verbs `send`, `reply`, `stop`, `end` and `replace-supervisor` take the original key;
+`resume` is looked up by the original parked target alone. Do not send prompt or
+answer bytes to this command. A known key with a different epoch, revision, verb
+or dialog fails with `delivery_key_conflict`. Private reads are stdout-only.
+
+`admission` is `not_admitted` (no matching durable intent **at this cut**),
+`pending` (queued or writing), `accepted` (native acknowledgement for a prompt,
+verified full write for a Pi reply, or a durable control intent), `refused`
+(correlated native rejection), `uncertain`,
+or `retired` (withdrawn before delivery). A synchronous refusal before intent
+has no receipt and looks like `not_admitted`. An unapplied journal tail or a
+missing part of the journal cannot prove absence and yields `uncertain`.
+Wait for the current writer to project an unapplied tail. If supervision is
+absent, recover supervision of the **original run** as an operator; a lookup
+never replays the journal into state. Don't resend input to repair a read.
+`request_id`, `receipt_seq`, `resume_generation`, `settlement`, and `reason`
+are nullable. A success envelope never implies native execution.
+
+Turn settlement is correlated to the original input or Stop's fenced turn by
+metadata in the journal, including after parking or generation replacement.
+`completed`, `failed`, `interrupted`, `rejected` and `settled` reflect observed
+completion, not just prompt acknowledgement. Pi replies are write-only:
+`accepted` with `sent_without_ack` means written once, not proven acted on.
+Never retry that as new consent. A Stop displaced by
+End without separate turn settlement remains unsettled; End's `ended` requires
+verified containment. Read `run show` for the *current* revision, not to infer
+historical settlement from `last_outcome`.
+
+### Recover the original epoch, not its prompt
+
+`capabilities.recovery.kind` (also carried in the window) distinguishes
+`same_live_invocation`, `parking_reconcile`, `parked_resume`, `parked_refused`,
+`invocation_dead`, `invocation_uncertain` and `retired`. The first identifies the live native
+pair, independent of whether the supervisor is already running. A replacement
+requires no live supervisor and a fresh exact target:
+
+```sh
+taskfleet run reattach "$run" --target "$target" --idempotency-key "$key" --json
+```
+
+This records a scoped boot request and verifies the same native invocation again
+at supervisor startup. If that exact invocation is already parking, the same
+scoped command can restore supervision solely to finish proving containment;
+lookup reports `parking_supervisor_verified`, not a live input writer or a
+completed park. `same_invocation_verified` is historical boot evidence, not
+current input readiness. If boot cannot be confirmed, inspect the original
+key and target. A matching retry is lookup-only; it does not spawn again. The
+operator may re-observe and authorize a fresh replacement only if the exact live
+invocation is still verifiable and there is no supervisor. There is no browser
+recovery write for an otherwise dead or uncertain invocation. `parked_resume` attests
+containment and the recorded session, workspace and policy; the resume action
+checks the file hashes before admitting any new generation. Use
+`resume-conversation` with the original parked target; its lookup returns the
+newly reserved `resume_generation` and `bound_session_verified` only once that
+same session was verified by the new owner. The resume response privately
+returns the same `checkout` and reserved `resume_generation`. If the parked
+run has no supervisor, the admitted resume can start one for that run.
+Neither recovery replays prompts.
+
+Retire private dialogs on Stop, End, an epoch change, expiry, or loss of authority.
+`grant_allowed: false` is not a grant; a caller authorized to contain the same run
+may still submit a boolean `false` to its exact dialog when policy is withdrawn.
+Do not treat malformed or no-longer-authorized detail as a permission card.
+On `unsafe`, `missing`, a malformed envelope, or a stale target, replace or discard
+the private view, never fall back to raw history. A `replace` record may have
+the same cursor if process liveness or policy changed without a journal event.
+Safe settled history (including End) remains readable while the product's
+visibility and checkout checks allow it.

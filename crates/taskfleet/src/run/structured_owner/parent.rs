@@ -63,7 +63,7 @@ fn resolve(run: &str) -> Result<RunPaths, CliError> {
     crate::run::resident::resolve_run_ref(&crate::home::root_dir()?, run)
 }
 
-fn inspect<T>(
+pub(super) fn inspect<T>(
     paths: &RunPaths,
     f: impl FnOnce(super::State) -> Result<T, CliError>,
 ) -> Result<T, CliError> {
@@ -196,10 +196,15 @@ pub(crate) fn dialog(
         detail: serde_json::Value,
         #[serde(skip_serializing_if = "Option::is_none")]
         target: Option<taskfleet_core::conversation::Target>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        grant_allowed: Option<bool>,
     }
     let paths = resolve(run)?;
     let result = inspect(&paths, |s| {
         let a = s.attempt()?;
+        if s.chat().is_some() && super::pi::conversation(&a.candidate) {
+            super::conversation::check_private_dialog(&paths, &s)?;
+        }
         let d = s
             .ledger
             .dialogs
@@ -220,6 +225,12 @@ pub(crate) fn dialog(
             // Return only the fields needed to decide, not the native frame or ID.
             let native: serde_json::Value = serde_json::from_slice(&bytes)
                 .map_err(|_| error("invalid private dialog detail"))?;
+            if !native.is_object() {
+                return Err(CliError::user(
+                    "dialog_detail_invalid",
+                    "native dialog detail is not an object",
+                ));
+            }
             let mut fields = serde_json::Map::new();
             for k in ["title", "message", "placeholder", "prefill"] {
                 if let Some(v) = native[k].as_str() {
@@ -247,6 +258,10 @@ pub(crate) fn dialog(
         Ok(PrivateDialog {
             metadata: DialogView::from(d),
             detail,
+            grant_allowed: s
+                .chat()
+                .filter(|_| super::pi::conversation(&a.candidate))
+                .map(|_| super::conversation::policy(&s.manifest, &a.candidate).is_ok()),
             target: s
                 .chat()
                 .map(|_| super::conversation::revision(&s))

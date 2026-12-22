@@ -1,0 +1,588 @@
+{
+  "old_preview": {
+    "schema_version": 1,
+    "data": {
+      "schema_version": 1,
+      "profile": "chat",
+      "harness": "pi",
+      "native_sign_in": "present",
+      "native_sign_in_probe": {
+        "qualification": "qualified",
+        "native_store": {
+          "kind": "pi_agent_dir",
+          "owner_uid": 1000,
+          "relative_path": ".pi/agent",
+          "id": "fs-v1:2049:12345"
+        }
+      },
+      "interactive": true,
+      "worker": false,
+      "automated_input": false,
+      "conversation_policy": "manual_only",
+      "interactive_features": {
+        "interactive": true,
+        "worker": false,
+        "automated_input": false,
+        "resume": true,
+        "history": true,
+        "tools": true,
+        "questions": true,
+        "interrupt": true,
+        "steer": false,
+        "follow_up": false
+      },
+      "worker_features": null,
+      "model": "example/chat-model",
+      "expected_launch_supported": true,
+      "expected_launch": {
+        "harness": "pi",
+        "profile": "chat",
+        "executable_path": "/opt/pi/pi",
+        "executable_sha256": "751cbf0ae60a3783a90c9490798cfdd79fa2e49fda1125ea8a87658af6a1b4f2",
+        "provider": "example",
+        "model": "chat-model",
+        "extensions": [
+          {
+            "path": "/home/alice/private/guard.mjs",
+            "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+          },
+          {
+            "path": "/home/alice/private/process.mjs",
+            "sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+          }
+        ],
+        "extension_launch_identity": null,
+        "native_store_path": "/home/alice/.pi/agent"
+      }
+    },
+    "warnings": []
+  },
+  "preview": {
+    "schema_version": 1,
+    "data": {
+      "schema_version": 1,
+      "profile": "chat",
+      "harness": "pi",
+      "native_sign_in": "present",
+      "native_sign_in_probe": {
+        "qualification": "qualified",
+        "native_store": {
+          "kind": "pi_agent_dir",
+          "owner_uid": 1000,
+          "relative_path": ".pi/agent",
+          "id": "fs-v1:2049:12345"
+        }
+      },
+      "interactive": true,
+      "worker": false,
+      "automated_input": false,
+      "conversation_policy": "manual_only",
+      "interactive_features": {
+        "interactive": true,
+        "worker": false,
+        "automated_input": false,
+        "resume": true,
+        "history": true,
+        "tools": true,
+        "questions": true,
+        "interrupt": true,
+        "steer": false,
+        "follow_up": false
+      },
+      "worker_features": null,
+      "model": "example/chat-model",
+      "expected_launch_supported": true,
+      "expected_launch": {
+        "harness": "pi",
+        "profile": "chat",
+        "executable_path": "/opt/pi/pi",
+        "executable_sha256": "751cbf0ae60a3783a90c9490798cfdd79fa2e49fda1125ea8a87658af6a1b4f2",
+        "provider": "example",
+        "model": "chat-model",
+        "extensions": [
+          {
+            "path": "/home/alice/private/guard.mjs",
+            "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+          },
+          {
+            "path": "/home/alice/private/process.mjs",
+            "sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+          }
+        ],
+        "extension_launch_identity": null,
+        "native_store_path": "/home/alice/.pi/agent"
+      },
+      "conversation_contract_version": 2
+    },
+    "warnings": []
+  },
+  "unqualified_preview": {
+    "schema_version": 1,
+    "data": {
+      "schema_version": 1,
+      "profile": "chat",
+      "harness": "pi",
+      "native_sign_in": "unknown",
+      "native_sign_in_probe": {"qualification": "unqualified", "native_store": null},
+      "interactive": false,
+      "worker": false,
+      "automated_input": false,
+      "conversation_policy": "unavailable",
+      "interactive_features": null,
+      "worker_features": null,
+      "model": null,
+      "expected_launch_supported": true,
+      "expected_launch": null,
+      "conversation_contract_version": null
+    },
+    "warnings": []
+  },
+  "checkout": {"cwd": "/home/alice/workspace", "dev": 2049, "ino": 12346, "created": "2026-01-01T10:00:00.123456789Z"},
+  "checkout_refused": {
+    "schema_version": 1,
+    "error": {
+      "code": "expected_checkout_mismatch",
+      "message": "the captured launch directory is not the independently approved checkout"
+    }
+  },
+  "reserved": {
+    "schema_version": 1,
+    "error": {
+      "code": "conversation_reserved",
+      "message": "conversation 01j00000000000000000000001 is reserved but unpublished; retry the same create key",
+      "details": {"phase": "reserved", "run_id": "01j00000000000000000000001"}
+    }
+  },
+  "published_replay": {
+    "schema_version": 1,
+    "data": {
+      "run_id": "01j00000000000000000000001",
+      "dir": "/home/alice/.taskfleet/formats/5/records/01j00000000000000000000001",
+      "kind": "conversation",
+      "lifecycle": "interactive",
+      "transport": "structured",
+      "node_id": "n-0001",
+      "phase": "published",
+      "idempotent_replay": true,
+      "conversation_contract_version": 2,
+      "startup": {"phase": "published", "reason": null}
+    },
+    "warnings": []
+  },
+  "starting": {
+    "schema_version": 1,
+    "data": {
+      "run_id": "01j00000000000000000000001",
+      "dir": "/home/alice/.taskfleet/formats/5/records/01j00000000000000000000001",
+      "kind": "conversation",
+      "lifecycle": "interactive",
+      "transport": "structured",
+      "node_id": "n-0001",
+      "phase": "supervisor-confirmed",
+      "idempotent_replay": false,
+      "conversation_contract_version": 2,
+      "startup": {"phase": "starting", "reason": null}
+    },
+    "warnings": []
+  },
+  "refused_after_publication": {
+    "schema_version": 1,
+    "data": {
+      "run_id": "01j00000000000000000000001",
+      "dir": "/home/alice/.taskfleet/formats/5/records/01j00000000000000000000001",
+      "kind": "conversation",
+      "lifecycle": "interactive",
+      "transport": "structured",
+      "node_id": "n-0001",
+      "phase": "published",
+      "idempotent_replay": true,
+      "conversation_contract_version": 2,
+      "startup": {"phase": "refused", "reason": "native_launch_pin_unverified"}
+    },
+    "warnings": []
+  },
+  "ready_window": {
+    "schema_version": 1,
+    "data": {
+      "schema_version": 1,
+      "run_id": "01j00000000000000000000001",
+      "role": "interactive",
+      "status": "running",
+      "history": "available",
+      "entries": [],
+      "cursor": {"seq": 14, "attempt": 0, "generation": "10000000-0000-4000-8000-000000000001", "native_bytes": 150},
+      "conversation_contract_version": 2,
+      "checkout": {
+        "cwd": "/home/alice/workspace",
+        "dev": 2049,
+        "ino": 12346,
+        "created": "2026-01-01T10:00:00.123456789Z"
+      },
+      "conversation": {
+        "target": {
+          "epoch": {
+            "state_home_digest": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "run_id": "01j00000000000000000000001",
+            "node_id": "n-0001",
+            "attempt": 0,
+            "generation": "10000000-0000-4000-8000-000000000001"
+          },
+          "revision": 10
+        },
+        "ready_for_input": true,
+        "startup": {"phase": "ready", "reason": null},
+        "recovery": {"kind": "same_live_invocation", "resume_generation": null}
+      },
+      "session_id": "20000000-0000-4000-8000-000000000001"
+    },
+    "warnings": []
+  },
+  "dead_window": {
+    "schema_version": 1,
+    "data": {
+      "schema_version": 1,
+      "run_id": "01j00000000000000000000001",
+      "role": "interactive",
+      "status": "running",
+      "history": "available",
+      "entries": [],
+      "cursor": {"seq": 14, "attempt": 0, "generation": "10000000-0000-4000-8000-000000000001", "native_bytes": 150},
+      "conversation_contract_version": 2,
+      "checkout": {
+        "cwd": "/home/alice/workspace",
+        "dev": 2049,
+        "ino": 12346,
+        "created": "2026-01-01T10:00:00.123456789Z"
+      },
+      "conversation": {
+        "target": {
+          "epoch": {
+            "state_home_digest": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "run_id": "01j00000000000000000000001",
+            "node_id": "n-0001",
+            "attempt": 0,
+            "generation": "10000000-0000-4000-8000-000000000001"
+          },
+          "revision": 10
+        },
+        "ready_for_input": false,
+        "startup": {"phase": "refused", "reason": "native_owner_start_or_transport_failed"},
+        "recovery": {"kind": "invocation_dead", "resume_generation": null}
+      },
+      "session_id": "20000000-0000-4000-8000-000000000001"
+    },
+    "warnings": []
+  },
+  "parked_window": {
+    "schema_version": 1,
+    "data": {
+      "schema_version": 1,
+      "run_id": "01j00000000000000000000001",
+      "role": "interactive",
+      "status": "running",
+      "history": "available",
+      "entries": [],
+      "cursor": {"seq": 54, "attempt": 0, "generation": "10000000-0000-4000-8000-000000000001", "native_bytes": 150},
+      "conversation_contract_version": 2,
+      "checkout": {
+        "cwd": "/home/alice/workspace",
+        "dev": 2049,
+        "ino": 12346,
+        "created": "2026-01-01T10:00:00.123456789Z"
+      },
+      "conversation": {
+        "target": {
+          "epoch": {
+            "state_home_digest": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "run_id": "01j00000000000000000000001",
+            "node_id": "n-0001",
+            "attempt": 0,
+            "generation": "10000000-0000-4000-8000-000000000001"
+          },
+          "revision": 50
+        },
+        "ready_for_input": false,
+        "startup": {"phase": "parked", "reason": null},
+        "recovery": {"kind": "parked_resume", "resume_generation": null}
+      },
+      "session_id": "20000000-0000-4000-8000-000000000001"
+    },
+    "warnings": []
+  },
+  "unsafe_window": {
+    "schema_version": 1,
+    "data": {
+      "schema_version": 1,
+      "run_id": "01j00000000000000000000001",
+      "role": "interactive",
+      "status": "running",
+      "history": "unsafe",
+      "entries": [],
+      "cursor": {"seq": 14, "attempt": 0, "generation": "10000000-0000-4000-8000-000000000001", "native_bytes": 0},
+      "conversation_contract_version": 2,
+      "checkout": {
+        "cwd": "/home/alice/workspace",
+        "dev": 2049,
+        "ino": 12346,
+        "created": "2026-01-01T10:00:00.123456789Z"
+      },
+      "conversation": {
+        "target": {
+          "epoch": {
+            "state_home_digest": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "run_id": "01j00000000000000000000001",
+            "node_id": "n-0001",
+            "attempt": 0,
+            "generation": "10000000-0000-4000-8000-000000000001"
+          },
+          "revision": 10
+        },
+        "ready_for_input": false,
+        "startup": {"phase": "refused", "reason": "native_binding_unavailable"},
+        "recovery": {"kind": "invocation_uncertain", "resume_generation": null}
+      }
+    },
+    "warnings": []
+  },
+  "ended_window": {
+    "schema_version": 1,
+    "data": {
+      "schema_version": 1,
+      "run_id": "01j00000000000000000000001",
+      "role": "interactive",
+      "status": "cancelled",
+      "history": "available",
+      "entries": [],
+      "cursor": {"seq": 84, "attempt": 0, "generation": "10000000-0000-4000-8000-000000000001", "native_bytes": 150},
+      "conversation_contract_version": 2,
+      "checkout": {
+        "cwd": "/home/alice/workspace",
+        "dev": 2049,
+        "ino": 12346,
+        "created": "2026-01-01T10:00:00.123456789Z"
+      },
+      "conversation": {
+        "target": {
+          "epoch": {
+            "state_home_digest": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "run_id": "01j00000000000000000000001",
+            "node_id": "n-0001",
+            "attempt": 0,
+            "generation": "10000000-0000-4000-8000-000000000001"
+          },
+          "revision": 80
+        },
+        "ready_for_input": false,
+        "startup": {"phase": "retired", "reason": "conversation_ended"},
+        "recovery": {"kind": "retired", "resume_generation": null}
+      },
+      "session_id": "20000000-0000-4000-8000-000000000001"
+    },
+    "warnings": []
+  },
+  "malformed_window": {
+    "schema_version": 1,
+    "data": {"conversation_contract_version": 2, "conversation": {"ready_for_input": "true", "target": null}},
+    "warnings": []
+  },
+  "not_admitted": {
+    "schema_version": 1,
+    "data": {
+      "conversation_contract_version": 2,
+      "run_id": "01j00000000000000000000001",
+      "admission": "not_admitted",
+      "settlement": null,
+      "request_id": null,
+      "receipt_seq": null,
+      "resume_generation": null,
+      "reason": null
+    },
+    "warnings": []
+  },
+  "unapplied_intent": {
+    "schema_version": 1,
+    "data": {
+      "conversation_contract_version": 2,
+      "run_id": "01j00000000000000000000001",
+      "admission": "uncertain",
+      "settlement": null,
+      "request_id": null,
+      "receipt_seq": null,
+      "resume_generation": null,
+      "reason": "journal_not_projected"
+    },
+    "warnings": []
+  },
+  "send_pending": {
+    "schema_version": 1,
+    "data": {
+      "conversation_contract_version": 2,
+      "run_id": "01j00000000000000000000001",
+      "admission": "pending",
+      "settlement": null,
+      "request_id": "30000000-0000-4000-8000-000000000001",
+      "receipt_seq": null,
+      "resume_generation": null,
+      "reason": null
+    },
+    "warnings": []
+  },
+  "send_settled": {
+    "schema_version": 1,
+    "data": {
+      "conversation_contract_version": 2,
+      "run_id": "01j00000000000000000000001",
+      "admission": "accepted",
+      "settlement": "completed",
+      "request_id": "30000000-0000-4000-8000-000000000001",
+      "receipt_seq": null,
+      "resume_generation": null,
+      "reason": null
+    },
+    "warnings": []
+  },
+  "native_refusal": {
+    "schema_version": 1,
+    "data": {
+      "conversation_contract_version": 2,
+      "run_id": "01j00000000000000000000001",
+      "admission": "refused",
+      "settlement": "rejected",
+      "request_id": "30000000-0000-4000-8000-000000000001",
+      "receipt_seq": null,
+      "resume_generation": null,
+      "reason": null
+    },
+    "warnings": []
+  },
+  "retired_input": {
+    "schema_version": 1,
+    "data": {
+      "conversation_contract_version": 2,
+      "run_id": "01j00000000000000000000001",
+      "admission": "retired",
+      "settlement": "withdrawn_before_dispatch",
+      "request_id": "30000000-0000-4000-8000-000000000001",
+      "receipt_seq": null,
+      "resume_generation": null,
+      "reason": null
+    },
+    "warnings": []
+  },
+  "reply_written_no_ack": {
+    "schema_version": 1,
+    "data": {
+      "conversation_contract_version": 2,
+      "run_id": "01j00000000000000000000001",
+      "admission": "accepted",
+      "settlement": "sent_without_ack",
+      "request_id": "30000000-0000-4000-8000-000000000001",
+      "receipt_seq": null,
+      "resume_generation": null,
+      "reason": null
+    },
+    "warnings": []
+  },
+  "stop_settled": {
+    "schema_version": 1,
+    "data": {
+      "conversation_contract_version": 2,
+      "run_id": "01j00000000000000000000001",
+      "admission": "accepted",
+      "settlement": "interrupted",
+      "request_id": null,
+      "receipt_seq": 61,
+      "resume_generation": null,
+      "reason": null
+    },
+    "warnings": []
+  },
+  "end_settled": {
+    "schema_version": 1,
+    "data": {
+      "conversation_contract_version": 2,
+      "run_id": "01j00000000000000000000001",
+      "admission": "accepted",
+      "settlement": "ended",
+      "request_id": null,
+      "receipt_seq": 71,
+      "resume_generation": null,
+      "reason": null
+    },
+    "warnings": []
+  },
+  "replacement_pending": {
+    "schema_version": 1,
+    "data": {
+      "conversation_contract_version": 2,
+      "run_id": "01j00000000000000000000001",
+      "admission": "accepted",
+      "settlement": null,
+      "request_id": null,
+      "receipt_seq": 21,
+      "resume_generation": null,
+      "reason": "supervisor_boot_unconfirmed"
+    },
+    "warnings": []
+  },
+  "replacement_verified": {
+    "schema_version": 1,
+    "data": {
+      "conversation_contract_version": 2,
+      "run_id": "01j00000000000000000000001",
+      "admission": "accepted",
+      "settlement": "same_invocation_verified",
+      "request_id": null,
+      "receipt_seq": 21,
+      "resume_generation": null,
+      "reason": null
+    },
+    "warnings": []
+  },
+  "parking_replacement_verified": {
+    "schema_version": 1,
+    "data": {
+      "conversation_contract_version": 2,
+      "run_id": "01j00000000000000000000001",
+      "admission": "accepted",
+      "settlement": "parking_supervisor_verified",
+      "request_id": null,
+      "receipt_seq": 45,
+      "resume_generation": null,
+      "reason": null
+    },
+    "warnings": []
+  },
+  "resume_reserved": {
+    "schema_version": 1,
+    "data": {
+      "conversation_contract_version": 2,
+      "run_id": "01j00000000000000000000001",
+      "admission": "accepted",
+      "settlement": null,
+      "request_id": null,
+      "receipt_seq": 51,
+      "resume_generation": "10000000-0000-4000-8000-000000000002",
+      "reason": null
+    },
+    "warnings": []
+  },
+  "resume_verified": {
+    "schema_version": 1,
+    "data": {
+      "conversation_contract_version": 2,
+      "run_id": "01j00000000000000000000001",
+      "admission": "accepted",
+      "settlement": "bound_session_verified",
+      "request_id": null,
+      "receipt_seq": 51,
+      "resume_generation": "10000000-0000-4000-8000-000000000002",
+      "reason": null
+    },
+    "warnings": []
+  },
+  "stale_target": {
+    "schema_version": 1,
+    "error": {"code": "conversation_target_stale", "message": "conversation changed; read run show again"}
+  }
+}

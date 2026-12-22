@@ -139,6 +139,8 @@ pub struct Args<'a> {
     pub no_parent: bool,
     pub idempotency_key: Option<String>,
     pub expected_launch: Option<String>,
+    pub expected_checkout: Option<String>,
+    pub recover_reservation: bool,
     pub dry_run: bool,
     pub spec: &'a OutputSpec,
     pub warnings: &'a [String],
@@ -261,7 +263,10 @@ pub fn run(mut args: Args<'_>) -> Result<(), CliError> {
             "Pi conversations require Linux",
         ));
     }
-    if args.expected_launch.is_some() {
+    if args.expected_launch.is_some()
+        || args.expected_checkout.is_some()
+        || args.recover_reservation
+    {
         return Err(CliError::user(
             "expected_launch_unsupported",
             "--expected-launch requires a manual Pi conversation",

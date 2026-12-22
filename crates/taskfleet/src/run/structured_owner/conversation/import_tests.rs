@@ -2,7 +2,7 @@ use std::sync::Barrier;
 
 use super::*;
 
-fn fixture() -> (tempfile::TempDir, std::path::PathBuf, BorrowedWorkspace) {
+pub(super) fn fixture() -> (tempfile::TempDir, std::path::PathBuf, BorrowedWorkspace) {
     let home = tempfile::tempdir().unwrap();
     let home_path = home.path().canonicalize().unwrap();
     let root = home_path.join(taskfleet_core::FORMAT_FIVE);

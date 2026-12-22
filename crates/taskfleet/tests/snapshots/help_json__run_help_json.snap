@@ -157,6 +157,14 @@ expression: value
         "has_subcommands": false
       },
       {
+        "command": "taskfleet run conversation-operation",
+        "about": "Reconcile a private conversation operation without repeating its write",
+        "aliases": [],
+        "hidden": false,
+        "deprecated": false,
+        "has_subcommands": false
+      },
+      {
         "command": "taskfleet run create",
         "about": "Create a new run. Top-level when `--parent-*` flags are absent, child-spawn when both are set (mutually required)",
         "aliases": [],

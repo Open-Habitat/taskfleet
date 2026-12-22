@@ -142,6 +142,16 @@ pub fn require_writer_fence(manifest: &taskfleet_core::Manifest) -> Result<(), C
     Ok(())
 }
 
+#[derive(Debug, Clone, Copy, ValueEnum)]
+pub enum ConversationOperation {
+    Send,
+    Reply,
+    Stop,
+    End,
+    Resume,
+    ReplaceSupervisor,
+}
+
 // The `Create` variant is a wide clap arg-bag (~300 bytes of flags) next to
 // small verb variants — the classic `large_enum_variant` shape. It is parsed
 // exactly once per process and immediately destructured in `dispatch`; it is
@@ -294,6 +304,12 @@ pub enum RunAction {
         /// Require the reviewed launch JSON object from `run capabilities` (manual Pi conversations only).
         #[arg(long)]
         expected_launch: Option<String>,
+        /// Independently approved canonical checkout identity JSON (manual Pi only).
+        #[arg(long, requires = "expected_launch")]
+        expected_checkout: Option<String>,
+        /// Operator only: recover the exact existing unpublished create under its original lease.
+        #[arg(long, requires = "expected_checkout", conflicts_with = "dry_run")]
+        recover_reservation: bool,
         #[arg(long)]
         dry_run: bool,
         /// **Test-only.** Skip the native materializer shell-out and supervisor
@@ -433,6 +449,21 @@ pub enum RunAction {
     },
     /// Inspect a structured request by ID without sending input again.
     Receipt { run: String, request_id: uuid::Uuid },
+    /// Reconcile a private conversation operation without repeating its write.
+    ConversationOperation {
+        run: String,
+        #[arg(value_enum)]
+        operation: ConversationOperation,
+        /// Original complete target used for the operation.
+        #[arg(long)]
+        target: String,
+        /// Original caller key; omit only for resume.
+        #[arg(long)]
+        idempotency_key: Option<String>,
+        /// Original private dialog ID (reply only).
+        #[arg(long)]
+        dialog_id: Option<uuid::Uuid>,
+    },
     /// Read private details of an open native dialog; do not log the output.
     Dialog { run: String, dialog_id: uuid::Uuid },
     /// Reply to one native dialog with a typed JSON value from stdin or a private file.
@@ -777,6 +808,12 @@ pub enum RunAction {
     /// <run-id>` detached with stdout/stderr → `supervisor.stderr.log`.
     Reattach {
         run_id: String,
+        /// Manual Pi only: replace supervision of this exact live native invocation.
+        #[arg(long, requires = "idempotency_key", conflicts_with_all = ["once", "max_iter"])]
+        target: Option<String>,
+        /// Original key for scoped supervisor replacement.
+        #[arg(long, requires = "target")]
+        idempotency_key: Option<String>,
         /// Pass `--once` to the spawned supervisor (test-only).
         #[arg(long, hide = true)]
         once: bool,
@@ -923,6 +960,8 @@ pub fn dispatch(action: RunAction, spec: &OutputSpec, warnings: &[String]) -> Re
             no_parent,
             idempotency_key,
             expected_launch,
+            expected_checkout,
+            recover_reservation,
             dry_run,
             skip_materialize,
             pi_trust_default,
@@ -955,6 +994,8 @@ pub fn dispatch(action: RunAction, spec: &OutputSpec, warnings: &[String]) -> Re
             no_parent,
             idempotency_key,
             expected_launch,
+            expected_checkout,
+            recover_reservation,
             dry_run,
             spec,
             warnings,
@@ -1137,6 +1178,22 @@ pub fn dispatch(action: RunAction, spec: &OutputSpec, warnings: &[String]) -> Re
             structured_owner::parent::receipt(&run, request_id, spec, warnings)
         }
         #[cfg(target_os = "linux")]
+        RunAction::ConversationOperation {
+            run,
+            operation,
+            target,
+            idempotency_key,
+            dialog_id,
+        } => structured_owner::conversation::operation(
+            &run,
+            operation,
+            &target,
+            idempotency_key.as_deref(),
+            dialog_id,
+            spec,
+            warnings,
+        ),
+        #[cfg(target_os = "linux")]
         RunAction::Dialog { run, dialog_id } => {
             structured_owner::parent::dialog(&run, dialog_id, spec, warnings)
         }
@@ -1180,6 +1237,7 @@ pub fn dispatch(action: RunAction, spec: &OutputSpec, warnings: &[String]) -> Re
         }
         #[cfg(not(target_os = "linux"))]
         RunAction::Receipt { .. }
+        | RunAction::ConversationOperation { .. }
         | RunAction::Dialog { .. }
         | RunAction::Reply { .. }
         | RunAction::ResumeConversation { .. }
@@ -1412,9 +1470,21 @@ pub fn dispatch(action: RunAction, spec: &OutputSpec, warnings: &[String]) -> Re
         }),
         RunAction::Reattach {
             run_id,
+            target,
+            idempotency_key,
             once,
             max_iter,
-        } => reattach::run(&run_id, once, max_iter, spec, warnings),
+        } => match (target, idempotency_key) {
+            #[cfg(target_os = "linux")]
+            (Some(target), Some(key)) => structured_owner::conversation::replace_supervisor(
+                &run_id, &target, &key, spec, warnings,
+            ),
+            (None, None) => reattach::run(&run_id, once, max_iter, spec, warnings),
+            _ => Err(CliError::user(
+                "conversation_recovery_unavailable",
+                "scoped conversation recovery requires Linux and an exact target and key",
+            )),
+        },
     }
 }
 

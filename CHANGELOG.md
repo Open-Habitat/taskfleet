@@ -9,6 +9,11 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- Manual Pi conversation contract v2 adds checkout-bound creation, positive
+  input readiness, and read-only reconciliation of lost operation responses.
+  A scoped supervisor replacement verifies the original live invocation;
+  parked resume keeps the original checkout and session.
+
 ### Changed
 
 ### Fixed

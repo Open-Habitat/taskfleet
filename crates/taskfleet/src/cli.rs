@@ -531,6 +531,7 @@ fn route_command(command: &Command, bound_worker: bool) -> Result<(), CliError> 
             Run::Land { run, .. }
             | Run::Interrupt { run, .. }
             | Run::Receipt { run, .. }
+            | Run::ConversationOperation { run, .. }
             | Run::Dialog { run, .. }
             | Run::Conversation { run, .. }
             | Run::ResumeConversation { run, .. }
@@ -687,6 +688,7 @@ fn command_writes_state(command: &Command) -> bool {
             | crate::run::RunAction::Conversation { .. }
             | crate::run::RunAction::Capabilities { .. }
             | crate::run::RunAction::Receipt { .. }
+            | crate::run::RunAction::ConversationOperation { .. }
             | crate::run::RunAction::Wait { .. } => false,
         },
         Command::Event { action } => match action {

@@ -64,7 +64,21 @@ pub(crate) fn history(
 }
 
 fn snapshot(paths: &RunPaths) -> Result<(Value, bool), CliError> {
-    RunLock::with_shared_lock(&paths.lock(), || Ok(snapshot_locked(paths))).map_err(from_core)?
+    RunLock::with_shared_lock(&paths.lock(), || Ok(snapshot_locked(paths)))
+        .map_err(from_core)?
+        .map(|(mut view, terminal)| {
+            if view["conversation"]["ready_for_input"] == true
+                && !matches!(
+                    view["history"].as_str(),
+                    Some("available" | "truncated" | "gap")
+                )
+            {
+                view["conversation"]["ready_for_input"] = json!(false);
+                view["conversation"]["startup"] =
+                    json!({"phase":"refused","reason":"native_history_unavailable"});
+            }
+            (view, terminal)
+        })
 }
 
 fn snapshot_locked(paths: &RunPaths) -> Result<(Value, bool), CliError> {
@@ -87,6 +101,24 @@ fn snapshot_locked(paths: &RunPaths) -> Result<(Value, bool), CliError> {
         return Ok((view, terminal));
     };
     view["history"] = json!("missing");
+    let mut keep_pi_live = true;
+    if let Some(chat) = chat.filter(|_| pi::checkout_reviewed(&a.candidate)) {
+        view["conversation_contract_version"] = json!(super::CONTRACT_VERSION);
+        view["checkout"] = json!(chat.workspace);
+        let state = published_root(paths)
+            .and_then(|root| super::read_state(paths, root, true))
+            .ok();
+        keep_pi_live = state
+            .as_ref()
+            .is_some_and(|s| !s.lost && super::live_invocation(s));
+        view["conversation"] = state
+            .as_ref()
+            .map_or(Value::Null, |s| super::browser_view(paths, s));
+        if !state.is_some_and(|s| s.journal_complete) || chat.workspace.verify().is_err() {
+            view["history"] = json!("unsafe");
+            return Ok((view, terminal));
+        }
+    }
     let binding = chat.and_then(|c| c.binding.as_ref());
     let expected = if chat.is_some() {
         binding.map(|b| &b.session)
@@ -165,6 +197,7 @@ fn snapshot_locked(paths: &RunPaths) -> Result<(Value, bool), CliError> {
                 });
                 view["cursor"]["native_bytes"] = json!(end);
                 if !terminal
+                    && keep_pi_live
                     && !a.contained
                     && n.as_ref().is_some_and(|node| node.worker_exit.is_none())
                     && chat.is_none_or(|c| {

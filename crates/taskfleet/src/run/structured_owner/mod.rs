@@ -471,6 +471,8 @@ struct State {
     lost: bool,
     reconnect_unverified: bool,
     auth_required: bool,
+    journal_complete: bool,
+    startup_refusal: Option<conversation::StartupRefusalReason>,
     cancel_note: Option<String>,
     status: taskfleet_core::Status,
     ledger: Ledger,
@@ -622,6 +624,8 @@ fn read_state(paths: &RunPaths, root: &Path, include_closed: bool) -> Result<Sta
         lost: false,
         reconnect_unverified: false,
         auth_required: false,
+        journal_complete: false,
+        startup_refusal: None,
         cancel_note: None,
         ledger: Ledger::default(),
     };
@@ -634,8 +638,26 @@ fn read_state(paths: &RunPaths, root: &Path, include_closed: bool) -> Result<Sta
         return Err(error("no qualified fixture attempt for this state home"));
     }
     let epoch = a.epoch.clone();
-    for ev in taskfleet_core::read_all_events(&paths.events()).map_err(from_core)? {
-        if ev.seq > manifest.applied_seq || ev.node_id.as_ref() != Some(&epoch.node_id) {
+    let events = taskfleet_core::read_all_events(&paths.events()).map_err(from_core)?;
+    state.journal_complete =
+        conversation::operation::complete_cut(paths, &events, manifest.applied_seq);
+    for ev in events {
+        if ev.seq > manifest.applied_seq {
+            continue;
+        }
+        if ev.kind == "supervisor.exited" && ev.node_id.is_none() {
+            if let Some(refusal) = ev
+                .data
+                .get("startup_refusal")
+                .and_then(|v| {
+                    serde_json::from_value::<conversation::StartupRefusal>(v.clone()).ok()
+                })
+                .filter(|r| r.epoch == epoch)
+            {
+                state.startup_refusal = Some(refusal.reason);
+            }
+        }
+        if ev.node_id.as_ref() != Some(&epoch.node_id) {
             continue;
         }
         if ev.kind == "node.structured_auth_required"
@@ -705,14 +727,20 @@ pub(crate) fn verify_fixture(paths: &RunPaths, manifest: &Manifest) -> Result<()
 fn request_launch(paths: &RunPaths) -> Result<(), CliError> {
     let root = crate::home::root_dir()?;
     let _admission = admission::admit(&root)?;
-    let may_request = locked(paths, |_, _, s| {
+    let pending = locked(paths, |_, _, s| {
         let a = s.attempt()?;
-        Ok(a.unit.is_none() && !a.contained && !s.cancelled && !s.finishing())
+        Ok((a.unit.is_none() && !a.contained && !s.cancelled && !s.finishing()).then(|| a.clone()))
     })?;
-    if may_request {
+    if let Some(a) = pending {
         // A missing user bus or unsupported client must not consume the one
         // start request. After intent is durable, any failed start is ambiguous.
-        manager::preflight()?;
+        manager::preflight().map_err(|e| {
+            conversation::with_startup_refusal(
+                &a,
+                e,
+                conversation::StartupRefusalReason::NativeManagerUnavailable,
+            )
+        })?;
     }
     let launch = locked(paths, |paths, w, state| {
         let a = state.attempt()?;
@@ -743,8 +771,7 @@ fn request_launch(paths: &RunPaths) -> Result<(), CliError> {
             ));
         }
         if state.chat().is_some() {
-            conversation::policy(&state.manifest, &a.candidate)?;
-            conversation::verify_release(&a.candidate)?;
+            conversation::launch_checks(&state, a)?;
         }
         let unit = manager::unit(&a.epoch);
         transition(

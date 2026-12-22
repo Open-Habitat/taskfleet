@@ -22,6 +22,7 @@ import threading
 
 worker = runpy.run_path(str(Path(__file__).with_name("structured-pi-smoke.py")))
 wait, process, send_exact, Model = (worker[k] for k in ("wait", "process", "send_exact", "Model"))
+gone = runpy.run_path(str(Path(__file__).with_name("structured-owner-smoke.py")))["gone"]
 
 EXTENSION = r'''
 import { writeFileSync } from 'node:fs';
@@ -48,13 +49,13 @@ def main():
     parser.add_argument("--opt-in", action="store_true", required=True)
     parser.add_argument("--habitat-daemon-dir", type=Path,
                         help="also pin unchanged process-extension.mjs and microsoft-permission.mjs from this source directory")
-    parser.add_argument("--pre-tuple-taskfleet", type=Path,
-                        help="also require a pre-tuple format-5 writer to refuse reattach")
+    parser.add_argument("--pre-v2-taskfleet", "--pre-tuple-taskfleet", type=Path,
+                        help="also require an older format-5 writer to refuse reattach")
     parser.add_argument("taskfleet", type=Path)
     parser.add_argument("pi", type=Path)
     args = parser.parse_args()
     binary = args.taskfleet.resolve(strict=True)
-    older = args.pre_tuple_taskfleet.resolve(strict=True) if args.pre_tuple_taskfleet else None
+    older = args.pre_v2_taskfleet.resolve(strict=True) if args.pre_v2_taskfleet else None
     pi = args.pi.resolve(strict=True)
     root = Path(tempfile.mkdtemp(prefix="tf-chat-", dir=os.environ.get("TMPDIR", "/var/tmp")))
     state, workspace, agent = (root / n for n in ("state", "workspace", "agent"))
@@ -113,8 +114,9 @@ def main():
     rid = None
     reader = None
 
-    def call(*cmd, check=True, **kwargs):
-        out = subprocess.run(cmd, check=False, cwd=workspace, env=env, capture_output=True, timeout=16, **kwargs)
+    def call(*cmd, check=True, extra_env=None, **kwargs):
+        out = subprocess.run(cmd, check=False, cwd=workspace, env=env | (extra_env or {}),
+                             capture_output=True, timeout=16, **kwargs)
         if check and out.returncode:
             raise AssertionError(out.stderr.decode(errors="replace"))
         return out
@@ -132,9 +134,19 @@ def main():
     def target(view):
         return json.dumps(view["target"])
 
-    def send(view, key, check=True):
+    def send(view, key, check=True, **kwargs):
         return call(binary, "run", "message", rid, "--target", target(view), "--origin", "person",
-                    "--idempotency-key", key, "--body-file", body, "--json", check=check)
+                    "--idempotency-key", key, "--body-file", body, "--json", check=check, **kwargs)
+
+    def lookup(verb, view, key=None, dialog_id=None):
+        flags = ["--idempotency-key", key] if key else []
+        if dialog_id:
+            flags += ["--dialog-id", dialog_id]
+        return cli("run", "conversation-operation", rid, verb, "--target", target(view), *flags)
+
+    def ready():
+        caps = phase("idle")
+        return caps if caps and caps["ready_for_input"] else None
 
     def attempt():
         return json.loads((record / "nodes/n-0001.json").read_bytes())["structured_attempt"]
@@ -165,7 +177,7 @@ def main():
             "kind": "pi_agent_dir", "owner_uid": os.geteuid(), "relative_path": "agent",
             "id": f"fs-v1:{agent_stat.st_dev}:{agent_stat.st_ino}",
         }}
-        assert preview["expected_launch_supported"] is True
+        assert preview["expected_launch_supported"] is True and preview["conversation_contract_version"] == 2
         review = preview["expected_launch"]
         assert review == {
             "harness": "pi", "profile": "chat", "provider": "smoke", "model": "local-smoke",
@@ -174,7 +186,13 @@ def main():
         }
         create = ("run", "create", "--kind", "conversation", "--interactive", "--profile", "chat",
                   "--title", "Manual smoke", "--idempotency-key", "create")
-        reviewed_create = (*create, "--expected-launch", json.dumps(review))
+        stat = workspace.stat()
+        birth = call("stat", "-c", "%w", workspace, extra_env={"TZ": "UTC"}).stdout.decode().strip()
+        assert birth.endswith(" +0000"), birth
+        checkout = {"cwd": str(workspace), "dev": stat.st_dev, "ino": stat.st_ino,
+                    "created": birth[:-6].replace(" ", "T").rstrip("0").rstrip(".") + "Z"}
+        bound_create = (*create, "--expected-launch", json.dumps(review))
+        reviewed_create = (*bound_create, "--expected-checkout", json.dumps(checkout))
 
         def refusal(cmd, code, fields=None):
             out = call(binary, *cmd, "--json", check=False)
@@ -182,7 +200,12 @@ def main():
             assert out.returncode == 1 and not out.stdout and failure["code"] == code, failure
             if fields is not None:
                 assert failure["details"]["differing_fields"] == fields, failure
+            return failure
 
+        refusal((*bound_create, "--expected-checkout", json.dumps(dict(checkout, ino=stat.st_ino + 1))),
+                "expected_checkout_mismatch")
+        refusal((*bound_create, "--expected-checkout", '{"cwd":"/example"}'), "invalid_expected_checkout")
+        refusal((*reviewed_create, "--recover-reservation"), "conversation_reservation_not_found")
         changed = (config + policy).replace("smoke/local-smoke", "smoke/other")
         (state / "config.toml").write_text(changed)
         refusal(reviewed_create, "expected_launch_mismatch", ["model"])
@@ -210,19 +233,31 @@ def main():
         assert unqualified["harness"] == "pi" and unqualified["native_sign_in"] == "unknown"
         assert unqualified["native_sign_in_probe"] == {"qualification": "unqualified", "native_store": None}
         assert unqualified["expected_launch"] is None and unqualified["expected_launch_supported"] is True
+        assert unqualified["conversation_contract_version"] is None
         refusal(reviewed_create, "expected_launch_mismatch", ["extensions"])
         refused = call(binary, *create, "--json", check=False)
         failure = json.loads(refused.stderr)["error"]
         assert refused.returncode and failure["code"] == "structured_candidate_unqualified", failure
         assert last.name in failure["message"] and "SHA-256" in failure["message"], failure
         last.write_bytes(approved)
-        result = cli(*reviewed_create)
+        interrupted = call(binary, *reviewed_create, "--json", check=False,
+                           extra_env={"TASKFLEET_TEST_DIRECT_CRASH_AT": "conversation-reserved"})
+        assert interrupted.returncode == -9 and not interrupted.stdout
+        reserved = refusal(reviewed_create, "conversation_reserved")["details"]
+        assert reserved["phase"] == "reserved" and server.requests == 0
+        result = cli(*reviewed_create, "--recover-reservation")
         rid, record = result["run_id"], Path(result["dir"])
+        assert rid == reserved["run_id"] and result["conversation_contract_version"] == 2
         replay = cli(*reviewed_create)
         assert replay["run_id"] == rid and replay["idempotent_replay"]
         refusal(create, "idempotency_key_conflict")
         refusal((*create, "--expected-launch", json.dumps(dict(review, model="other"))), "idempotency_key_conflict")
-        idle = wait(lambda: phase("idle"), "session ready")
+        idle = wait(ready, "session and dispatch ready")
+        checked_window = cli("run", "conversation", rid)
+        assert checked_window["checkout"] == checkout, checked_window["checkout"]
+        assert checked_window["conversation_contract_version"] == 2
+        assert checked_window["conversation"]["ready_for_input"] and target(checked_window["conversation"]) == target(idle)
+        assert lookup("send", idle, "unused")["admission"] == "not_admitted"
         assert idle["native_sign_in"] == "present" and idle["pinned_extensions"] == inventory
         assert idle["expected_launch"] == review
         reader = subprocess.Popen([binary, "run", "conversation", rid, "--follow", "--output", "jsonl"],
@@ -249,7 +284,11 @@ def main():
             assert refused.returncode == 1 and not refused.stdout, refused
             assert json.loads(refused.stderr)["error"]["code"] == "conversation_inactive"
             assert attempt()["claim"] == live["claim"]
-        cli("run", "reattach", rid)
+        active_view = phase("busy")
+        assert active_view["recovery"]["kind"] == "same_live_invocation" and not active_view["ready_for_input"]
+        replacement = ("run", "reattach", rid, "--target", target(active_view), "--idempotency-key", "reattach")
+        assert cli(*replacement)["settlement"] == "same_invocation_verified"
+        assert lookup("replace-supervisor", active_view, "reattach")["settlement"] == "same_invocation_verified"
         assert attempt()["claim"] == live["claim"]
         reader = subprocess.Popen([binary, "run", "conversation", rid, "--follow", "--output", "jsonl"],
                                   cwd=workspace, env=env, stdout=subprocess.PIPE)
@@ -274,7 +313,13 @@ def main():
         with ThreadPoolExecutor(2) as pool:
             replies = list(pool.map(lambda k: reply(read, d["id"], k, b"false", False), ("reply-a", "reply-b")))
         assert sorted(r.returncode for r in replies) == [0, 1]
+        reply_key = ("reply-a", "reply-b")[next(i for i, out in enumerate(replies) if out.returncode == 0)]
         parked = wait(lambda: phase("parked"), "first multi-exchange turn settles and parks")
+        assert parked["recovery"]["kind"] == "parked_resume" and not parked["ready_for_input"]
+        assert parked["startup"] == {"phase": "parked", "reason": None}
+        decision = lookup("reply", read, reply_key, d["id"])
+        assert (decision["admission"], decision["settlement"]) == ("accepted", "sent_without_ack")
+        assert lookup("send", idle, ("send-a", "send-b")[winning])["settlement"] == "completed"
         assert parked["last_outcome"] == "completed" and server.requests == 2
         before = cli("run", "conversation", rid)
         assert before["history"] == "available" and before["entries"], before["history"]
@@ -290,24 +335,60 @@ def main():
         refusal(resume, "expected_launch_mismatch", ["extensions"])
         assert phase("parked") and attempt()["epoch"] == live["epoch"]
         last.write_bytes(approved)
-        cli(*resume)
-        idle = wait(lambda: phase("idle"), "same native session resumed")
+        parked_workspace = root / "parked-workspace"
+        workspace.rename(parked_workspace)
+        workspace.mkdir(mode=0o700)
+        try:
+            refusal(resume, "expected_checkout_mismatch")
+            moved_window = cli("run", "conversation", rid)
+            assert moved_window["checkout"] == checkout and moved_window["history"] == "unsafe"
+            assert not moved_window["entries"] and not moved_window["conversation"]["ready_for_input"]
+        finally:
+            workspace.rmdir()
+            parked_workspace.rename(workspace)
+        pid = int((record / "supervisor.pid").read_text().split()[0])
+        start = process(pid)[1]
+        send_exact(pid, start, [binary, "supervise", rid])
+        wait(lambda: gone(pid, start), "parked supervisor exited")
+        resumed_write = cli(*resume)
+        assert resumed_write["checkout"] == checkout
+        idle = wait(ready, "same native session resumed")
+        resumed_request = lookup("resume", parked)
+        assert resumed_request["settlement"] == "bound_session_verified"
+        assert resumed_request["resume_generation"] == idle["target"]["epoch"]["generation"]
         resumed = attempt()
         assert resumed["session"] == live["session"] and resumed["epoch"]["attempt"] == 1
         assert resumed["epoch"]["generation"] != live["epoch"]["generation"]
-        send(idle, "allow-once")
+        lost = send(idle, "allow-once", False, extra_env={"TASKFLEET_TEST_DIRECT_CRASH_AT": "delivery-intent"})
+        assert lost.returncode == -9 and not lost.stdout
+        recovered = lookup("send", idle, "allow-once")
+        assert recovered["admission"] in ("pending", "accepted") and recovered["request_id"]
         d = wait(dialog, "dialog after resume")
         reply(permission(d), d["id"], "allow-once-reply", b"true")
-        idle = wait(lambda: phase("idle"), "allowed fixture settles")
+        idle = wait(ready, "allowed fixture settles")
         assert json.loads(allowed.read_text()) == {
             "conversation": "pi:" + live["session"]["session_id"],
             "generation": resumed["epoch"]["generation"],
         }
         allowed.unlink()
+        # With no supervisor, self-parking can leave the durable phase at
+        # Parking even after the native child and its owner have exited.
+        pid = int((record / "supervisor.pid").read_text().split()[0])
+        send_exact(pid, process(pid)[1], [binary, "supervise", rid])
+        parking = wait(lambda: phase("parking"), "owner parks without its supervisor")
+        assert parking["recovery"]["kind"] == "parking_reconcile"
+        parking_replace = cli("run", "reattach", rid, "--target", target(parking),
+                              "--idempotency-key", "parking-reconcile")
+        assert parking_replace["settlement"] == "parking_supervisor_verified"
+        parked_again = wait(lambda: phase("parked"), "scoped supervision proves original park")
+        assert attempt()["epoch"] == resumed["epoch"]
+        cli("run", "resume-conversation", rid, "--target", target(parked_again))
+        idle = wait(ready, "same session after reconciling park")
         send(idle, "next")
         d = wait(dialog, "dialog before stop")
         active = permission(d)
         (state / "config.toml").write_text(config)
+        assert cli("run", "dialog", rid, d["id"])["grant_allowed"] is False
         denied = reply(active, d["id"], "withdrawn-grant", b"true", False)
         assert denied.returncode and json.loads(denied.stderr)["error"]["code"] == "conversation_policy_denied"
         # Preview cannot commit Stop. Revocation does not disable real Stop.
@@ -326,6 +407,7 @@ def main():
         winner = next(i for i, out in enumerate(stopped) if out.returncode == 0)
         stop_receipt = json.loads(stopped[winner].stdout)["data"]
         assert stop_receipt["phase"] == "stopping" and stop_receipt["receipt_seq"] > 0
+        refusal(("run", "dialog", rid, d["id"]), "dialog_closed")
         idle = wait(lambda: phase("idle"), "native stop drained")
         assert idle["last_outcome"] == "interrupted", idle
         assert json.loads(stop(keys[winner]).stdout)["data"] == stop_receipt
@@ -350,6 +432,8 @@ def main():
         assert end_receipt["phase"] == "ending" and end_receipt["receipt_seq"] > stop_receipt["receipt_seq"]
         wait(lambda: show()["status"] == "cancelled", "end with verified containment")
         assert attempt()["contained"] and cli(*end) == end_receipt
+        assert lookup("stop", active, keys[winner])["settlement"] == "interrupted"
+        assert lookup("end", idle, "manual-end")["settlement"] == "ended"
         assert json.loads(stop(keys[winner]).stdout)["data"] == stop_receipt
         events = (record / "events.jsonl").read_text()
         assert "/literal-person-input" not in events and "node.report" not in events and "merge.started" not in events
@@ -362,13 +446,71 @@ def main():
         moved = source.with_suffix(".kept")
         source.rename(moved)
         source.symlink_to(moved)
-        refusal = cli("run", "conversation", rid)
-        assert refusal["history"] == "unsafe" and not refusal["entries"]
+        unsafe_window = cli("run", "conversation", rid)
+        assert unsafe_window["history"] == "unsafe" and not unsafe_window["entries"]
         source.unlink()
         moved.rename(source)
         wait(lambda: not (record / "supervisor.pid").exists(), "ended supervisor exited")
         call(binary, "run", "upgrade-lock", "--wait-secs", "2", "--command-timeout-secs", "2", "--json", "--", "/usr/bin/true")
+        # A published replay must not start a supervisor. Exercise a separately
+        # recovered run so killing its exact native owner cannot affect the
+        # normal parked/ended history above.
+        (state / "config.toml").write_text(config + policy)
+        def separate_create(key):
+            idx = reviewed_create.index("--idempotency-key") + 1
+            return (*reviewed_create[:idx], key, *reviewed_create[idx + 1:])
+
+        dead_create = separate_create("death-fixture")
+        interrupted = call(binary, *dead_create, "--json", check=False,
+                           extra_env={"TASKFLEET_TEST_DIRECT_CRASH_AT": "conversation-published"})
+        assert interrupted.returncode == -9 and not interrupted.stdout
+        published = cli(*dead_create)
+        rid, record = published["run_id"], Path(published["dir"])
+        assert published["idempotent_replay"] and published["startup"] == {"phase": "published", "reason": None}
+        requests = server.requests
+        last.write_bytes(approved + b"\n// changed after publication\n")
+        call(binary, "run", "reattach", rid, "--json", check=False,
+             extra_env={"TASKFLEET_PID_FILE_WAIT_MS": "200"})
+        wait(lambda: show()["capabilities"]["startup"]["reason"] == "native_launch_pin_unverified",
+             "supervisor records asynchronous pin refusal")
+        wait(lambda: not (record / "supervisor.pid").exists(), "refused startup supervisor exited")
+        last.write_bytes(approved)
+        assert show()["capabilities"]["startup"]["reason"] == "native_launch_pin_unverified"
+        cli("run", "reattach", rid)  # operator start, not replacement of a live native owner
+        observed = wait(ready, "second run ready immediately before owner death")
+        owner = attempt()["claim"]["owner"]
+        send_exact(owner["pid"], owner["start_ticks"], [binary, "attempt", "owner", rid])
+        wait(lambda: gone(owner["pid"], owner["start_ticks"]), "exact native owner exited")
+        refusal(("run", "message", rid, "--target", target(observed), "--origin", "person",
+                 "--idempotency-key", "after-owner-death", "--body-file", body),
+                "conversation_invocation_unavailable")
+        assert lookup("send", observed, "after-owner-death")["admission"] == "not_admitted"
+        failure = show()["capabilities"]
+        assert not failure["ready_for_input"] and failure["recovery"]["kind"] in ("invocation_dead", "invocation_uncertain")
+        refusal(("run", "reattach", rid, "--target", target(failure), "--idempotency-key", "dead-replacement"),
+                "conversation_recovery_unavailable")
+        assert server.requests == requests
+        cli("run", "cancel", rid, "--target", target(failure), "--idempotency-key", "death-end")
+        wait(lambda: show()["status"] == "cancelled", "end dead owner after verified containment")
+
+        models = agent / "models.json"
+        saved_models = models.read_bytes()
+        models.unlink()
+        unsigned = cli(*separate_create("sign-in-fixture"))
+        rid, record = unsigned["run_id"], Path(unsigned["dir"])
+        def sign_in_refusal():
+            caps = show()["capabilities"]
+            return caps if caps["startup"]["reason"] == "native_sign_in_required" else None
+        unsigned_caps = wait(sign_in_refusal, "native start reports missing model/sign-in")
+        assert unsigned_caps["native_sign_in"] == "required" and not unsigned_caps["ready_for_input"]
+        models.write_bytes(saved_models)
+        cli("run", "cancel", rid, "--target", target(unsigned_caps), "--idempotency-key", "sign-in-end")
+        wait(lambda: show()["status"] == "cancelled", "end refused owner")
+        assert server.requests == requests
         print(json.dumps({"native_session_count": 1, "supervisor_restart": True, "parked_resume": True,
+                          "ready_for_input": True, "owner_death_fenced": True, "lost_response_lookup": True,
+                          "parking_reconciliation": True,
+                          "interrupted_publication_and_reservation": True, "async_sign_in_refusal": True,
                           "raced_send_reply_stop": True, "keyed_stop_end": True, "revocation": True,
                           "ended_without_git": True, "profile_sign_in": preview["native_sign_in"],
                           "pin_refusals": True, "expected_launch": True,

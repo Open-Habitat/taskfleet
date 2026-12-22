@@ -4361,6 +4361,230 @@ expression: value
             "subcommands": []
           },
           {
+            "command": "taskfleet run conversation-operation",
+            "about": "Reconcile a private conversation operation without repeating its write",
+            "aliases": [],
+            "hidden": false,
+            "deprecated": false,
+            "flags": [
+              {
+                "name": "dialog_id",
+                "long": "dialog-id",
+                "long_aliases": [],
+                "short_aliases": [],
+                "help": "Original private dialog ID (reply only)",
+                "value_names": [
+                  "DIALOG_ID"
+                ],
+                "takes_value": true,
+                "multiple": false,
+                "required": false,
+                "is_global": false,
+                "hidden": false,
+                "deprecated": false,
+                "defaults": [],
+                "accepted_values": [],
+                "accepts_file_paths": false,
+                "conflicts_with": [],
+                "requires": [],
+                "required_unless_present": [],
+                "arity": {
+                  "min": 1,
+                  "max": 1,
+                  "repeated": false,
+                  "multi_value": false,
+                  "require_equals": false
+                }
+              },
+              {
+                "name": "help",
+                "long": "help",
+                "short": "h",
+                "long_aliases": [],
+                "short_aliases": [],
+                "help": "Print help",
+                "value_names": [],
+                "takes_value": false,
+                "multiple": false,
+                "required": false,
+                "is_global": false,
+                "hidden": false,
+                "deprecated": false,
+                "defaults": [],
+                "accepted_values": [],
+                "accepts_file_paths": false,
+                "conflicts_with": [],
+                "requires": [],
+                "required_unless_present": [],
+                "arity": {
+                  "min": 0,
+                  "max": 0,
+                  "repeated": false,
+                  "multi_value": false,
+                  "require_equals": false
+                }
+              },
+              {
+                "name": "idempotency_key",
+                "long": "idempotency-key",
+                "long_aliases": [],
+                "short_aliases": [],
+                "help": "Original caller key; omit only for resume",
+                "value_names": [
+                  "IDEMPOTENCY_KEY"
+                ],
+                "takes_value": true,
+                "multiple": false,
+                "required": false,
+                "is_global": false,
+                "hidden": false,
+                "deprecated": false,
+                "defaults": [],
+                "accepted_values": [],
+                "accepts_file_paths": false,
+                "conflicts_with": [],
+                "requires": [],
+                "required_unless_present": [],
+                "arity": {
+                  "min": 1,
+                  "max": 1,
+                  "repeated": false,
+                  "multi_value": false,
+                  "require_equals": false
+                }
+              },
+              {
+                "name": "json",
+                "long": "json",
+                "long_aliases": [],
+                "short_aliases": [],
+                "help": "Emit one pretty JSON document to stdout. Shorthand for `--output json` to stdout",
+                "value_names": [],
+                "takes_value": false,
+                "multiple": false,
+                "required": false,
+                "is_global": true,
+                "hidden": false,
+                "deprecated": false,
+                "defaults": [
+                  "false"
+                ],
+                "accepted_values": [],
+                "accepts_file_paths": false,
+                "conflicts_with": [],
+                "requires": [],
+                "required_unless_present": [],
+                "arity": {
+                  "min": 0,
+                  "max": 0,
+                  "repeated": false,
+                  "multi_value": false,
+                  "require_equals": false
+                }
+              },
+              {
+                "name": "output",
+                "long": "output",
+                "long_aliases": [],
+                "short_aliases": [],
+                "help": "Output format. `jsonl` (default) emits one compact JSON envelope per line on stdout — AI-first. `json` emits a single pretty document. `text` emits a human-readable summary. A path-shaped value (`./out.json`, `./out.jsonl`) routes the machine envelope to that file (the format is inferred from the extension)",
+                "value_names": [
+                  "FMT|PATH"
+                ],
+                "takes_value": true,
+                "multiple": false,
+                "required": false,
+                "is_global": true,
+                "hidden": false,
+                "deprecated": false,
+                "defaults": [
+                  "jsonl"
+                ],
+                "accepted_values": [
+                  "json",
+                  "jsonl",
+                  "text"
+                ],
+                "accepts_file_paths": true,
+                "conflicts_with": [],
+                "requires": [],
+                "required_unless_present": [],
+                "arity": {
+                  "min": 1,
+                  "max": 1,
+                  "repeated": false,
+                  "multi_value": false,
+                  "require_equals": false
+                }
+              },
+              {
+                "name": "target",
+                "long": "target",
+                "long_aliases": [],
+                "short_aliases": [],
+                "help": "Original complete target used for the operation",
+                "value_names": [
+                  "TARGET"
+                ],
+                "takes_value": true,
+                "multiple": false,
+                "required": true,
+                "is_global": false,
+                "hidden": false,
+                "deprecated": false,
+                "defaults": [],
+                "accepted_values": [],
+                "accepts_file_paths": false,
+                "conflicts_with": [],
+                "requires": [],
+                "required_unless_present": [],
+                "arity": {
+                  "min": 1,
+                  "max": 1,
+                  "repeated": false,
+                  "multi_value": false,
+                  "require_equals": false
+                }
+              }
+            ],
+            "positionals": [
+              {
+                "name": "run",
+                "value_names": [
+                  "RUN"
+                ],
+                "index": 1,
+                "required": true,
+                "multiple": false,
+                "accepted_values": [],
+                "accepts_file_paths": false,
+                "defaults": [],
+                "deprecated": false
+              },
+              {
+                "name": "operation",
+                "value_names": [
+                  "OPERATION"
+                ],
+                "index": 2,
+                "required": true,
+                "multiple": false,
+                "accepted_values": [
+                  "send",
+                  "reply",
+                  "stop",
+                  "end",
+                  "resume",
+                  "replace-supervisor"
+                ],
+                "accepts_file_paths": false,
+                "defaults": [],
+                "deprecated": false
+              }
+            ],
+            "subcommands": []
+          },
+          {
             "command": "taskfleet run create",
             "about": "Create a new run. Top-level when `--parent-*` flags are absent, child-spawn when both are set (mutually required)",
             "aliases": [],
@@ -4455,6 +4679,37 @@ expression: value
                 "arity": {
                   "min": 0,
                   "max": 0,
+                  "repeated": false,
+                  "multi_value": false,
+                  "require_equals": false
+                }
+              },
+              {
+                "name": "expected_checkout",
+                "long": "expected-checkout",
+                "long_aliases": [],
+                "short_aliases": [],
+                "help": "Independently approved canonical checkout identity JSON (manual Pi only)",
+                "value_names": [
+                  "EXPECTED_CHECKOUT"
+                ],
+                "takes_value": true,
+                "multiple": false,
+                "required": false,
+                "is_global": false,
+                "hidden": false,
+                "deprecated": false,
+                "defaults": [],
+                "accepted_values": [],
+                "accepts_file_paths": false,
+                "conflicts_with": [],
+                "requires": [
+                  "expected_launch"
+                ],
+                "required_unless_present": [],
+                "arity": {
+                  "min": 1,
+                  "max": 1,
                   "repeated": false,
                   "multi_value": false,
                   "require_equals": false
@@ -5082,6 +5337,39 @@ expression: value
                 "arity": {
                   "min": 1,
                   "max": 1,
+                  "repeated": false,
+                  "multi_value": false,
+                  "require_equals": false
+                }
+              },
+              {
+                "name": "recover_reservation",
+                "long": "recover-reservation",
+                "long_aliases": [],
+                "short_aliases": [],
+                "help": "Operator only: recover the exact existing unpublished create under its original lease",
+                "value_names": [],
+                "takes_value": false,
+                "multiple": false,
+                "required": false,
+                "is_global": false,
+                "hidden": false,
+                "deprecated": false,
+                "defaults": [
+                  "false"
+                ],
+                "accepted_values": [],
+                "accepts_file_paths": false,
+                "conflicts_with": [
+                  "dry_run"
+                ],
+                "requires": [
+                  "expected_checkout"
+                ],
+                "required_unless_present": [],
+                "arity": {
+                  "min": 0,
+                  "max": 0,
                   "repeated": false,
                   "multi_value": false,
                   "require_equals": false
@@ -7450,6 +7738,37 @@ expression: value
                 }
               },
               {
+                "name": "idempotency_key",
+                "long": "idempotency-key",
+                "long_aliases": [],
+                "short_aliases": [],
+                "help": "Original key for scoped supervisor replacement",
+                "value_names": [
+                  "IDEMPOTENCY_KEY"
+                ],
+                "takes_value": true,
+                "multiple": false,
+                "required": false,
+                "is_global": false,
+                "hidden": false,
+                "deprecated": false,
+                "defaults": [],
+                "accepted_values": [],
+                "accepts_file_paths": false,
+                "conflicts_with": [],
+                "requires": [
+                  "target"
+                ],
+                "required_unless_present": [],
+                "arity": {
+                  "min": 1,
+                  "max": 1,
+                  "repeated": false,
+                  "multi_value": false,
+                  "require_equals": false
+                }
+              },
+              {
                 "name": "json",
                 "long": "json",
                 "long_aliases": [],
@@ -7562,6 +7881,40 @@ expression: value
                 "accepts_file_paths": true,
                 "conflicts_with": [],
                 "requires": [],
+                "required_unless_present": [],
+                "arity": {
+                  "min": 1,
+                  "max": 1,
+                  "repeated": false,
+                  "multi_value": false,
+                  "require_equals": false
+                }
+              },
+              {
+                "name": "target",
+                "long": "target",
+                "long_aliases": [],
+                "short_aliases": [],
+                "help": "Manual Pi only: replace supervision of this exact live native invocation",
+                "value_names": [
+                  "TARGET"
+                ],
+                "takes_value": true,
+                "multiple": false,
+                "required": false,
+                "is_global": false,
+                "hidden": false,
+                "deprecated": false,
+                "defaults": [],
+                "accepted_values": [],
+                "accepts_file_paths": false,
+                "conflicts_with": [
+                  "max_iter",
+                  "once"
+                ],
+                "requires": [
+                  "idempotency_key"
+                ],
                 "required_unless_present": [],
                 "arity": {
                   "min": 1,

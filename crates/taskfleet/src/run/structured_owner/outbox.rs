@@ -344,7 +344,10 @@ pub(super) fn queue_checked(
         .transpose()?;
     let stored = padded.as_deref().unwrap_or(bytes);
     let r = request(&secret, &a.epoch, ("client", key), target, stored)?;
-    if state.chat().is_some() && super::conversation::prior_control(paths, w, &r.key)?.is_some() {
+    if state.chat().is_some()
+        && (super::conversation::prior_control(paths, w, &r.key)?.is_some()
+            || super::conversation::operation::prior_replacement(paths, w, &r.key)?.is_some())
+    {
         return Err(key_conflict());
     }
     // Logical retry lookup precedes routing and the live/expiry gate. Old
@@ -366,6 +369,16 @@ pub(super) fn queue_checked(
         super::conversation::compare(state, expected)?;
     }
     super::conversation::queue_gate(paths, state, target, bytes)?;
+    if matches!(target, Target::ConversationPrompt { .. })
+        && super::pi::conversation(&a.candidate)
+        && (super::conversation::outstanding(state, Phase::Unsent)
+            || super::conversation::outstanding(state, Phase::Sending))
+    {
+        return Err(CliError::user(
+            "delivery_queue_full",
+            "the observed conversation still has an unsettled delivery",
+        ));
+    }
     if !state.can_deliver() {
         return Err(CliError::user(
             "delivery_unavailable",

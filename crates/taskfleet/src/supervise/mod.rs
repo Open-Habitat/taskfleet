@@ -377,6 +377,10 @@ fn install_signal_handlers() -> Result<(), CliError> {
 pub struct SuperviseArgs {
     /// Run id to supervise.
     pub run_id: String,
+    /// Private boot ticket for an already admitted, invocation-scoped replacement.
+    #[cfg(target_os = "linux")]
+    #[arg(long, hide = true)]
+    pub conversation_recovery_seq: Option<u64>,
     /// Tick the watchdog + tail loops exactly once, then exit cleanly.
     /// **Test-only escape hatch — never set in production.**
     #[arg(long)]
@@ -420,7 +424,8 @@ struct SupervisorBoot {
 /// and seed the own-run + child tails. Any error here means the supervisor is
 /// NOT going to supervise — [`dispatch`] reports the reason down the readiness
 /// pipe and propagates it.
-fn boot_supervisor(run_id: &str) -> Result<SupervisorBoot, CliError> {
+fn boot_supervisor(args: &SuperviseArgs) -> Result<SupervisorBoot, CliError> {
+    let run_id = args.run_id.as_str();
     let root = crate::home::root_dir()?;
     // The supervised run id is always a full ULID; parse to the typed id and take
     // the exact path — the supervisor never fuzzy-resolves.
@@ -509,6 +514,10 @@ fn boot_supervisor(run_id: &str) -> Result<SupervisorBoot, CliError> {
     // dead-pid detection to reclaim it). Assemble the rest under a closure so
     // every early `?` funnels through the single cleanup below.
     let assemble = || -> Result<(state::SupervisorState, tail::EventTail, _), CliError> {
+        #[cfg(target_os = "linux")]
+        if let Some(seq) = args.conversation_recovery_seq {
+            crate::run::structured_owner::conversation::boot_replacement(&paths, seq, our_pid)?;
+        }
         info!(
             target: "taskfleet::supervise",
             run_id = %run_id,
@@ -594,7 +603,7 @@ pub fn dispatch(
     // Everything that must succeed before the supervise loop is fallible boot.
     // On failure we tell the parent the specific reason (a bare pipe EOF would
     // otherwise read as an unexplained death) and propagate.
-    let boot = match boot_supervisor(&run_id) {
+    let boot = match boot_supervisor(&args) {
         // Readiness is confirmed (or the boot-signal case handled) AFTER the
         // destructure below — see the `boot_signal` short-circuit — so a
         // termination signal that landed during boot drives a §7.8 shutdown
@@ -658,7 +667,17 @@ pub fn dispatch(
             None,
             None,
             if signal == 0 {
-                json!({"pid": our_pid, "reason": "structured-owner-supervision-ended"})
+                let mut data =
+                    json!({"pid": our_pid, "reason": "structured-owner-supervision-ended"});
+                if let Some(refusal) = result
+                    .as_ref()
+                    .err()
+                    .and_then(|e| e.details.as_ref())
+                    .and_then(|d| d.get("startup_refusal"))
+                {
+                    data["startup_refusal"] = refusal.clone();
+                }
+                data
             } else {
                 json!({"pid": our_pid, "reason": "signal", "signal": term_signal_name(signal)})
             },

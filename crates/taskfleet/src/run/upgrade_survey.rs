@@ -283,6 +283,7 @@ fn read_run(paths: &RunPaths, id: &str, deadline: Instant) -> Result<RunFacts, C
                         taskfleet_core::structured::PI_CONVERSATION_TRUST
                             | taskfleet_core::structured::PI_CONVERSATION_EXTENSIONS_TRUST
                             | taskfleet_core::structured::PI_CONVERSATION_EXPECTED_TRUST
+                            | taskfleet_core::structured::PI_CONVERSATION_CHECKOUT_TRUST
                     )
                 }) && manifest.conversation.as_ref().is_some_and(|c| {
                     c.phase == taskfleet_core::conversation::Phase::Ended

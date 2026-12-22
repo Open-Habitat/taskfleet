@@ -43,6 +43,25 @@ fn emit(value: &serde_json::Value, spec: &OutputSpec, warnings: &[String]) -> Re
     }
 }
 
+const CONTRACT_VERSION: u32 = 2;
+
+fn require_private_stdout(spec: &OutputSpec) -> Result<(), CliError> {
+    if spec.file.is_some() {
+        return Err(CliError::user(
+            "private_conversation_stdout_only",
+            "read the private conversation response on stdout",
+        ));
+    }
+    Ok(())
+}
+
+fn checkout_mismatch() -> CliError {
+    CliError::user(
+        "expected_checkout_mismatch",
+        "the captured launch directory is not the independently approved checkout",
+    )
+}
+
 fn denied(reason: &'static str) -> CliError {
     CliError::user("conversation_policy_denied", reason)
 }
@@ -171,6 +190,70 @@ pub(super) fn recorded(c: &AttemptCandidate) -> bool {
     pi::conversation(c) || codex::conversation(c) || acp::recorded(c)
 }
 
+/// Sanitized supervisor-exit evidence, scoped to the epoch it tried to
+/// launch. It diagnoses refusal, never authorizes or replaces the invocation.
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct StartupRefusal {
+    pub(super) epoch: AttemptEpoch,
+    pub(super) reason: StartupRefusalReason,
+}
+
+#[derive(Clone, Copy, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum StartupRefusalReason {
+    ConversationPolicyDenied,
+    NativeLaunchPinUnverified,
+    ExpectedCheckoutMismatch,
+    NativeManagerUnavailable,
+}
+
+impl StartupRefusalReason {
+    fn code(self) -> &'static str {
+        match self {
+            Self::ConversationPolicyDenied => "conversation_policy_denied",
+            Self::NativeLaunchPinUnverified => "native_launch_pin_unverified",
+            Self::ExpectedCheckoutMismatch => "expected_checkout_mismatch",
+            Self::NativeManagerUnavailable => "native_manager_unavailable",
+        }
+    }
+}
+
+pub(super) fn with_startup_refusal(
+    a: &StructuredAttempt,
+    mut err: CliError,
+    reason: StartupRefusalReason,
+) -> CliError {
+    if pi::checkout_reviewed(&a.candidate) {
+        let mut details = err
+            .details
+            .take()
+            .map_or_else(|| json!({}), |details| *details);
+        details["startup_refusal"] = json!(StartupRefusal {
+            epoch: a.epoch.clone(),
+            reason
+        });
+        err = err.with_details(details);
+    }
+    err
+}
+
+pub(super) fn launch_checks(s: &State, a: &StructuredAttempt) -> Result<(), CliError> {
+    use StartupRefusalReason::{
+        ConversationPolicyDenied, ExpectedCheckoutMismatch, NativeLaunchPinUnverified,
+    };
+    policy(&s.manifest, &a.candidate)
+        .map_err(|e| with_startup_refusal(a, e, ConversationPolicyDenied))?;
+    if pi::checkout_reviewed(&a.candidate) {
+        s.chat()
+            .ok_or_else(|| error("no borrowed checkout"))?
+            .workspace
+            .verify()
+            .map_err(|_| with_startup_refusal(a, checkout_mismatch(), ExpectedCheckoutMismatch))?;
+    }
+    verify_release(&a.candidate).map_err(|e| with_startup_refusal(a, e, NativeLaunchPinUnverified))
+}
+
 pub(super) fn verify_release(c: &AttemptCandidate) -> Result<(), CliError> {
     if codex::conversation(c) {
         codex::verify_conversation(c)
@@ -243,11 +326,35 @@ pub(crate) fn create(args: &crate::run::create::Args<'_>) -> Result<(), CliError
         .as_deref()
         .map(ExpectedLaunch::parse)
         .transpose()?;
+    let checkout = args
+        .expected_checkout
+        .as_deref()
+        .map(|raw| {
+            require_private_stdout(args.spec)?;
+            serde_json::from_str::<BorrowedWorkspace>(raw).map_err(|_| {
+                CliError::user(
+                    "invalid_expected_checkout",
+                    "expected the complete canonical checkout identity",
+                )
+            })
+        })
+        .transpose()?;
+    let route = if let Some(checkout) = checkout.as_ref() {
+        CreateRoute::Reviewed {
+            launch: expected
+                .as_ref()
+                .ok_or_else(|| denied("expected checkout requires a reviewed Pi launch"))?,
+            checkout,
+            recover: args.recover_reservation,
+        }
+    } else {
+        CreateRoute::Manual(expected.as_ref())
+    };
     create_run(
         name,
         key,
         &title,
-        CreateRoute::Manual(expected.as_ref()),
+        route,
         args.dry_run,
         args.spec,
         args.warnings,
@@ -301,6 +408,11 @@ pub(crate) fn adopt(
 #[derive(Clone, Copy)]
 enum CreateRoute<'a> {
     Manual(Option<&'a ExpectedLaunch>),
+    Reviewed {
+        launch: &'a ExpectedLaunch,
+        checkout: &'a BorrowedWorkspace,
+        recover: bool,
+    },
     Import(&'a str),
 }
 
@@ -316,7 +428,10 @@ fn prepare_candidate(
                 "only a private Antigravity profile can adopt a drained ACP binding",
             ));
         }
-        CreateRoute::Manual(Some(expected)) => {
+        CreateRoute::Manual(Some(expected))
+        | CreateRoute::Reviewed {
+            launch: expected, ..
+        } => {
             if selection.selected.harness != "pi" {
                 return Err(CliError::user(
                     "expected_launch_unsupported",
@@ -325,7 +440,7 @@ fn prepare_candidate(
             }
             let mut selected = pi::describe_conversation(&config.profiles[name].agents[0])?;
             require_match(expected.differences(&ExpectedLaunch::from_pi(name, &selected)))?;
-            pi::bind_expected(&mut selected);
+            pi::bind_expected(&mut selected, matches!(route, CreateRoute::Reviewed { .. }));
             pi::verify_release(&selected)?;
             selected
         }
@@ -343,8 +458,21 @@ fn create_run(
     spec: &OutputSpec,
     warnings: &[String],
 ) -> Result<(), CliError> {
-    let workspace =
-        BorrowedWorkspace::capture(&std::env::current_dir().map_err(error)?).map_err(from_core)?;
+    let capture = || {
+        let opened = File::open(".").map_err(error)?;
+        let workspace = BorrowedWorkspace::capture(&std::env::current_dir().map_err(error)?)
+            .map_err(from_core)?;
+        workspace.verify_opened(&opened).map_err(from_core)?;
+        Ok::<_, CliError>(workspace)
+    };
+    let workspace = if let CreateRoute::Reviewed { checkout, .. } = route {
+        capture()
+            .ok()
+            .filter(|actual| actual == checkout)
+            .ok_or_else(checkout_mismatch)?
+    } else {
+        capture()?
+    };
     let root = crate::home::root_dir()?;
     if !(dry_run
         || crate::store::active().is_some_and(|stores| {
@@ -357,11 +485,16 @@ fn create_run(
         ));
     }
     let view = |paths: &RunPaths, phase, replay| {
-        emit(
-            &json!({"run_id": paths.run_id, "dir": paths.root, "kind": "conversation", "lifecycle": "interactive", "transport": "structured", "node_id": node_id(), "phase": phase, "idempotent_replay": replay}),
-            spec,
-            warnings,
-        )
+        let mut data = json!({"run_id": paths.run_id, "dir": paths.root, "kind": "conversation", "lifecycle": "interactive", "transport": "structured", "node_id": node_id(), "phase": phase, "idempotent_replay": replay});
+        if matches!(route, CreateRoute::Reviewed { .. }) {
+            data["conversation_contract_version"] = json!(CONTRACT_VERSION);
+            data["startup"] =
+                super::parent::inspect(paths, |s| Ok(browser_view(paths, &s)["startup"].clone()))
+                    .unwrap_or_else(
+                        |_| json!({"phase":"uncertain","reason":"startup_status_unavailable"}),
+                    );
+        }
+        emit(&data, spec, warnings)
     };
     if dry_run {
         let config = Config::load()?;
@@ -376,12 +509,15 @@ fn create_run(
     writer_fence::preflight(&root)?;
     let (public, replay) = materialize(&root, name, key, title, route, &workspace, || {
         let selected = prepare_candidate(&Config::load()?, name, route)?;
-        if matches!(route, CreateRoute::Manual(_)) {
+        if !matches!(route, CreateRoute::Import(_)) {
             manager::preflight()?;
         }
         Ok(selected)
     })?;
     drop(admission);
+    if !replay && matches!(route, CreateRoute::Reviewed { .. }) {
+        super::direct::crash_at("conversation-published");
+    }
     let phase = if !replay
         && matches!(
             supervisor_spawn::spawn_for_run(&public, public.run_id.as_str()),
@@ -407,7 +543,7 @@ fn materialize(
 ) -> Result<(RunPaths, bool), CliError> {
     let import = match route {
         CreateRoute::Import(session) => Some(session),
-        CreateRoute::Manual(_) => None,
+        _ => None,
     };
     let paths = |id: &str| crate::run::run_paths_exact(root, &id.parse().map_err(error)?);
     let mut prepare = Some(prepare);
@@ -428,6 +564,17 @@ fn materialize(
         outbox::mac(
             &secret,
             &("conversation-import-v1", name, binding, route, workspace),
+        )?
+    } else if let CreateRoute::Reviewed { launch, .. } = route {
+        outbox::mac(
+            &secret,
+            &(
+                "conversation-create-reviewed-v2",
+                name,
+                title,
+                workspace,
+                launch,
+            ),
         )?
     } else if let CreateRoute::Manual(Some(expected)) = route {
         outbox::mac(
@@ -464,7 +611,9 @@ fn materialize(
                 if import.is_some() { "import" } else { "create" }
             ),
         )
+        .with_details(json!({"phase":"reserved","run_id":paths.run_id}))
     };
+    let recover = matches!(route, CreateRoute::Reviewed { recover: true, .. });
     if let Some(prior) = idempotency::lookup_in(&keys, None, None, key)? {
         let public = validate(&prior)?;
         if public.manifest().is_file() {
@@ -474,7 +623,7 @@ fn materialize(
             .creator
             .as_ref()
             .and_then(|c| c.materializer_lease_path.as_deref())
-            .filter(|_| import.is_some())
+            .filter(|_| import.is_some() || recover)
         else {
             return Err(pending(&public));
         };
@@ -484,17 +633,30 @@ fn materialize(
         if public.manifest().is_file() {
             return Ok((public, true));
         }
+        let prepared = prepared.map_or_else(prepare, Ok)?;
+        if recover {
+            workspace.verify().map_err(|_| checkout_mismatch())?;
+        }
         return publish_record(
             root,
             public,
             title,
             workspace,
-            prepared.ok_or_else(|| error("missing recovered ACP route"))?,
+            prepared,
             imported_binding,
             true,
         );
     }
+    if recover {
+        return Err(CliError::user(
+            "conversation_reservation_not_found",
+            "no existing reservation matches this key",
+        ));
+    }
     let prepared = prepared.map_or_else(prepare, Ok)?;
+    if matches!(route, CreateRoute::Reviewed { .. }) {
+        workspace.verify().map_err(|_| checkout_mismatch())?;
+    }
     prepared
         .0
         .validate_for(taskfleet_core::Kind::Conversation)
@@ -521,6 +683,9 @@ fn materialize(
         } else {
             Err(pending(&public))
         };
+    }
+    if matches!(route, CreateRoute::Reviewed { .. }) {
+        super::direct::crash_at("conversation-reserved");
     }
     publish_record(
         root,
@@ -701,8 +866,7 @@ fn prepare_resume(paths: &RunPaths, w: &LockedRun<'_>, s: &State) -> Result<(), 
     if !a.contained || *generation == a.epoch.generation {
         return Ok(());
     }
-    policy(&s.manifest, &a.candidate)?;
-    verify_release(&a.candidate)?;
+    launch_checks(s, a)?;
     let mut epoch = a.epoch.clone();
     epoch.generation = *generation;
     epoch.attempt = epoch
@@ -731,35 +895,51 @@ pub(crate) fn resume(
 ) -> Result<(), CliError> {
     let paths = exact(run)?;
     let expected = parse_target(target)?;
-    let _admission = admission::admit(outbox::root(&paths))?;
-    locked(&paths, |paths, w, s| {
+    let admission = admission::admit(outbox::root(&paths))?;
+    let (generation, checkout) = locked(&paths, |paths, w, s| {
         compare(&s, &expected)?;
-        if !matches!(s.chat().map(|c| &c.phase), Some(Phase::Parked))
-            || s.ledger.has_uncertain(&s.attempt()?.epoch)
-        {
-            return Err(CliError::user(
-                "conversation_not_parked",
-                "only a contained parked conversation with known delivery can resume",
-            ));
+        let a = s.attempt()?;
+        let is_pi = pi::conversation(&a.candidate);
+        let chat = s
+            .chat()
+            .filter(|c| matches!(c.phase, Phase::Parked))
+            .filter(|_| {
+                a.contained && !s.ledger.has_uncertain(&a.epoch) && (!is_pi || s.journal_complete)
+            })
+            .ok_or_else(|| {
+                CliError::user(
+                    "conversation_not_parked",
+                    "only a contained parked conversation with known delivery can resume",
+                )
+            })?;
+        policy(&s.manifest, &a.candidate)?;
+        verify_release(&a.candidate)?;
+        if is_pi {
+            require_private_stdout(spec)?;
+            check_pi_binding(paths, &s)?;
         }
-        policy(&s.manifest, &s.attempt()?.candidate)?;
-        verify_release(&s.attempt()?.candidate)?;
         manager::preflight()?;
-        state_change(
-            paths,
-            w,
-            &s,
-            Change::Resume {
-                generation: Uuid::new_v4(),
-            },
-        )?;
-        prepare_resume(paths, w, &read_state(paths, outbox::root(paths), false)?)
+        let generation = Uuid::new_v4();
+        state_change(paths, w, &s, Change::Resume { generation })?;
+        prepare_resume(paths, w, &read_state(paths, outbox::root(paths), false)?)?;
+        Ok((
+            generation,
+            pi::checkout_reviewed(&a.candidate).then(|| chat.workspace.clone()),
+        ))
     })?;
-    emit(
-        &json!({"run_id":paths.run_id,"phase":"resuming"}),
-        spec,
-        warnings,
-    )
+    drop(admission);
+    let mut view = json!({"run_id":paths.run_id,"phase":"resuming"});
+    if let Some(checkout) = checkout {
+        if supervisor_spawn::read_live_recorded_pid(&paths).is_none() {
+            // This is not a replacement of an existing invocation. The
+            // durable Resume/Prepared pair already authorizes exactly one
+            // fresh native generation on the bound session.
+            let _ = supervisor_spawn::spawn_for_run(&paths, paths.run_id.as_str());
+        }
+        view["resume_generation"] = json!(generation);
+        view["checkout"] = json!(checkout);
+    }
+    emit(&view, spec, warnings)
 }
 
 pub(super) fn prior_control(
@@ -806,7 +986,9 @@ fn control(
                 outbox::sync_journal(paths)?;
                 return Ok(receipt(prior.seq));
             }
-            if s.ledger.lookup(key).is_some() {
+            if s.ledger.lookup(key).is_some()
+                || operation::prior_replacement(paths, w, key)?.is_some()
+            {
                 return Err(outbox::key_conflict());
             }
         }
@@ -909,7 +1091,10 @@ pub(super) fn supervise(
                 _ => (),
             }
             Ok((
-                a.unit.is_none() && !a.contained && policy(&s.manifest, &a.candidate).is_ok(),
+                a.unit.is_none()
+                    && !a.contained
+                    && (pi::checkout_reviewed(&a.candidate)
+                        || policy(&s.manifest, &a.candidate).is_ok()),
                 a.unit.is_some() && !a.contained,
                 false,
             ))
@@ -947,12 +1132,27 @@ pub(super) fn queue_gate(
     if !allowed {
         return Err(CliError::user("conversation_target_stale", "message requires the observed idle revision, and reply requires the observed open dialog"));
     }
-    if target.dialog().is_some()
-        && serde_json::from_slice::<serde_json::Value>(body).is_ok_and(|v| v == false)
-    {
-        return Ok(()); // typed denial stays available on policy withdrawal
-    }
     let a = s.attempt()?;
+    let denial = target.dialog().is_some()
+        && serde_json::from_slice::<serde_json::Value>(body).is_ok_and(|v| v == false);
+    if pi::conversation(&a.candidate) {
+        // Both admission and the one-use owner claim use this gate under
+        // the run lock. A dead/recycled identity cannot accept a new intent.
+        if !denial {
+            policy(&s.manifest, &a.candidate)?;
+            check_pi_binding(paths, s)?;
+        }
+        if !dispatch_live(s) {
+            return Err(CliError::user(
+                "conversation_invocation_unavailable",
+                "the observed native invocation cannot dispatch input",
+            ));
+        }
+        return Ok(()); // an exact typed denial need not trust a revoked policy
+    }
+    if denial {
+        return Ok(());
+    }
     policy(&s.manifest, &a.candidate)?;
     c.workspace.verify().map_err(from_core)?;
     let binding = c
@@ -1007,6 +1207,165 @@ fn same_live_invocation(
         && manager::birth(child.pid).is_ok_and(|birth| birth == *child)
 }
 
+fn live_invocation(s: &State) -> bool {
+    s.attempt().is_ok_and(|a| {
+        !a.contained
+            && s.node.worker_exit.is_none()
+            && a.claim
+                .as_ref()
+                .zip(a.child.as_ref())
+                .is_some_and(|(claim, child)| same_live_invocation(claim, child))
+    })
+}
+
+fn dispatch_live(s: &State) -> bool {
+    s.journal_complete && s.can_deliver() && !s.reconnect_unverified && live_invocation(s)
+}
+
+fn check_pi_binding(paths: &RunPaths, s: &State) -> Result<(), CliError> {
+    let chat = s.chat().ok_or_else(|| error("not a conversation"))?;
+    chat.workspace.verify().map_err(|_| checkout_mismatch())?;
+    let unavailable = || {
+        CliError::user(
+            "conversation_binding_unavailable",
+            "the exact native conversation binding could not be verified",
+        )
+    };
+    let binding = chat.binding.as_ref().ok_or_else(unavailable)?;
+    if binding.harness != "pi"
+        || binding.store != outbox::root(paths).to_str().unwrap_or_default()
+        || s.attempt()?.session.as_ref() != Some(&binding.session)
+    {
+        return Err(unavailable());
+    }
+    taskfleet_core::conversation::verify_binding(paths, binding).map_err(|_| unavailable())?;
+    let cwd = chat
+        .workspace
+        .cwd()
+        .to_str()
+        .ok_or_else(checkout_mismatch)?;
+    if pi::verify_session(paths, cwd).map_err(|_| unavailable())? != binding.session {
+        return Err(unavailable());
+    }
+    Ok(())
+}
+
+pub(super) fn check_private_dialog(paths: &RunPaths, s: &State) -> Result<(), CliError> {
+    if !dispatch_live(s) {
+        return Err(CliError::user(
+            "dialog_closed",
+            "dialog invocation cannot be verified",
+        ));
+    }
+    check_pi_binding(paths, s)
+}
+
+fn browser_view(paths: &RunPaths, s: &State) -> serde_json::Value {
+    let Ok(a) = s.attempt() else {
+        return json!(null);
+    };
+    browser_view_with_policy(paths, s, &policy(&s.manifest, &a.candidate))
+}
+
+fn browser_view_with_policy(
+    paths: &RunPaths,
+    s: &State,
+    policy: &Result<Duration, CliError>,
+) -> serde_json::Value {
+    let (Some(chat), Ok(a)) = (s.chat(), s.attempt()) else {
+        return json!(null);
+    };
+    let clean = s.journal_complete;
+    let invocation = clean && live_invocation(s);
+    let binding = chat.binding.is_some() && check_pi_binding(paths, s).is_ok();
+    let ready = policy.is_ok()
+        && binding
+        && clean
+        && matches!(chat.phase, Phase::Idle)
+        && !outstanding(s, DeliveryPhase::Unsent)
+        && !outstanding(s, DeliveryPhase::Sending)
+        && dispatch_live(s);
+    let startup = if !clean {
+        ("uncertain", Some("journal_not_projected"))
+    } else if matches!(chat.phase, Phase::Ending | Phase::Ended) {
+        ("retired", Some("conversation_ended"))
+    } else if ready {
+        ("ready", None)
+    } else if let Err(e) = policy.as_ref() {
+        ("refused", Some(e.code.as_str()))
+    } else if s.auth_required {
+        ("refused", Some("native_sign_in_required"))
+    } else if let Some(reason) = s.startup_refusal.filter(|_| {
+        matches!(chat.phase, Phase::Starting | Phase::Resuming { .. })
+            && (a.unit.is_none() || a.contained)
+    }) {
+        ("refused", Some(reason.code()))
+    } else if chat.workspace.verify().is_err() {
+        ("refused", Some("expected_checkout_mismatch"))
+    } else if chat.binding.is_some() && !binding && !matches!(chat.phase, Phase::Resuming { .. }) {
+        ("refused", Some("native_binding_unavailable"))
+    } else if matches!(chat.phase, Phase::Parked) {
+        ("parked", None)
+    } else if matches!(chat.phase, Phase::Parking) {
+        if s.reconnect_unverified {
+            ("uncertain", Some("native_invocation_unverified"))
+        } else {
+            ("parking", None)
+        }
+    } else if s.lost
+        || s.node.worker_exit.is_some()
+        || (a.contained && matches!(chat.phase, Phase::Starting | Phase::Resuming { .. }))
+    {
+        ("refused", Some("native_owner_start_or_transport_failed"))
+    } else if s.reconnect_unverified || !invocation && a.child.is_some() && !a.contained {
+        ("uncertain", Some("native_invocation_unverified"))
+    } else if matches!(
+        chat.phase,
+        Phase::Busy { .. } | Phase::Stopping { .. } | Phase::Idle
+    ) {
+        ("active", None)
+    } else if a.unit.is_none() {
+        ("published", None)
+    } else {
+        ("starting", None)
+    };
+    let recover = if !clean {
+        "invocation_uncertain"
+    } else if matches!(chat.phase, Phase::Ending | Phase::Ended) {
+        "retired"
+    } else if matches!(chat.phase, Phase::Parked)
+        && a.contained
+        && binding
+        && policy.is_ok()
+        && !s.ledger.has_uncertain(&a.epoch)
+    {
+        "parked_resume"
+    } else if matches!(chat.phase, Phase::Parked) {
+        "parked_refused"
+    } else if matches!(chat.phase, Phase::Parking) && a.unit.is_some() && a.claim.is_some() {
+        "parking_reconcile"
+    } else if invocation
+        && !s.lost
+        && !s.ledger.has_uncertain(&a.epoch)
+        && binding
+        && matches!(
+            chat.phase,
+            Phase::Idle | Phase::Busy { .. } | Phase::Stopping { .. }
+        )
+    {
+        "same_live_invocation"
+    } else if a.contained {
+        "invocation_dead"
+    } else {
+        "invocation_uncertain"
+    };
+    json!({"target": revision(s).ok(), "ready_for_input": ready,
+    "startup":{"phase":startup.0,"reason":startup.1},
+    "recovery":{"kind":recover, "resume_generation":match chat.phase {
+        Phase::Resuming { generation } => Some(generation), _ => None,
+    }}})
+}
+
 pub(crate) fn effective(
     m: &Manifest,
     paths: &RunPaths,
@@ -1029,7 +1388,8 @@ pub(crate) fn effective(
             sign_in = "required";
         }
     }
-    let allowed = chat.is_none() || policy(m, &a.candidate).is_ok();
+    let policy_check = chat.map(|_| policy(m, &a.candidate));
+    let allowed = policy_check.as_ref().is_none_or(Result::is_ok);
     let mut view = json!({"schema_version":1,"profile":m.agent_selection.as_ref().map(|s| &s.profile),"native_sign_in":sign_in,
         "policy": if allowed { "permitted" } else { "revoked" },
         "features": features(&a.candidate, allowed, a.session.is_some()), "model": a.candidate.model});
@@ -1041,6 +1401,19 @@ pub(crate) fn effective(
             .map(|s| ExpectedLaunch::from_pi(&s.profile, &a.candidate)));
         if pi::conversation(&a.candidate) {
             view["pinned_extensions"] = pi::extension_inventory(&a.candidate);
+        }
+        if pi::checkout_reviewed(&a.candidate) {
+            view["conversation_contract_version"] = json!(CONTRACT_VERSION);
+            let private = super::published_root(paths)
+                .and_then(|root| read_state(paths, root, true))
+                .ok()
+                .zip(policy_check.as_ref())
+                .map(|(s, policy)| browser_view_with_policy(paths, &s, policy));
+            view["ready_for_input"] = json!(private
+                .as_ref()
+                .is_some_and(|v| v["ready_for_input"] == true));
+            view["startup"] = json!(private.as_ref().map(|v| &v["startup"]));
+            view["recovery"] = json!(private.as_ref().map(|v| &v["recovery"]));
         }
         if acp::recorded(&a.candidate) {
             // An Idle projection survives an owner crash, and Bind precedes
@@ -1149,6 +1522,7 @@ pub(crate) fn preview(name: &str, spec: &OutputSpec, warnings: &[String]) -> Res
         "worker":worker.is_some(),"automated_input":worker.is_some(),
         "conversation_policy": if chat.is_some() { "manual_only" } else { "unavailable" },
         "expected_launch_supported":true,
+        "conversation_contract_version":chat.as_ref().filter(|c| pi::conversation(c) && pi::canonical_executable(c)).map(|_| CONTRACT_VERSION),
         "expected_launch":chat.as_ref().filter(|c| pi::conversation(c) && pi::canonical_executable(c))
             .map(|c| ExpectedLaunch::from_pi(name, c)),
         "interactive_features":chat.as_ref().map(|a| features(a,true,true)),
@@ -1163,8 +1537,10 @@ mod history;
 #[cfg(test)]
 mod import_tests;
 mod live;
+pub(super) mod operation;
 pub(crate) use history::history;
 pub(super) use live::Live;
+pub(crate) use operation::{boot_replacement, lookup as operation, replace_supervisor};
 
 pub(crate) fn require_person(origin: Option<&str>) -> Result<(), CliError> {
     if origin == Some("person")

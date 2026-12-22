@@ -342,6 +342,36 @@ fn replacing_the_borrowed_directory_refuses_resume_but_does_not_break_replay() {
 }
 
 #[test]
+fn checkout_bound_resume_cannot_downgrade_to_the_legacy_dispatch_fence() {
+    use crate::structured::{PI_CONVERSATION_CHECKOUT_TRUST, PI_CONVERSATION_EXPECTED_TRUST};
+    let home = tempfile::tempdir().unwrap();
+    let mut owner = FakeOwner::new(home.path());
+    owner.start_with(PI_CONVERSATION_CHECKOUT_TRUST);
+    owner.bind().unwrap();
+    owner.park();
+    let generation = Uuid::from_u128(2);
+    owner.transition(Change::Resume { generation }).unwrap();
+    owner.epoch.attempt += 1;
+    owner.epoch.generation = generation;
+    let candidate = read_node(&owner.paths, &owner.epoch.node_id)
+        .unwrap()
+        .structured_attempt
+        .unwrap()
+        .candidate;
+    assert!(owner
+        .attempt(AttemptChange::Prepared {
+            candidate: AttemptCandidate {
+                trust_policy: PI_CONVERSATION_EXPECTED_TRUST.into(),
+                ..candidate.clone()
+            }
+        })
+        .is_err());
+    owner
+        .attempt(AttemptChange::Prepared { candidate })
+        .unwrap();
+}
+
+#[test]
 fn conversation_resume_and_replies_compare_the_destination_at_claim() {
     use crate::structured::PI_CONVERSATION_EXPECTED_TRUST as BOUND;
     let home = tempfile::tempdir().unwrap();
