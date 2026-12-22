@@ -1,6 +1,6 @@
 ---
 created: 2026-12-17
-updated: 2026-12-17
+updated: 2026-12-22
 type: bug
 reporter: jari
 status: testing
@@ -90,3 +90,9 @@ grep -E 'received$' "$root/marker-ran"
 - Real Workmux/tmux with packaged Taskfleet 0.28.0 and the patched binary (a disposable user-manager stub for the successful launch): the packaged binary emits a bare timeout; the patched binary verifies cleanup and publishes the same-key retry.
 - Added a failing-before regression for the missing timeout details. Release-mode focus suites `spawn_all_kinds`, `model_resolver` and `e2e_spinoff` passed (32 tests), including dirty hook output and a pane still present after close acknowledgement. A generated-launcher test checks that a fenced entry cannot execute the queued launcher, and the started-launcher regression covers checkout and Pi state preservation even with no visible pane. The retained-branch test verifies that the early Git preflight runs before any launcher files can be rebuilt.
 - Exact-commit release gate outcome is recorded in the worker report.
+
+## Comments
+
+### 2026-12-22T10:53:55Z · @conductor
+
+Seen again on 22 December 2026 with Taskfleet 0.32.0 and workmux 0.1.290, on the third `run create --headless` in a row in one script; the first two succeeded. The new error details worked: `launch_phase: launcher_entry_unobserved`, `launcher_fenced: true`, staging and worktree absent, but `branch: present` and therefore `retry_safe: false`. A new request without the old key succeeded about a minute later. The leftover branch had no commits of its own, so rollback could have removed it and reported the retry as safe.
