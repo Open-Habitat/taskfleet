@@ -378,7 +378,6 @@ pub struct SuperviseArgs {
     /// Run id to supervise.
     pub run_id: String,
     /// Private boot ticket for an already admitted, invocation-scoped replacement.
-    #[cfg(target_os = "linux")]
     #[arg(long, hide = true)]
     pub conversation_recovery_seq: Option<u64>,
     /// Tick the watchdog + tail loops exactly once, then exit cleanly.
@@ -425,6 +424,13 @@ struct SupervisorBoot {
 /// NOT going to supervise — [`dispatch`] reports the reason down the readiness
 /// pipe and propagates it.
 fn boot_supervisor(args: &SuperviseArgs) -> Result<SupervisorBoot, CliError> {
+    #[cfg(not(target_os = "linux"))]
+    if args.conversation_recovery_seq.is_some() {
+        return Err(CliError::user(
+            "conversation_recovery_unavailable",
+            "scoped conversation recovery requires Linux",
+        ));
+    }
     let run_id = args.run_id.as_str();
     let root = crate::home::root_dir()?;
     // The supervised run id is always a full ULID; parse to the typed id and take
