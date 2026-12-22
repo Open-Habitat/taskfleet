@@ -384,6 +384,7 @@ def main():
         assert attempt()["epoch"] == resumed["epoch"]
         cli("run", "resume-conversation", rid, "--target", target(parked_again))
         idle = wait(ready, "same session after reconciling park")
+        assert server.requests == 4, "recovering supervision or a parked session replayed a prompt"
         send(idle, "next")
         d = wait(dialog, "dialog before stop")
         active = permission(d)
@@ -495,7 +496,11 @@ def main():
 
         models = agent / "models.json"
         saved_models = models.read_bytes()
-        models.unlink()
+        unsigned_models = json.loads(saved_models)
+        # Keep the known provider and model so Pi can actually complete its
+        # private RPC probe. Unknown providers exit before any typed evidence.
+        del unsigned_models["providers"]["smoke"]["apiKey"]
+        models.write_text(json.dumps(unsigned_models))
         unsigned = cli(*separate_create("sign-in-fixture"))
         rid, record = unsigned["run_id"], Path(unsigned["dir"])
         def sign_in_refusal():
