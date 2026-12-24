@@ -20,8 +20,8 @@ use crate::run::{parse_run_id, RunSelector};
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Continuation {
-    legacy_writer: PathBuf,
-    sha256: String,
+    pub(crate) legacy_writer: PathBuf,
+    pub(crate) sha256: String,
 }
 
 const LEGACY_VERSIONS: &[&str] = &["0.28.0", "0.28.1"];
@@ -302,7 +302,7 @@ fn read_policy<T: serde::de::DeserializeOwned>(path: &Path) -> Result<Option<T>,
         .map_err(|e| invalid(format!("invalid policy record {}: {e}", path.display())))
 }
 
-fn validate_legacy_layout(home: &Path) -> Result<(), CliError> {
+pub(crate) fn validate_legacy_layout(home: &Path) -> Result<(), CliError> {
     let staging = taskfleet_core::staging_dir(home);
     for path in [
         taskfleet_core::runs_dir(home),

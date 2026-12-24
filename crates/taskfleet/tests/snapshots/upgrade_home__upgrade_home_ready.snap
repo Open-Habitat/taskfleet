@@ -1,0 +1,24 @@
+---
+source: crates/taskfleet/tests/upgrade_home.rs
+assertion_line: 176
+expression: absent
+---
+{
+  "data": {
+    "after": "isolated-5",
+    "before": "empty",
+    "contract": 1,
+    "dry_run": true,
+    "inhibited": false,
+    "live": 0,
+    "operation": "0123456789abcdef0123456789abcdef",
+    "required": [],
+    "state": "ready",
+    "waiting": 0,
+    "would": [
+      "publish-5"
+    ]
+  },
+  "schema_version": 1,
+  "warnings": []
+}

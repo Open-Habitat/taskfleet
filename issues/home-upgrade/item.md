@@ -23,3 +23,9 @@ An installer upgrading a dormant home has to guess a path through empty initiali
 3. **Qualify direct legacy admission** (~100–200 lines + ~350–550 fixture/test lines). Publish 5 with 3 enrolled and no artificial 4. On Linux amd64 and arm64 use released 0.28.1, 0.29.1 and prior 5 writers. Start on populated 3, not just late 3 on 5. Exercise live merge/report, waiting resume, child and same-key retry, interrupted publication and delayed old invocation. Prove original paths and event history, one dispatch, correct new store, foreign work untouched. Include pre-3 and unpartitioned-4 refusals. Publish supported edges and operator recovery in the admission guide only with evidence.
 
 Estimates exclude installer adoption. That client must separately prove retention through pruning, account isolation, launch denial across restart and same-owner retry before deferring a home. No release or installer change is implied by this decision.
+
+## Agent Runs
+
+### 2026-12-24T08:02:43Z · @worker
+
+Run 01makg4jb3fs6qm0k5tvcrxm55 delivers slice 1 only: read-only preview; apply is explicitly refused. Use the existing activation and recovery gates. Preview takes a nonblocking exclusive flock on the existing admission inode (shared would race creators), reads projections under existing shared run locks, and refuses unqualified archives/fixtures rather than attempting to settle them. Slices 2 and 3 remain open: implement durable same-operation publication and retry, then qualify populated direct legacy admission with all requested released versions on native amd64 and emulated arm64, including interruption, concurrent installers, worker completion, resident resume, and replay checks. Archive verification and native marker recovery are not part of this preview.

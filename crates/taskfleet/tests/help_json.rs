@@ -542,6 +542,14 @@ fn output_file_help_writes_json_file() {
 }
 
 #[test]
+fn upgrade_home_help_json() {
+    snapshot(
+        "upgrade_home_help_json",
+        &help_stdout(&["run", "upgrade-home", "--help", "--json"]),
+    );
+}
+
+#[test]
 fn run_attach_help_json() {
     let text = help_stdout(&["run", "attach", "--help", "--json"]);
     let value: Value = serde_json::from_str(&text).unwrap();

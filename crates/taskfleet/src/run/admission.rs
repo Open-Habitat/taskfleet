@@ -25,9 +25,9 @@ use crate::run::from_core;
 use crate::run::upgrade_survey::{self, Abandoned, LiveRun, Survey, WaitingResident, RECEIPT_DIR};
 use crate::store::{self, Owner, Stores, LEGACY_SCHEMA};
 
-const FILE: &str = ".worker-admission.lock";
+pub(super) const FILE: &str = ".worker-admission.lock";
 const DEFAULT_WAIT: u64 = 10;
-const INHIBIT: &str = ".worker-admission-inhibited";
+pub(super) const INHIBIT: &str = ".worker-admission-inhibited";
 
 pub(crate) struct Gate(File);
 
@@ -49,10 +49,32 @@ fn acquire(root: &Path, exclusive: bool, wait: u64) -> Result<Gate, CliError> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+        opts.mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
     }
     let file = opts.open(&path).map_err(|e| io_error(&path, e))?;
-    if !file.metadata().map_err(|e| io_error(&path, e))?.is_file() {
+    lock_file(file, &path, exclusive, wait)
+}
+
+/// Preview must never establish the admission inode or replay state.
+pub(super) fn observe(root: &Path) -> Result<Option<Gate>, CliError> {
+    use std::os::unix::fs::OpenOptionsExt as _;
+    let path = root.join(FILE);
+    match OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(&path)
+    {
+        // Use EX on the existing inode: creators share SH, so an SH
+        // observer could see their reservation and publication separately.
+        Ok(file) => lock_file(file, &path, true, 0).map(Some),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(io_error(&path, e)),
+    }
+}
+
+fn lock_file(file: File, path: &Path, exclusive: bool, wait: u64) -> Result<Gate, CliError> {
+    if !file.metadata().map_err(|e| io_error(path, e))?.is_file() {
         return Err(CliError::system(
             "admission_lock_invalid",
             format!("not a regular lock file: {}", path.display()),
@@ -79,7 +101,7 @@ fn acquire(root: &Path, exclusive: bool, wait: u64) -> Result<Gate, CliError> {
                     ),
                 ))
             }
-            Err(TryLockError::Error(e)) => return Err(io_error(&path, e)),
+            Err(TryLockError::Error(e)) => return Err(io_error(path, e)),
         }
     }
 }
@@ -308,7 +330,7 @@ fn prepare_init_home(root: &Path) -> Result<(), CliError> {
 
 /// Absence is the proof; do not replay, repair, probe PIDs or infer the
 /// origin of anything found. Only known empty scaffolding is harmless.
-fn prove_empty_legacy(dir: &Path, known_subdirs: &[&str]) -> Result<(), CliError> {
+pub(super) fn prove_empty_legacy(dir: &Path, known_subdirs: &[&str]) -> Result<(), CliError> {
     let needs_gate = |path: &Path| {
         CliError::user(
         "upgrade_empty_home_required",

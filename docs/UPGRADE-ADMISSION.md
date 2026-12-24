@@ -18,6 +18,25 @@ its parent exits. The lock is not process-tree containment. A nonzero exit
 also leaves admission inhibited, even if the installation looks unchanged.
 Keep activation synchronous; no detached installers or post-exit writes.
 
+## Preview an installer plan on Linux
+
+`TASKFLEET_HOME="$canonical_home" "$target" run upgrade-home --plan "$plan" --dry-run --json`
+checks the installer’s authenticated v1 plan and the existing stores without
+creating a home, lock or log, replaying events, or stopping workers. Run it as
+the bound non-root account. The installer must authenticate the target and the
+artifact inventory, establish the source writer and mount identity, and exclude
+incompatible writers; run schemas alone do not prove origin. The plan is
+strict JSON: `version: 1`, a 32-digit lowercase hex `operation`, integer
+`uid`, absolute `home`, lowercase `target_sha256`, `artifacts` (absolute
+`path`, lowercase `sha256`, `version`), and `source` (an inventory path or
+`null` on first install). Digests have 64 hex digits. Keep the plan and all
+verified artifacts unchanged for the operation.
+
+The result predicts the destination and lists executable paths to retain. It
+is not an admission result or permission to prune, and a busy snapshot can be
+retried. Use the existing gates below for activation and for any existing
+inhibit. Apply and direct publication over a legacy home are not available.
+
 ## Activating isolated schema 5 on Linux
 
 `version --json` exposes `data.state_transition`: the supported activation

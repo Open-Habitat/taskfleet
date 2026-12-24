@@ -409,6 +409,7 @@ pub(crate) fn run() -> ExitCode {
         cli.command,
         Command::Run {
             action: crate::run::RunAction::InitIsolated { .. }
+                | crate::run::RunAction::UpgradeHome { .. }
         }
     ) {
         // Unlike other commands, first init must not write even a log through
@@ -500,6 +501,16 @@ fn route_command(command: &Command, bound_worker: bool) -> Result<(), CliError> 
     if bound_worker {
         return crate::store::verify_internal_root(&home);
     }
+    // Home admission classifies unknown layouts and markers itself, before
+    // binding to any physical store and with its own refusal envelope.
+    if matches!(
+        command,
+        Command::Run {
+            action: Run::UpgradeHome { .. }
+        }
+    ) {
+        return Ok(());
+    }
     let Some(stores) = crate::store::initialize(&home)? else {
         return Ok(());
     };
@@ -555,6 +566,7 @@ fn route_command(command: &Command, bound_worker: bool) -> Result<(), CliError> 
             | Run::AdoptConversation { .. }
             | Run::InitIsolated { .. }
             | Run::UpgradeLock { .. }
+            | Run::UpgradeHome { .. }
             | Run::List { .. }
             | Run::Wait { .. } => (),
         },
@@ -688,6 +700,7 @@ fn command_writes_state(command: &Command) -> bool {
             | crate::run::RunAction::Conversation { .. }
             | crate::run::RunAction::Capabilities { .. }
             | crate::run::RunAction::Receipt { .. }
+            | crate::run::RunAction::UpgradeHome { .. }
             | crate::run::RunAction::ConversationOperation { .. }
             | crate::run::RunAction::Wait { .. } => false,
         },

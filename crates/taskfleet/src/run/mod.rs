@@ -47,6 +47,7 @@ pub mod supervisor_spawn;
 pub mod telemetry;
 pub mod transcripts;
 pub mod turn_error;
+mod upgrade_home;
 mod upgrade_survey;
 pub mod wait;
 pub mod worker;
@@ -325,6 +326,15 @@ pub enum RunAction {
         /// Maximum seconds to wait for in-flight admissions (0–600).
         #[arg(long, value_parser = clap::value_parser!(u64).range(0..=600), default_value_t = 10)]
         wait_secs: u64,
+    },
+    /// Preview a Linux home upgrade without writing state (apply is not supported).
+    UpgradeHome {
+        /// Absolute path to the installer's authenticated upgrade plan (strict v1 JSON).
+        #[arg(long)]
+        plan: PathBuf,
+        /// Preview only; does not admit the home for new work.
+        #[arg(long)]
+        dry_run: bool,
     },
     /// Exclude new worker admissions and run a trusted fleet activation only when quiescent.
     ///
@@ -1003,6 +1013,7 @@ pub fn dispatch(action: RunAction, spec: &OutputSpec, warnings: &[String]) -> Re
             spec,
             warnings,
         }),
+        RunAction::UpgradeHome { plan, dry_run } => upgrade_home::run(&plan, dry_run, spec),
         RunAction::InitIsolated { wait_secs } => {
             admission::init_isolated(wait_secs, spec, warnings)
         }

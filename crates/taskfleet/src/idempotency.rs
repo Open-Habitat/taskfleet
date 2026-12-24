@@ -515,7 +515,7 @@ fn with_key_lock<T>(
     f()
 }
 
-fn read_record(path: &Path) -> Result<Option<ReservationRecord>, CliError> {
+pub(crate) fn read_record(path: &Path) -> Result<Option<ReservationRecord>, CliError> {
     let raw = match std::fs::read_to_string(path) {
         Ok(raw) => raw,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),

@@ -181,9 +181,24 @@ pub(super) fn survey(
     wait_secs: u64,
     store_schema: Option<u32>,
 ) -> Result<Survey, CliError> {
+    survey_with(root, wait_secs, store_schema, false)
+}
+
+/// The home upgrade never takes resident operation locks (which may create
+/// files) or stops supervisors. It only needs a consistent, replay-free read.
+pub(super) fn survey_home(root: &Path, schema: u32) -> Result<Survey, CliError> {
+    survey_with(root, 0, Some(schema), true)
+}
+
+fn survey_with(
+    root: &Path,
+    wait_secs: u64,
+    store_schema: Option<u32>,
+    home_upgrade: bool,
+) -> Result<Survey, CliError> {
     let deadline = Instant::now() + Duration::from_secs(wait_secs);
     let (checked_runs, live, waiting_residents, resident_locks, unverifiable_runs, published) =
-        survey_runs(root, deadline, store_schema)?;
+        survey_runs(root, deadline, store_schema, home_upgrade)?;
     let creations = survey_staging(root, &published)?;
     Ok(Survey {
         checked_runs,
@@ -217,6 +232,7 @@ struct RunFacts {
     between_rounds: bool,
     pid_file_exists: bool,
     record: Option<(u32, RecordedStart)>,
+    home_executables: BTreeSet<String>,
 }
 
 impl RunFacts {
@@ -244,7 +260,22 @@ impl RunFacts {
 /// Read one published run under its shared run lock, retrying a busy lock
 /// until `deadline` (a live supervisor holds it briefly and often; never block
 /// on a per-run writer while holding admission EX).
-fn read_run(paths: &RunPaths, id: &str, deadline: Instant) -> Result<RunFacts, CliError> {
+fn read_run(
+    paths: &RunPaths,
+    id: &str,
+    deadline: Instant,
+    home_upgrade: bool,
+) -> Result<RunFacts, CliError> {
+    if home_upgrade {
+        for path in [paths.lock(), paths.manifest(), paths.events()] {
+            if !owned_regular(&path) {
+                return Err(unverifiable(format!(
+                    "missing or unsafe run file {}",
+                    path.display()
+                )));
+            }
+        }
+    }
     let lock = loop {
         if let Some(lock) =
             RunLock::<Shared>::try_acquire_shared_existing(&paths.lock()).map_err(from_core)?
@@ -252,17 +283,51 @@ fn read_run(paths: &RunPaths, id: &str, deadline: Instant) -> Result<RunFacts, C
             break lock;
         }
         if Instant::now() >= deadline {
-            return Err(unverifiable(format!("busy run {id}; retry")));
+            return Err(if home_upgrade {
+                CliError::system("busy", format!("busy run {id}; retry"))
+            } else {
+                unverifiable(format!("busy run {id}; retry"))
+            });
         }
         std::thread::sleep(Duration::from_millis(25));
     };
     let manifest = read_manifest_opt(paths)
         .map_err(from_core)?
         .ok_or_else(|| unverifiable(format!("missing manifest for run {id}")))?;
+    if home_upgrade {
+        if manifest.run_id.as_str() != id
+            || manifest.applied_seq == 0
+            || taskfleet_core::recover_last_seq(&paths.events())
+                .map_err(|_| unverifiable(format!("unreadable event watermark for run {id}")))?
+                != manifest.applied_seq
+        {
+            return Err(unverifiable(format!(
+                "unverified projection watermark or identity for run {id}"
+            )));
+        }
+        match paths.nodes_dir().symlink_metadata() {
+            Ok(m) if manifest.node_count != 0 && m.is_dir() => (),
+            // A refused model selection publishes terminal history before it
+            // creates a node. There is no worker or session to preserve.
+            Err(e)
+                if e.kind() == io::ErrorKind::NotFound
+                    && manifest.node_count == 0
+                    && manifest.status == taskfleet_core::Status::Failed
+                    && manifest.model_launch.refusal.is_some() => {}
+            _ => {
+                return Err(unverifiable(format!(
+                    "missing or unsafe nodes directory for {id}"
+                )))
+            }
+        }
+    }
     if !manifest.transport.is_terminal() {
         // Terminal status alone cannot retire a structured writer. Require
         // both verified containment and the supervisor's teardown decision.
         let nid = NodeId::parse_str("n-0001").expect("default node");
+        if home_upgrade && (manifest.node_count != 1 || !owned_regular(&paths.node(&nid))) {
+            return Err(unverifiable(format!("unsupported structured run {id}")));
+        }
         let node = read_node_opt(paths, &nid).map_err(from_core)?;
         let attempt = node.as_ref().and_then(|n| n.structured_attempt.as_deref());
         let finished = node
@@ -310,6 +375,7 @@ fn read_run(paths: &RunPaths, id: &str, deadline: Instant) -> Result<RunFacts, C
                 between_rounds: false,
                 pid_file_exists: false,
                 record: None,
+                home_executables: BTreeSet::new(),
             });
         }
         let reason = match attempt {
@@ -335,12 +401,22 @@ fn read_run(paths: &RunPaths, id: &str, deadline: Instant) -> Result<RunFacts, C
     for index in 1..=manifest.node_count {
         let node_id = NodeId::parse_str(&format!("n-{index:04}"))
             .map_err(|e| unverifiable(format!("run {id} node index {index}: {e}")))?;
+        if home_upgrade && !owned_regular(&paths.node(&node_id)) {
+            return Err(unverifiable(format!(
+                "missing or unsafe {node_id} in run {id}"
+            )));
+        }
         let node = read_node_opt(paths, &node_id)
             .map_err(from_core)?
             .ok_or_else(|| unverifiable(format!("missing {node_id} in run {id}")))?;
         if node.structured_attempt.is_some() {
             return Err(unverifiable(format!(
                 "terminal run {id} has structured attempt evidence"
+            )));
+        }
+        if home_upgrade && node.node_id != node_id {
+            return Err(unverifiable(format!(
+                "conflicting node identity for run {id}"
             )));
         }
         state_schemas.insert(node.schema_version);
@@ -357,6 +433,11 @@ fn read_run(paths: &RunPaths, id: &str, deadline: Instant) -> Result<RunFacts, C
         nodes.push(node);
     }
     let terminal = manifest.status.is_terminal();
+    if home_upgrade && terminal && nodes.iter().any(|n| !n.status.is_terminal()) {
+        return Err(unverifiable(format!(
+            "inconsistent terminal status in run {id}"
+        )));
+    }
     // Between rounds (ADR 0003): a non-terminal resident whose only node is
     // not terminal, whose current attempt reported its round (the report is
     // still open) and has a told exit, with no live agent and no merge in
@@ -375,13 +456,19 @@ fn read_run(paths: &RunPaths, id: &str, deadline: Instant) -> Result<RunFacts, C
                     .and_then(taskfleet_core::ResidentState::open_round)
                     .is_some_and(|round| round.attempt == node.retry_attempts));
     let pid_path = paths.supervisor_pid();
+    if home_upgrade {
+        match pid_path.symlink_metadata() {
+            Ok(_) if owned_regular(&pid_path) => (),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+            _ => return Err(unverifiable(format!("unsafe supervisor record for {id}"))),
+        }
+    }
     let (pid_file_exists, record) = match classify_pid_record(&pid_path) {
         PidRecord::Absent => (false, None),
         PidRecord::Unreadable => (true, None),
         PidRecord::Present { pid, start } => (true, Some((pid, start))),
     };
-    drop(lock);
-    Ok(RunFacts {
+    let mut facts = RunFacts {
         terminal,
         state_schemas,
         agent_live,
@@ -389,7 +476,20 @@ fn read_run(paths: &RunPaths, id: &str, deadline: Instant) -> Result<RunFacts, C
         between_rounds,
         pid_file_exists,
         record,
-    })
+        home_executables: BTreeSet::new(),
+    };
+    if home_upgrade && (!terminal || agent_live || merge_pending || facts.supervisor_live()) {
+        facts.home_executables =
+            home_launchers(&paths.root, id, manifest.agent_owner.is_taskfleet())?;
+        if facts.supervisor_live() {
+            let (pid, start) = facts.record.as_ref().expect("live recorded supervisor");
+            facts
+                .home_executables
+                .insert(supervisor_executable(id, *pid, start)?);
+        }
+    }
+    drop(lock);
+    Ok(facts)
 }
 
 fn check_store_schema(expected: Option<u32>, actual: u32, dir: &Path) -> Result<(), CliError> {
@@ -409,6 +509,7 @@ fn survey_runs(
     root: &Path,
     deadline: Instant,
     store_schema: Option<u32>,
+    home_upgrade: bool,
 ) -> Result<RunSurvey, CliError> {
     let runs = taskfleet_core::runs_dir(root);
     let entries = match std::fs::read_dir(&runs) {
@@ -447,13 +548,50 @@ fn survey_runs(
         let paths = RunPaths::new(entry.path(), id.clone())
             .map_err(|e| unverifiable(format!("invalid run entry {id}: {e}")))?;
         published.insert(id.clone());
-        let mut facts = read_run(&paths, &id, deadline)?;
+        let mut facts = read_run(&paths, &id, deadline, home_upgrade).map_err(|e| {
+            if home_upgrade {
+                // Projection parse diagnostics can quote worker text.
+                let e = if matches!(e.code.as_str(), "busy" | "continuity_missing") {
+                    e
+                } else {
+                    CliError::system(
+                        "upgrade_state_unverifiable",
+                        format!("cannot verify a consistent snapshot of run {id}"),
+                    )
+                };
+                if e.details.is_some() {
+                    e
+                } else {
+                    e.with_details(serde_json::json!({"run_ids": [&id], "paths": [entry.path()]}))
+                }
+            } else {
+                e
+            }
+        })?;
         for schema in &facts.state_schemas {
-            check_store_schema(store_schema, *schema, &entry.path())?;
+            check_store_schema(store_schema, *schema, &entry.path()).map_err(|e| {
+                if home_upgrade {
+                    e.with_details(serde_json::json!({"run_ids": [&id], "paths": [entry.path()]}))
+                } else {
+                    e
+                }
+            })?;
         }
         checked += 1;
         if facts.pid_file_exists && facts.record.is_none() {
             unverifiable_runs.push(id);
+            continue;
+        }
+        if home_upgrade && facts.between_rounds {
+            waiting.push(WaitingResident {
+                run_id: id,
+                state_schemas: facts.state_schemas,
+                supervisor_pid: None,
+                supervisor_stopped: false,
+                supervisor: None,
+                executables: facts.home_executables,
+                paths,
+            });
             continue;
         }
         let mut resident_busy = false;
@@ -465,7 +603,7 @@ fn survey_runs(
             // changed the round.
             match ResidentLock::try_acquire(&paths)? {
                 Some(lock) => {
-                    facts = read_run(&paths, &id, deadline)?;
+                    facts = read_run(&paths, &id, deadline, false)?;
                     if facts.pid_file_exists && facts.record.is_none() {
                         unverifiable_runs.push(id);
                         continue;
@@ -509,7 +647,11 @@ fn survey_runs(
         .filter_map(|(hit, reason)| hit.then_some(reason))
         .collect();
         if !reasons.is_empty() {
-            let executables = launcher_executables(&entry.path())?;
+            let executables = if home_upgrade {
+                facts.home_executables
+            } else {
+                launcher_executables(&entry.path())?
+            };
             live.push(LiveRun {
                 run_id: id,
                 reasons,
@@ -555,7 +697,7 @@ pub(super) fn stop_waiting_supervisors(
             continue;
         };
         let deadline = Instant::now() + Duration::from_secs(wait_secs.max(1));
-        let facts = read_run(&resident.paths, &resident.run_id, deadline)
+        let facts = read_run(&resident.paths, &resident.run_id, deadline, false)
             .map_err(|e| refuse(e, &stopped))?;
         if !facts.between_rounds {
             return Err(refuse(
@@ -630,6 +772,9 @@ fn launcher_executables(run_dir: &Path) -> Result<BTreeSet<String>, CliError> {
             continue;
         }
         let path = entry.path();
+        if !entry.file_type().map_err(|e| io_error(&path, e))?.is_file() {
+            return Err(unverifiable(format!("unsafe launcher {}", path.display())));
+        }
         let body = std::fs::read_to_string(&path).map_err(|e| io_error(&path, e))?;
         let exe = body.lines().find_map(handshake_executable).ok_or_else(|| {
             unverifiable(format!(
@@ -640,6 +785,66 @@ fn launcher_executables(run_dir: &Path) -> Result<BTreeSet<String>, CliError> {
         found.insert(exe);
     }
     Ok(found)
+}
+
+fn owned_regular(path: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt as _;
+    path.symlink_metadata()
+        .is_ok_and(|m| m.is_file() && m.uid() == unsafe { libc::geteuid() })
+}
+
+/// Reattach can replace the supervisor independently of a worker's launcher.
+/// Preserve its actual executable too, never a pathname now naming other bytes.
+fn supervisor_executable(id: &str, pid: u32, start: &RecordedStart) -> Result<String, CliError> {
+    use std::os::unix::fs::MetadataExt as _;
+    let proc_exe = PathBuf::from(format!("/proc/{pid}/exe"));
+    let started = start.matches(pid) == Some(true);
+    let path = std::fs::read_link(&proc_exe)
+        .ok()
+        .and_then(|p| p.into_os_string().into_string().ok());
+    if let Some(path) = &path {
+        if started
+            && proc_exe
+                .metadata()
+                .ok()
+                .zip(std::fs::metadata(path).ok())
+                .is_some_and(|(mapped, reachable)| {
+                    mapped.dev() == reachable.dev() && mapped.ino() == reachable.ino()
+                })
+            && start.matches(pid) == Some(true)
+        {
+            return Ok(path.clone());
+        }
+    }
+    if !crate::supervise::pid_file::pid_live_with_identity(pid, start) {
+        return Err(CliError::system(
+            "busy",
+            "recorded supervisor changed during preview; retry",
+        ));
+    }
+    if let Some(path) = path.filter(|_| started && start.matches(pid) == Some(true)) {
+        let path = path.strip_suffix(" (deleted)").unwrap_or(&path);
+        return Err(CliError::system(
+            "continuity_missing",
+            "restore the recorded supervisor's executable",
+        )
+        .with_details(serde_json::json!({"run_ids": [id], "paths": [path]})));
+    }
+    Err(unverifiable(format!(
+        "unverifiable supervisor identity for run {id}"
+    )))
+}
+
+fn home_launchers(dir: &Path, id: &str, required: bool) -> Result<BTreeSet<String>, CliError> {
+    let paths = launcher_executables(dir)?;
+    if required && paths.is_empty() {
+        return Err(CliError::system(
+            "continuity_missing",
+            "missing launch evidence for an unsettled worker",
+        )
+        .with_details(serde_json::json!({"run_ids": [id], "paths": [dir]})));
+    }
+    Ok(paths)
 }
 
 /// Parse `'<exe>' 'worker-handshake' ...`, undoing the `'\''` quote escape.
@@ -1208,6 +1413,23 @@ mod tests {
         );
         assert_eq!(handshake_executable("'/bin/pi' '--print'"), None);
         assert_eq!(handshake_executable("exec '/x' run-worker"), None);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn supervisor_executable_requires_the_recorded_process_identity() {
+        use super::RecordedStart;
+        use crate::supervise::pid_file::{read_pid_record, write_pid};
+        let dir = tempfile::tempdir().unwrap();
+        let record = dir.path().join("supervisor.pid");
+        let pid = std::process::id();
+        write_pid(&record, pid).unwrap();
+        let (pid, start) = read_pid_record(&record).unwrap();
+        let exe = super::supervisor_executable("fixture", pid, &start).unwrap();
+        assert_eq!(std::path::Path::new(&exe), std::env::current_exe().unwrap());
+        assert!(
+            super::supervisor_executable("fixture", pid, &RecordedStart::new(None, None)).is_err()
+        );
     }
 
     #[test]

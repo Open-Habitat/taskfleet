@@ -1,0 +1,21 @@
+---
+source: crates/taskfleet/tests/upgrade_home.rs
+expression: err
+---
+{
+  "error": {
+    "code": "foreign_inhibit",
+    "details": {
+      "contract": 1,
+      "inhibited": true,
+      "next": "original-owner",
+      "paths": [
+        "[HOME]/.worker-admission-inhibited"
+      ],
+      "run_ids": [],
+      "state": "blocked"
+    },
+    "message": "resume with the original gate and plan"
+  },
+  "schema_version": 1
+}

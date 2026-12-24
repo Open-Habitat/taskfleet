@@ -1,6 +1,5 @@
 ---
 source: crates/taskfleet/tests/help_json.rs
-assertion_line: 82
 expression: value
 ---
 {
@@ -303,6 +302,14 @@ expression: value
       {
         "command": "taskfleet run show",
         "about": "Show one run's manifest and counters. Pass an id, or use `--current` inside a worker worktree to resolve its exact owning run from durable node ownership metadata (never from the branch's short run-id prefix)",
+        "aliases": [],
+        "hidden": false,
+        "deprecated": false,
+        "has_subcommands": false
+      },
+      {
+        "command": "taskfleet run upgrade-home",
+        "about": "Preview a Linux home upgrade without writing state (apply is not supported)",
         "aliases": [],
         "hidden": false,
         "deprecated": false,
