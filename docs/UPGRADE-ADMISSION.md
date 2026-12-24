@@ -77,7 +77,8 @@ emulation (an emulated CPU with a real arm64 kernel and ext4): SIGKILL around
 every sync, rename, mkdir and marker change; two installers at once; a live
 worker that merges and a waiting resident that resumes, both across a killed
 apply; and keyed retries. The user manager, tmux and agent harness were
-stand-ins. Physical power loss and native arm64 hardware were not tested. The
+stand-ins. Live work from 0.30.0 to 0.32.0 is admitted because its state and
+policy formats are the same, not because it was exercised. Physical power loss and native arm64 hardware were not tested. The
 same tests run with `cargo test --release -p taskfleet --test upgrade_home --
 --include-ignored`, with `strace` installed and
 `TASKFLEET_TEST_UPGRADE_RELEASES` naming a directory that holds

@@ -740,7 +740,14 @@ fn settled_run(f: &Fixture, exe: &Path) {
             .output()
             .unwrap(),
     );
-    wait_event(&dir.join("events.jsonl"), "supervisor.exited", 1);
+    // Its last writes follow that event: the PID file, then its exit line.
+    wait_for(
+        || {
+            !dir.join("supervisor.pid").exists()
+                && fs::read(dir.join("supervisor.stderr.log")).is_ok_and(|log| !log.is_empty())
+        },
+        "settled supervisor to finish writing",
+    );
 }
 
 /// Kill a real 0.28.1 creator, then follow the documented recovery. Its key

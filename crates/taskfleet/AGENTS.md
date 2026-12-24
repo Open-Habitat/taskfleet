@@ -135,6 +135,14 @@ private tmux server, and fails if anything outside that sandbox changed. An
 improvised live smoke from an issue prompt has none of that containment and
 runs a real agent against the real checkout and tmux server.
 
+The home upgrade is tested against published binaries, because the promise is
+about writers this source tree no longer contains. Those tests in
+`tests/upgrade_home/publication.rs` are `#[ignore]`d, since the gate cannot
+assume old releases or `strace`. A change to `src/run/upgrade_home*`,
+`src/store.rs`, the admission gate, or reservations runs them explicitly;
+`docs/UPGRADE-ADMISSION.md` has the command. The gate alone proves only the
+synthetic cases.
+
 ## Worker launch: profiles, launchers, evidence
 
 Executable profiles live only in the user's `config.toml`; the repository's
