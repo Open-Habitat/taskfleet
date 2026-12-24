@@ -498,7 +498,7 @@ fn claude_hook_records_inbox_and_authorized_steering_receipt_without_clearing_pe
         "{}",
         String::from_utf8_lossy(&hook.stderr)
     );
-    assert!(hook.stdout.is_empty());
+    assert_eq!(hook.stdout, [] as [u8; 0]);
     assert_eq!(
         f.node()["claude_inbox"],
         json!({"attempt":0,"session_id":SESSION,"socket":socket})

@@ -319,7 +319,7 @@ fn record_inbox(
     Ok(())
 }
 
-/// A UserPromptSubmit prompt is the parent's only when it exactly matches the
+/// A `UserPromptSubmit` prompt is the parent's only when it exactly matches the
 /// text Taskfleet recorded for that message ID and attempt. The marker in the
 /// prompt alone is never authority. Returns whether a steering delivery was
 /// authorized and therefore must not be treated as a turn boundary.

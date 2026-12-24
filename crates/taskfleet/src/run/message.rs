@@ -340,7 +340,7 @@ pub(super) fn run(args: Args<'_>) -> Result<(), CliError> {
                     }
                     return emit_replayed(
                         &paths,
-                        &node,
+                        node,
                         &prior.id,
                         prior.seq,
                         Some(prior.received),
@@ -582,7 +582,7 @@ pub(super) fn run(args: Args<'_>) -> Result<(), CliError> {
     if prepared.replayed {
         return emit_replayed(
             &paths,
-            &node,
+            node,
             &prepared.id,
             prepared.seq,
             prepared.received_by_model,

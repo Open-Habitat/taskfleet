@@ -426,7 +426,7 @@ pub enum RunAction {
     /// Send a message to a worker. A live Taskfleet-launched Pi worker gets it
     /// through its acknowledged extension adapter; a live Claude worker gets it
     /// through its recorded cross-session inbox socket, where a socket write is
-    /// not proof the model received it until the UserPromptSubmit hook records
+    /// not proof the model received it until the `UserPromptSubmit` hook records
     /// its receipt. A resident worker between rounds (ADR 0003) is resumed: its
     /// branch is rebased onto the source tip (conflicts become the round's
     /// first task), then its next attempt starts from the same native session

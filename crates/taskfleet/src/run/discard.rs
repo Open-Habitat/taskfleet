@@ -268,25 +268,22 @@ pub fn run(args: Args<'_>) -> Result<(), CliError> {
             })
         })
         .transpose()?;
-    let populated_submodules = if observation
+    let populated_submodules = observation
         .as_ref()
         .is_some_and(|o| o.view.worktree_present && o.verified_for_discard())
-    {
-        git.worktree_has_populated_submodules(
-            observation
-                .as_ref()
-                .and_then(|o| o.view.worktree_path.as_deref())
-                .expect("present path"),
-        )
-        .ok_or_else(|| {
-            CliError::system(
-                "preserved_work_unverifiable",
-                "could not inspect worktree submodules; refusing discard",
+        && git
+            .worktree_has_populated_submodules(
+                observation
+                    .as_ref()
+                    .and_then(|o| o.view.worktree_path.as_deref())
+                    .expect("present path"),
             )
-        })?
-    } else {
-        false
-    };
+            .ok_or_else(|| {
+                CliError::system(
+                    "preserved_work_unverifiable",
+                    "could not inspect worktree submodules; refusing discard",
+                )
+            })?;
     let orphan = if let (Some(prior), Some(recorded)) = (prior.as_ref(), prior_auth.as_ref()) {
         // Inputs remain pinned even if the recorded path no longer looks like a
         // worktree. An old receipt without inode proof cannot authorize orphan
