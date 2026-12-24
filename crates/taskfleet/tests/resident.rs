@@ -574,18 +574,24 @@ fn one_round_model_respects_policy_and_restores_pinned_selection() {
         .unwrap()
         .contains("message for round two"));
 
+    // A reply in the override round can become the newest transcript model.
+    record_pi_reply_model(session, "second", "allowed");
     f.report_round(&id, "second round done");
     f.end_attempt(1, 0);
     f.wait_exit_recorded(&id, 1);
+    r.reply(json!({"model": "first/original", "args": []}));
+    let unpinned = f.fail(&["run", "message", &id, "third round", "--json"]);
+    assert_eq!(unpinned["error"]["code"], "model_resolver_failed");
+    assert!(!f.ctrl.path().join("argv-2").exists());
     r.allow("first", "first/original");
     f.ok(&["run", "message", &id, "third round", "--json"]);
     let third = f.argv(2);
     assert_eq!(flag_value(&third, "--session"), session);
     assert_eq!(flag_value(&third, "--model"), "first/original");
     let calls = r.calls();
-    assert_eq!(calls[4]["resume_session"], Value::Null);
+    assert_eq!(calls[5]["resume_session"], Value::Null);
     assert_eq!(
-        calls[4]["args"],
+        calls[5]["args"],
         json!([
             "--provider",
             "first",
@@ -598,12 +604,22 @@ fn one_round_model_respects_policy_and_restores_pinned_selection() {
     let show = f.show(&id);
     assert_eq!(show["manifest"]["model"], "first/original");
     assert!(show["resident"].get("round_model").is_none());
+    // Launching the usual model doesn't guarantee a reply. The third round
+    // reports without one, leaving the temporary model in the transcript.
+    f.report_round(&id, "third round ended without reply");
+    f.end_attempt(2, 0);
+    f.wait_exit_recorded(&id, 2);
+    f.ok(&["run", "message", &id, "fourth round", "--json"]);
+    let fourth = f.argv(3);
+    assert_eq!(flag_value(&fourth, "--session"), session);
+    assert_eq!(flag_value(&fourth, "--model"), "first/original");
+    assert_eq!(r.calls()[6]["resume_session"], Value::Null);
     assert_eq!(
         kinds(&f.events(&id))
             .iter()
             .filter(|kind| *kind == "node.resumed")
             .count(),
-        2
+        3
     );
 }
 
@@ -695,23 +711,29 @@ fn a_failed_override_still_probes_the_usual_model_on_the_next_message() {
         .output()
         .unwrap();
     assert_eq!(error_code(&failed), "resume_launch_failed");
-    // A launch failure can happen after Pi starts and writes this record.
+    // A launch failure can happen after Pi starts and writes a reply.
     // Simulate that fact without racing the production launcher handshake.
-    use std::io::Write as _;
-    writeln!(
-        std::fs::OpenOptions::new()
-            .append(true)
-            .open(session)
-            .unwrap(),
-        "{}",
-        json!({"type":"model_change", "provider":"second", "modelId":"temporary"})
-    )
-    .unwrap();
+    record_pi_reply_model(session, "second", "temporary");
     r.allow("first", "first/original");
     f.ok(&["run", "message", &id, "use usual model", "--json"]);
     assert_eq!(r.calls()[1]["resume_session"], Value::Null);
     assert_eq!(r.calls()[1]["args"], json!(["--model", "first/original"]));
     assert_eq!(flag_value(&f.argv(1), "--model"), "first/original");
+}
+
+fn record_pi_reply_model(session: &str, provider: &str, model: &str) {
+    use std::io::Write as _;
+    let mut transcript = std::fs::OpenOptions::new()
+        .append(true)
+        .open(session)
+        .unwrap();
+    writeln!(
+        transcript,
+        "{}",
+        json!({"type":"message", "id":"cafef00d", "parentId":null,
+        "message":{"role":"assistant", "provider":provider, "model":model, "content":[]}})
+    )
+    .unwrap();
 }
 
 fn error_code(output: &std::process::Output) -> String {

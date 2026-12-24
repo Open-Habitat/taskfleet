@@ -60,15 +60,18 @@ Claude supplies `{"harness":"claude","session_id":"…"}`. The check runs before
 the resident's rebase, so a refused round cannot leave a conflicted rebase in
 its predecessor's checkout.
 
-A Pi resident's `run message --round-model provider/model` instead checks
+A terminal Pi resident's `run message --round-model provider/model` instead checks
 explicit argv (`resume_session: null`). The transcript would identify the
 previous model, not the one requested. Taskfleet removes the prior Pi model
 selectors and sends `--provider provider --model provider/model`. An approval
 must return the same `model` pair and both exact Pi selectors, with no competing
-model flags. Taskfleet still reopens the original transcript on launch. The
-first unflagged round after an override also checks the usual recorded
-candidate without the transcript, so Pi's record of the temporary launch does
-not turn it into the default for the next round.
+model flags. Taskfleet still reopens the original transcript on launch. After
+accepting an override, unflagged rounds check the usual recorded candidate
+without the transcript and require a pinned reply. Pi can keep the temporary
+model in the transcript even after a later round starts on the usual model, if
+that round produces no reply. If the recorded candidate never pinned a model,
+the resolver selects from its usual defaults; it does not recover the
+pre-override model from the transcript.
 
 Exit zero and emit one of these JSON objects on stdout:
 
@@ -119,7 +122,11 @@ For an explicit one-round choice, `data.resident.round_model` identifies that
 choice separately from the recorded selection. A refused resident message
 may be retried with the same `--idempotency-key` because it was not accepted
 for launch. Once accepted, replay of the key returns the recorded resume (or
-its failed/unknown outcome) without launching again.
+its failed/unknown outcome) without launching again. If a launch was accepted
+but the command ended without publishing a resume or failure, Taskfleet
+cannot tell whether Pi started. A new key cannot clear that uncertainty.
+There is no automatic resumption of that resident; verify no process is still
+using the transcript before landing preserved work or cancelling the run.
 Refusals appear in `data.manifest.model_refusal` on `run show --json` and in
 `data.runs[].model_refusal` on `run list --json` and `run wait --json`. A new
 policy refusal contains:

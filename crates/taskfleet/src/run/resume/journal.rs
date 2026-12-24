@@ -88,28 +88,30 @@ fn unconfirmed(intent: &Event, failed: bool) -> CliError {
     .with_details(json!({"message_id": intent.data["message_id"], "attempt_seq": intent.seq, "delivery": delivery}))
 }
 
-/// Whether a one-round choice could now be in the Pi transcript. Even a
-/// launch that failed after starting Pi can write the temporary model there.
-/// An unresolved dispatch might still be running, so do not start a second
-/// process on that transcript, even if the caller uses a fresh key.
-pub(super) fn restore_selection(events: &[Event], node_id: &NodeId) -> Result<bool, CliError> {
-    let mut restore = false;
+/// Once Pi could have observed a temporary model, the transcript is not a
+/// reliable default again. Starting on the usual model doesn't prove Pi
+/// wrote it back: that round may have exited without a reply.
+/// An unresolved dispatch can also still own the transcript, regardless of
+/// which request key the next caller uses.
+pub(super) fn use_recorded_selection(events: &[Event], node_id: &NodeId) -> Result<bool, CliError> {
+    let mut override_seen = false;
+    let mut passed_resume = false;
     for ev in events
         .iter()
         .rev()
         .filter(|ev| ev.node_id.as_ref() == Some(node_id))
     {
         if ev.kind == "node.resumed" {
-            return Ok(restore || ev.data["round_model"].is_string());
-        }
-        if is_intent(ev, node_id) {
-            if !failed(events, ev) {
+            passed_resume = true;
+            override_seen |= ev.data["round_model"].is_string();
+        } else if is_intent(ev, node_id) {
+            if !passed_resume && !failed(events, ev) {
                 return Err(unconfirmed(ev, false));
             }
-            restore |= ev.data["round_model"].is_string();
+            override_seen |= ev.data["round_model"].is_string();
         }
     }
-    Ok(restore)
+    Ok(override_seen)
 }
 
 /// This per-run secret makes an audit tag useful for equality checks without

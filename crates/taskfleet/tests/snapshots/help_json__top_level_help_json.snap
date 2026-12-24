@@ -7615,7 +7615,7 @@ expression: value
                 "long": "round-model",
                 "long_aliases": [],
                 "short_aliases": [],
-                "help": "Pi resident only: exact provider/model for the new round, checked by the model resolver",
+                "help": "Terminal Pi residents only: exact provider/model for the new round, checked by the model resolver",
                 "value_names": [
                   "PROVIDER/MODEL"
                 ],

@@ -158,11 +158,22 @@ pub(super) fn run(args: Args<'_>) -> Result<(), CliError> {
     let round_model = round_model
         .map(super::resume::RoundModel::parse)
         .transpose()?;
-    if round_model.is_some() && (manifest.resident.is_none() || !manifest.transport.is_terminal()) {
-        return Err(CliError::user(
-            "round_model_unsupported",
-            "--round-model is only supported when starting a new round of a named Pi resident (no message sent)",
-        ));
+    if round_model.is_some() {
+        if manifest.resident.is_none() || !manifest.transport.is_terminal() {
+            return Err(CliError::user(
+                "round_model_unsupported",
+                "--round-model is only supported when starting a new round of a named resident using Pi's terminal transport (no message sent)",
+            ));
+        }
+        let harness = super::resume::recorded_selection(&manifest)
+            .selected
+            .harness;
+        if harness != "pi" {
+            return Err(CliError::user(
+                "round_model_unsupported",
+                format!("--round-model requires Pi; changing models while resuming a {harness} session is not supported (no message sent)"),
+            ));
+        }
     }
     if manifest.conversation.is_some() {
         return Err(CliError::user("conversation_target_required", "conversation messages require --target from run show, --origin person and a private --body-file"));

@@ -85,6 +85,12 @@ fn model_args(harness: &str, args: &[String]) -> Vec<String> {
         "claude" => &["--model", "--fallback-model"],
         _ => &[],
     };
+    selected_flags(args, flags)
+}
+
+const PI_EXACT_SELECTORS: &[&str] = &["--provider", "--model"];
+
+fn selected_flags(args: &[String], flags: &[&str]) -> Vec<String> {
     let mut model_args = Vec::new();
     let mut args = args.iter().peekable();
     while let Some(arg) = args.next() {
@@ -106,7 +112,12 @@ fn model_args(harness: &str, args: &[String]) -> Vec<String> {
 
 /// Replace only Pi model selectors; the executable and other profile options
 /// remain the resident's. Explicit provider constrains Pi's model search.
-pub(super) fn pin_pi_model(selection: &mut AgentSelection, provider: &str, pair: &str) {
+fn pin_pi_model_args(
+    selection: &mut AgentSelection,
+    provider: &str,
+    pair: &str,
+    clear_scope: bool,
+) {
     let command = &mut selection.selected.command;
     let mut args = command.split_off(1).into_iter().peekable();
     // Put these first so a preceding option cannot consume a model flag as
@@ -126,7 +137,7 @@ pub(super) fn pin_pi_model(selection: &mut AgentSelection, provider: &str, pair:
         let (flag, inline) = arg
             .split_once('=')
             .map_or((arg.as_str(), false), |(key, _)| (key, true));
-        if matches!(flag, "--model" | "--provider" | "--models") {
+        if PI_EXACT_SELECTORS.contains(&flag) || (clear_scope && flag == "--models") {
             if !inline && args.peek().is_some_and(|next| !next.starts_with('-')) {
                 args.next();
             }
@@ -134,6 +145,34 @@ pub(super) fn pin_pi_model(selection: &mut AgentSelection, provider: &str, pair:
             command.push(arg);
         }
     }
+}
+
+pub(super) fn pin_pi_model(selection: &mut AgentSelection, provider: &str, pair: &str) {
+    pin_pi_model_args(selection, provider, pair, true);
+}
+
+fn require_pi_pin(
+    selection: &mut AgentSelection,
+    provider: &str,
+    pair: &str,
+    exact_choice: bool,
+) -> Result<(), Rejected> {
+    let argv = &selection.selected.command[1..];
+    let args = if exact_choice {
+        model_args("pi", argv)
+    } else {
+        selected_flags(argv, PI_EXACT_SELECTORS)
+    };
+    if argv.iter().any(|arg| arg == "--")
+        || (args != ["--provider", provider, "--model", pair]
+            && args != ["--model", pair, "--provider", provider])
+    {
+        return Err(Rejected::Unavailable(
+            "model resolver: reply did not pin the approved Pi provider/model".into(),
+        ));
+    }
+    pin_pi_model_args(selection, provider, pair, exact_choice);
+    Ok(())
 }
 
 /// The v1 callback checks explicit argv when no transcript is supplied. This
@@ -147,19 +186,33 @@ pub(super) fn resolve_exact_pi(
     pair: &str,
 ) -> Result<Approved, Rejected> {
     let approved = resolve(resolver, selection, cwd, None)?;
-    let args = model_args("pi", &selection.selected.command[1..]);
-    if approved.model != pair
-        || selection.selected.command[1..]
-            .iter()
-            .any(|arg| arg == "--")
-        || (args != ["--provider", provider, "--model", pair]
-            && args != ["--model", pair, "--provider", provider])
-    {
+    if approved.model != pair {
         return Err(Rejected::Unavailable(
-            "model resolver: reply did not pin the requested --round-model as an exact Pi provider/model".into(),
+            "model resolver: reply substituted a different model for --round-model".into(),
         ));
     }
-    pin_pi_model(selection, provider, pair);
+    require_pi_pin(selection, provider, pair, true)?;
+    Ok(approved)
+}
+
+/// The normal candidate after an override may rely on the resolver's default
+/// selection. Require its reply to pin the approved model so Pi cannot fall
+/// back to the temporary model in the transcript.
+pub(super) fn resolve_recorded_pi(
+    resolver: &str,
+    selection: &mut AgentSelection,
+    cwd: &Path,
+) -> Result<Approved, Rejected> {
+    let approved = resolve(resolver, selection, cwd, None)?;
+    let (pair, provider, _) = super::create::parse_model_pair(
+        &approved.model,
+        "model resolver reply",
+        "invalid_resolver_model",
+    )
+    .map_err(|_| {
+        Rejected::Unavailable("model resolver: reply does not identify a Pi provider/model".into())
+    })?;
+    require_pi_pin(selection, provider, pair, false)?;
     Ok(approved)
 }
 

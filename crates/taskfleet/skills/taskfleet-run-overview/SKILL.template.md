@@ -364,8 +364,10 @@ prior report and work are still available. Once the caller chooses an allowed
 pair, resend the message with `--round-model provider/model --idempotency-key <key>`.
 A policy refusal does not consume the key. Once accepted for launch, the same
 key never launches again; `resident_resume_unknown` means no resume was recorded,
-not that nothing was sent. Inspect the run and its launch evidence instead of
-trying another key blindly. `run show --json` exposes the explicit choice for
+not that nothing was sent. If the original command ended without recording an
+outcome, a new key cannot resume this resident. Inspect the launch evidence and
+verify the worker is gone before landing preserved work or cancelling the run.
+`run show --json` exposes the explicit choice for
 the latest started round at `data.resident.round_model`. The next round without
 that flag uses the usual selection again.
 

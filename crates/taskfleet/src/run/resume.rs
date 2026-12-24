@@ -375,7 +375,7 @@ pub(super) fn resume(
     }
     let (manifest, node) = resident::await_worker_exit(paths, node_id, Duration::ZERO)?;
     crate::run::require_writer_fence(&manifest)?;
-    let restore_selection = journal::restore_selection(&events, node_id)?;
+    let use_recorded_selection = journal::use_recorded_selection(&events, node_id)?;
     drop(events);
     let reported = node
         .resident
@@ -402,12 +402,6 @@ pub(super) fn resume(
     let mut selection = recorded_selection(&manifest);
     let harness = selection.selected.harness.clone();
     if let Some(choice) = choice {
-        if harness != "pi" {
-            return Err(CliError::user(
-                "round_model_unsupported",
-                format!("--round-model requires Pi; changing models while resuming a {harness} session is not supported (no message sent)"),
-            ));
-        }
         super::model_resolver::pin_pi_model(&mut selection, choice.provider, choice.pair);
     }
     let session = recorded_session(&harness, state_root, &node)?;
@@ -452,10 +446,9 @@ pub(super) fn resume(
         .map_or(0, |s| s.rounds_reported)
         .saturating_add(1);
     let resolver = super::model_resolver::for_existing(paths, &manifest)?;
-    // Pi logs the launch model in the native transcript. Immediately after
-    // an override, use the usual recorded candidate rather than asking the
-    // callback to infer a model from that now overridden transcript.
-    if (choice.is_some() || restore_selection) && resolver.is_none() {
+    // The transcript can keep the temporary model even after a later round
+    // starts on the usual model: Pi may not have replied in that round.
+    if (choice.is_some() || use_recorded_selection) && resolver.is_none() {
         return Err(CliError::user(
             "round_model_resolver_required",
             "a one-round model choice requires a pre-launch model resolver (TASKFLEET_MODEL_RESOLVER); no message sent",
@@ -474,13 +467,10 @@ pub(super) fn resume(
                 choice.provider,
                 choice.pair,
             )
+        } else if use_recorded_selection {
+            super::model_resolver::resolve_recorded_pi(resolver, &mut selection, &worktree)
         } else {
-            super::model_resolver::resolve(
-                resolver,
-                &mut selection,
-                &worktree,
-                (!restore_selection).then_some(&session),
-            )
+            super::model_resolver::resolve(resolver, &mut selection, &worktree, Some(&session))
         };
         match check {
             Ok(approved) => (Some(approved.model), Some(approved.route)),

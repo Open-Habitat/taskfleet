@@ -437,7 +437,7 @@ pub enum RunAction {
         /// Stable request key for structured delivery or a new resident round; reuse only for the same input.
         #[arg(long)]
         idempotency_key: Option<String>,
-        /// Pi resident only: exact provider/model for the new round, checked by the model resolver.
+        /// Terminal Pi residents only: exact provider/model for the new round, checked by the model resolver.
         #[arg(long, value_name = "PROVIDER/MODEL", conflicts_with_all = ["follow_up", "target", "origin"])]
         round_model: Option<String>,
         /// Structured only: queue after active work instead of steering it.
