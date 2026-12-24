@@ -466,7 +466,7 @@ pub(super) fn resume(
         recreate_worktree(&repo, &worktree, &branch, &source)?;
     }
     let (resolved_model, route) = if let Some(resolver) = &resolver {
-        let resolved = if let Some(choice) = choice {
+        let check = if let Some(choice) = choice {
             super::model_resolver::resolve_exact_pi(
                 resolver,
                 &mut selection,
@@ -482,7 +482,7 @@ pub(super) fn resume(
                 (!restore_selection).then_some(&session),
             )
         };
-        match resolved {
+        match check {
             Ok(approved) => (Some(approved.model), Some(approved.route)),
             Err(refusal) => {
                 if worktree_recreated {
