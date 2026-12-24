@@ -341,6 +341,7 @@ pub(super) fn materialize(
     let (plan, preparation) = plan_checkout(
         req.cwd.unwrap_or_else(|| Path::new(".")),
         req.source_branch,
+        req.base_ref,
         req.branch,
         run_dir,
         attempt,
@@ -365,6 +366,7 @@ pub(super) fn materialize(
 fn plan_checkout(
     repo: &Path,
     source_branch: Option<&str>,
+    base_ref: Option<&str>,
     branch: &str,
     run_dir: &Path,
     attempt: u32,
@@ -415,7 +417,7 @@ fn plan_checkout(
             "rev-parse",
             "--verify",
             "--end-of-options",
-            &format!("{reference}^{{commit}}"),
+            &format!("{}^{{commit}}", base_ref.unwrap_or(&reference)),
         ],
     )?;
     let setup = Setup::load(&repo)?;
@@ -464,7 +466,7 @@ pub(super) fn prepare_structured(
     dir: &Path,
     no_hooks: bool,
 ) -> Result<Plan, CliError> {
-    let (plan, preparation) = plan_checkout(repo, source, branch, dir, 0)?;
+    let (plan, preparation) = plan_checkout(repo, source, None, branch, dir, 0)?;
     prepare_checkout(&plan, &intent(dir, 0), &preparation, no_hooks)?;
     Ok(plan)
 }

@@ -357,6 +357,8 @@ mod tests {
             created_by_session: None,
             parent_run_id: None,
             parent_node_id: None,
+            predecessor_run_id: None,
+            successor_run_id: None,
             resident: None,
             no_parent: false,
             cancel_reason: None,

@@ -70,11 +70,12 @@
 //! (`git-verified` | `report-marker` | `unverified`) that says how the verdict
 //! was reached, and never has to run `merge-base --is-ancestor` by hand.
 
+use std::collections::HashSet;
 use std::process::{Command, Stdio};
 
 use serde_json::Value;
 
-use taskfleet_core::ReportOrigin;
+use taskfleet_core::{Manifest, NodeId, ReportOrigin, RunId, RunLock};
 
 /// How a [`LandingSignal`] verdict was reached — surfaced as `landed_method`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -90,6 +91,9 @@ pub(crate) enum LandedMethod {
     /// `ReportOrigin::RunMerge` origin, or a legacy `via: "explicit-merge"`).
     /// This is the normal post-teardown case.
     ReportMarker,
+    /// A successor run in the continuation chain landed. The predecessor's own
+    /// commits may have been rewritten, so the link decides instead of git.
+    SuccessorMerged,
     /// Neither git verification nor a merge marker was available — `landed` is
     /// `false` because nothing *confirms* a landing, NOT because one was
     /// disproven. A caller must treat this as "could not verify" (fall back to a
@@ -103,6 +107,7 @@ impl LandedMethod {
         match self {
             LandedMethod::GitVerified => "git-verified",
             LandedMethod::ReportMarker => "report-marker",
+            LandedMethod::SuccessorMerged => "successor-merged",
             LandedMethod::Unverified => "unverified",
         }
     }
@@ -173,6 +178,78 @@ pub(crate) fn landing_signal(inputs: &LandingInputs<'_>, git: &str) -> LandingSi
             method: LandedMethod::Unverified,
         },
     }
+}
+
+/// Compute the landing verdict for one run, following its recorded successor
+/// chain when the run's own Git/report evidence does not show a landing. A
+/// landed successor may have rebased or rewritten the predecessor's commits, so
+/// git alone would report the predecessor unlanded; the chain decides with
+/// [`LandedMethod::SuccessorMerged`], and the method names that evidence.
+pub(crate) fn landing_signal_for_run(
+    home_root: &std::path::Path,
+    manifest: &Manifest,
+    inputs: &LandingInputs<'_>,
+    git: &str,
+) -> LandingSignal {
+    let own = landing_signal(inputs, git);
+    if successor_chain_landed(home_root, manifest, git) {
+        return LandingSignal {
+            landed: true,
+            method: LandedMethod::SuccessorMerged,
+        };
+    }
+    own
+}
+
+/// True when any run reachable through the immutable successor links has its
+/// own landing confirmed (Git or report marker). Used by landing display and
+/// by predecessor discard after the chain lands.
+pub(crate) fn successor_chain_landed(
+    home_root: &std::path::Path,
+    manifest: &Manifest,
+    git: &str,
+) -> bool {
+    let node_id = NodeId::parse_str("n-0001").expect("constant node id");
+    let mut seen: HashSet<RunId> = HashSet::new();
+    let mut next = manifest.successor_run_id.clone();
+    while let Some(successor_id) = next {
+        if seen.len() >= 64 || !seen.insert(successor_id.clone()) {
+            break;
+        }
+        let Ok(paths) = crate::run::resolve_exact_across_stores(home_root, &successor_id) else {
+            break;
+        };
+        let loaded = RunLock::with_shared_lock(&paths.lock(), || {
+            let Some(manifest) = taskfleet_core::read_manifest_opt(&paths)? else {
+                return Ok(None);
+            };
+            let node = taskfleet_core::read_node_opt(&paths, &node_id)?;
+            Ok(Some((manifest, node)))
+        })
+        .ok()
+        .flatten();
+        let Some((succ_manifest, succ_node)) = loaded else {
+            break;
+        };
+        let succ_report = succ_node
+            .as_ref()
+            .and_then(|node| node.last_report.as_ref());
+        let succ_inputs = LandingInputs {
+            source_repo: succ_manifest.source_repo.as_deref(),
+            source_branch: succ_manifest.source_branch.as_deref(),
+            worktree_path: succ_node
+                .as_ref()
+                .and_then(|node| node.worktree_path.as_deref()),
+            branch: succ_node.as_ref().and_then(|node| node.branch.as_deref()),
+            base_sha: succ_node.as_ref().and_then(|node| node.base_sha.as_deref()),
+            report: succ_report,
+        };
+        if landing_signal(&succ_inputs, git).landed {
+            return true;
+        }
+        next = succ_manifest.successor_run_id;
+    }
+    false
 }
 
 /// True when a terminal report is a confirmed **successful** merge — the only

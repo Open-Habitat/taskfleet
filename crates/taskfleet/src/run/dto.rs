@@ -220,10 +220,27 @@ pub struct ManifestView<'a> {
     pub created_by_session: Option<&'a taskfleet_core::schema::CreatorSession>,
     pub parent_run_id: Option<&'a RunId>,
     pub parent_node_id: Option<&'a NodeId>,
+    /// The worker run this run succeeds, when it was created as a successor.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub predecessor_run_id: Option<&'a RunId>,
+    /// The one successor created to continue this run, once linked.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub successor_run_id: Option<&'a RunId>,
     /// `run create --no-parent`: nobody answers this run's questions or
     /// pushes its landing. Present only when declared.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub no_parent: bool,
+}
+
+impl ManifestView<'_> {
+    /// Replace the rendered status with the run's effective read-side status
+    /// (for example `handed-over` for a completed handover whose on-disk
+    /// terminal status stays `done` for older readers).
+    #[must_use]
+    pub fn with_status(mut self, status: &'static str) -> Self {
+        self.status = status;
+        self
+    }
 }
 
 impl<'a> From<&'a Manifest> for ManifestView<'a> {
@@ -256,6 +273,8 @@ impl<'a> From<&'a Manifest> for ManifestView<'a> {
             created_by_session: m.created_by_session.as_ref(),
             parent_run_id: m.parent_run_id.as_ref(),
             parent_node_id: m.parent_node_id.as_ref(),
+            predecessor_run_id: m.predecessor_run_id.as_ref(),
+            successor_run_id: m.successor_run_id.as_ref(),
             no_parent: m.no_parent,
         }
     }
@@ -316,6 +335,12 @@ pub struct RunSummary {
     pub node_count: u32,
     pub created_by_run_id: Option<String>,
     pub created_by_session: Option<taskfleet_core::schema::CreatorSession>,
+    /// The worker run this run succeeds, when it was created as a successor.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub predecessor_run_id: Option<String>,
+    /// The one successor created to continue this run, once linked.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub successor_run_id: Option<String>,
     /// Liveness of the run's per-run supervisor. Defaults to the "unknown"
     /// probe from `From`; the `list` handler overrides it with a real probe
     /// via [`RunSummary::with_supervisor`] (it already holds each run's paths).
@@ -465,6 +490,13 @@ impl RunSummary {
         self
     }
 
+    /// Replace the rendered status with the run's effective read-side status.
+    #[must_use]
+    pub fn with_status(mut self, status: &'static str) -> Self {
+        self.status = status.to_string();
+        self
+    }
+
     /// Set the computed `stalled` hint, replacing the `From`-provided `false`
     /// default.
     #[must_use]
@@ -519,9 +551,12 @@ impl RunSummary {
             Option<crate::run::ask::LastAskView>,
         ),
     ) -> Self {
-        self.open_ask = (!matches!(self.status.as_str(), "done" | "failed" | "cancelled"))
-            .then_some(open)
-            .flatten();
+        self.open_ask = (!matches!(
+            self.status.as_str(),
+            "done" | "failed" | "cancelled" | "handed-over"
+        ))
+        .then_some(open)
+        .flatten();
         self.last_ask = last;
         self
     }
@@ -554,9 +589,12 @@ impl RunSummary {
         mut self,
         awaiting: Option<crate::run::awaiting_input::AwaitingInputView>,
     ) -> Self {
-        let awaiting = (!matches!(self.status.as_str(), "done" | "failed" | "cancelled"))
-            .then_some(awaiting)
-            .flatten();
+        let awaiting = (!matches!(
+            self.status.as_str(),
+            "done" | "failed" | "cancelled" | "handed-over"
+        ))
+        .then_some(awaiting)
+        .flatten();
         self.awaiting_input = awaiting.is_some();
         self.open_discussion_count = awaiting.as_ref().map_or(0, |v| v.open_discussion_count);
         self.awaiting_input_detail = awaiting;
@@ -622,6 +660,8 @@ impl From<&Manifest> for RunSummary {
             node_count: m.node_count,
             created_by_run_id: m.created_by_run_id.as_ref().map(ToString::to_string),
             created_by_session: m.created_by_session.clone(),
+            predecessor_run_id: m.predecessor_run_id.as_ref().map(ToString::to_string),
+            successor_run_id: m.successor_run_id.as_ref().map(ToString::to_string),
             supervisor: SupervisorView::unknown(),
             stalled: false,
             stillborn: false,
@@ -689,6 +729,8 @@ mod tests {
             created_by_session: None,
             parent_run_id: None,
             parent_node_id: None,
+            predecessor_run_id: None,
+            successor_run_id: None,
             resident: None,
             no_parent: false,
             cancel_reason: None,

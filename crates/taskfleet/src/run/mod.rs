@@ -173,10 +173,20 @@ pub enum RunAction {
         /// Fenced merge, cancel, salvage and force discard are separate settlement commands.
         #[arg(long, value_enum, default_value = "taskfleet")]
         agent_owner: AgentOwnerArg,
-        #[arg(long, value_enum)]
-        kind: KindArg,
-        #[arg(long)]
-        title: String,
+        #[arg(long, value_enum, required_unless_present = "continue_from")]
+        kind: Option<KindArg>,
+        #[arg(long, required_unless_present = "continue_from")]
+        title: Option<String>,
+        /// Create this run as the successor of a worker run: start a new
+        /// worktree branch from the predecessor's last commit, merge into the
+        /// predecessor's source branch, and compose the brief from the original
+        /// brief, the predecessor's handoff message, its branch and uncommitted
+        /// leftovers, and its session file. Refuses while the predecessor's
+        /// worker is alive; repeating returns the same successor. Use --task or
+        /// --prompt-file to add the parent's own text, and --profile to choose
+        /// another profile.
+        #[arg(long, value_name = "RUN_ID")]
+        continue_from: Option<String>,
         #[arg(long)]
         source_repo: Option<String>,
         #[arg(long)]
@@ -955,6 +965,7 @@ pub fn dispatch(action: RunAction, spec: &OutputSpec, warnings: &[String]) -> Re
             agent_owner,
             kind,
             title,
+            continue_from,
             source_repo,
             source_branch,
             task,
@@ -987,8 +998,9 @@ pub fn dispatch(action: RunAction, spec: &OutputSpec, warnings: &[String]) -> Re
             agent_owner: agent_owner.into(),
             skip_materialize,
             pi_trust_default,
-            kind: kind.into(),
+            kind: kind.map(Into::into),
             title,
+            continue_from,
             source_repo,
             source_branch,
             task,
@@ -1857,6 +1869,44 @@ pub fn status_kebab(s: taskfleet_core::Status) -> &'static str {
         Failed => "failed",
         Cancelled => "cancelled",
     }
+}
+
+/// The status a read surface shows for a run. A completed handover keeps its
+/// on-disk terminal status `done` (so older supervisors and readers still
+/// understand the projection) while new readers see `handed-over`.
+pub fn effective_status_kebab(
+    status: taskfleet_core::Status,
+    report: Option<&serde_json::Value>,
+) -> &'static str {
+    if status == taskfleet_core::Status::Done
+        && report.is_some_and(taskfleet_core::is_handed_over_report)
+    {
+        "handed-over"
+    } else {
+        status_kebab(status)
+    }
+}
+
+/// Resolve an exact typed run id across every readable store under its logical
+/// home. Used for chain links and continuation; CLI selectors must still go
+/// through [`run_paths_from_cli_arg`] or `store::Stores::selector`.
+pub(crate) fn resolve_exact_across_stores(
+    home_root: &std::path::Path,
+    id: &taskfleet_core::RunId,
+) -> Result<taskfleet_core::RunPaths, CliError> {
+    if let Some((_, paths)) = crate::store::exact_path(id.as_str())? {
+        return Ok(paths);
+    }
+    for root in crate::store::roots(home_root) {
+        let paths = run_paths_exact(root, id)?;
+        if paths.manifest().is_file() {
+            return Ok(paths);
+        }
+    }
+    Err(CliError::user(
+        "run_not_found",
+        format!("run {id} not found in any store"),
+    ))
 }
 
 /// `<root>/runs/`.

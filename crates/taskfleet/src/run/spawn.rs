@@ -93,6 +93,11 @@ pub struct SpawnRequest<'a> {
     pub parent_session: Option<&'a str>,
     pub agent_startup_timeout: u32,
     pub source_branch: Option<&'a str>,
+    /// Explicit fork point for the new worker branch. `None` forks from
+    /// `source_branch`, preserving the ordinary create behavior; a continuation
+    /// names the predecessor's last commit while `source_branch` stays the
+    /// original merge target.
+    pub base_ref: Option<&'a str>,
     pub cwd: Option<&'a Path>,
     /// Persistent retention requires a reboot-safe tmux server identity.
     pub require_server_identity: bool,
@@ -161,7 +166,13 @@ impl AgentLauncher {
 }
 
 pub fn write_prompt_file(run_dir: &Path, task: &str) -> Result<PathBuf, CliError> {
-    let path = run_dir.join("prompt.md");
+    write_run_file(run_dir, "prompt.md", task)
+}
+
+/// Write a private run-root artifact (the prompt, or the untouched original
+/// brief kept for a successor). Never overwrites an existing file.
+pub fn write_run_file(run_dir: &Path, name: &str, body: &str) -> Result<PathBuf, CliError> {
+    let path = run_dir.join(name);
     std::fs::create_dir_all(run_dir).map_err(|e| io_error("mkdir", run_dir, e))?;
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create_new(true);
@@ -169,7 +180,7 @@ pub fn write_prompt_file(run_dir: &Path, task: &str) -> Result<PathBuf, CliError
     options.mode(0o600);
     options
         .open(&path)
-        .and_then(|mut file| file.write_all(task.as_bytes()))
+        .and_then(|mut file| file.write_all(body.as_bytes()))
         .map_err(|e| io_error("write", &path, e))?;
     Ok(path)
 }
@@ -1107,7 +1118,7 @@ fn test_script_materialize(
     if let Some(session) = req.parent_session {
         command.args(["--parent-session", session]);
     }
-    if let Some(base) = req.source_branch {
+    if let Some(base) = req.base_ref.or(req.source_branch) {
         command.args(["--base", base]);
     }
     command.arg(req.branch).arg(req.prompt_file);
@@ -1176,7 +1187,7 @@ fn materialize(
     if let Some(s) = parent_session {
         args.extend(["--parent-session".into(), s.into()]);
     }
-    if let Some(base) = req.source_branch {
+    if let Some(base) = req.base_ref.or(req.source_branch) {
         args.extend(["--base".into(), base.into()]);
     }
     if let Some(layout) = req.layout {
@@ -1575,7 +1586,7 @@ fn validate_request(req: &SpawnRequest<'_>) -> Result<(), CliError> {
             ))
         }
     }
-    if let Some(base) = req.source_branch {
+    if let Some(base) = req.base_ref.or(req.source_branch) {
         command_ok(
             "git",
             &[
@@ -2270,6 +2281,7 @@ pub(crate) mod tests {
             parent_session: Some("fixture"),
             agent_startup_timeout: 1,
             source_branch: None,
+            base_ref: None,
             cwd: Some(&repo),
             require_server_identity: false,
             direct_attempt: None,

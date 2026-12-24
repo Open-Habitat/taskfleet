@@ -2914,6 +2914,7 @@ fn respawn_agent(
         parent_session: manifest.managed_tmux_session.as_deref(),
         agent_startup_timeout: AGENT_RESPAWN_STARTUP_TIMEOUT,
         source_branch,
+        base_ref: None,
         cwd: source_repo,
         require_server_identity: manifest.tmux_retention.is_some(),
         direct_attempt: manifest.direct_launch.map(|_| attempt),

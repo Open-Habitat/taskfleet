@@ -433,8 +433,15 @@ pub fn run(args: Args<'_>) -> Result<(), CliError> {
             }
         }
     }
+    let home_root = crate::home::logical_root()?;
+    let successor_landed = manifest.successor_run_id.is_some()
+        && crate::run::landed::successor_chain_landed(
+            &home_root,
+            &manifest,
+            &crate::supervise::cleanup::git_bin(),
+        );
     let force_required = populated_submodules
-        || observation.view.cleanliness == "dirty"
+        || (observation.view.cleanliness == "dirty" && !successor_landed)
         || (orphan && !prior_auth.as_ref().is_some_and(|auth| auth.force));
     if args.dry_run {
         return emit(
@@ -545,7 +552,11 @@ pub fn run(args: Args<'_>) -> Result<(), CliError> {
             if auth.identity.is_some() {
                 verify_registered(&auth, &manifest, &node, &git, args.force)?;
             }
-            git.worktree_remove_detail(repo, path, args.force)
+            git.worktree_remove_detail(
+                repo,
+                path,
+                args.force || (successor_landed && observation.view.cleanliness == "dirty"),
+            )
         };
         if let Some(detail) = failure {
             return Err(CliError::system(

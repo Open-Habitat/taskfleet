@@ -563,7 +563,7 @@ pub fn run(args: Args<'_>) -> Result<(), CliError> {
                 hint.woke = false;
             }
         }
-        let mut outcome = read_outcome(run_id, paths, latched)?;
+        let mut outcome = read_outcome(&root, run_id, paths, latched)?;
         if args.check_in.is_some() {
             outcome.progress_evidence = Some(progress_evidence(paths)?);
         }
@@ -1065,6 +1065,7 @@ fn current_settle(
 /// a fresh probe that a concurrent `run reattach` / `run merge` could have
 /// flipped.
 fn read_outcome(
+    home_root: &std::path::Path,
     run_id: &str,
     paths: &RunPaths,
     latched: LatchedSettle,
@@ -1144,17 +1145,39 @@ fn read_outcome(
     // Git-verified `landed` (issue `landing-signal-reliable-after-rebase`): the
     // rebase-robust signal the caller should trust instead of hand-rolling
     // `git merge-base --is-ancestor`. Computed outside the shared lock.
-    let signal = crate::run::landed::landing_signal(
-        &crate::run::landed::LandingInputs {
-            source_repo: git_inputs.source_repo.as_deref(),
-            source_branch: git_inputs.source_branch.as_deref(),
-            worktree_path: git_inputs.worktree_path.as_deref(),
-            branch: git_inputs.branch.as_deref(),
-            base_sha: git_inputs.base_sha.as_deref(),
-            report: report.as_ref(),
+    let manifest_for_landing = git_inputs.retained_manifest.as_ref();
+    let signal = manifest_for_landing.map_or_else(
+        || {
+            crate::run::landed::landing_signal(
+                &crate::run::landed::LandingInputs {
+                    source_repo: git_inputs.source_repo.as_deref(),
+                    source_branch: git_inputs.source_branch.as_deref(),
+                    worktree_path: git_inputs.worktree_path.as_deref(),
+                    branch: git_inputs.branch.as_deref(),
+                    base_sha: git_inputs.base_sha.as_deref(),
+                    report: report.as_ref(),
+                },
+                &crate::supervise::cleanup::git_bin(),
+            )
         },
-        &crate::supervise::cleanup::git_bin(),
+        |manifest| {
+            crate::run::landed::landing_signal_for_run(
+                home_root,
+                manifest,
+                &crate::run::landed::LandingInputs {
+                    source_repo: git_inputs.source_repo.as_deref(),
+                    source_branch: git_inputs.source_branch.as_deref(),
+                    worktree_path: git_inputs.worktree_path.as_deref(),
+                    branch: git_inputs.branch.as_deref(),
+                    base_sha: git_inputs.base_sha.as_deref(),
+                    report: report.as_ref(),
+                },
+                &crate::supervise::cleanup::git_bin(),
+            )
+        },
     );
+    let effective_status = crate::run::effective_status_kebab(status, report.as_ref());
+    let handed_over = effective_status == "handed-over";
 
     // `merged` reads the same confirmed-merge truth as the reducer, the `landed`
     // fallback, and the supervisor teardown gate: the typed `ReportOrigin::RunMerge`
@@ -1242,7 +1265,9 @@ fn read_outcome(
         view.close_dialogs();
     }
     let control_error = latched.control_error.filter(|_| !status.is_terminal());
-    let error = if report_only && !preserved_work.is_empty() {
+    let error = if handed_over {
+        None
+    } else if report_only && !preserved_work.is_empty() {
         Some(
             "done run still owns worktree or branch; inspect preserved_work in run show/wait, then remove it with run discard"
                 .to_string(),
@@ -1326,7 +1351,7 @@ fn read_outcome(
     Ok(RunOutcome {
         progress_evidence: None,
         run_id: run_id.to_string(),
-        status: status_kebab(status),
+        status: effective_status,
         model_refusal: model_launch.refusal,
         model_refusal_history: model_launch.refusal_history,
         merged,
@@ -1422,7 +1447,12 @@ fn any_settled_error(outcomes: &[RunOutcome], terminal_only: bool) -> bool {
     outcomes.iter().any(|o| {
         // With --terminal --any, a sibling can still be awaiting input (or
         // stalled). It did not satisfy the condition and must not grade it.
-        if terminal_only && !matches!(o.status, "done" | "failed" | "cancelled") {
+        if terminal_only
+            && !matches!(o.status, "done" | "failed" | "cancelled" | "handed-over")
+        {
+            return false;
+        }
+        if o.status == "handed-over" {
             return false;
         }
         matches!(o.status, "failed" | "cancelled")
@@ -1433,7 +1463,7 @@ fn any_settled_error(outcomes: &[RunOutcome], terminal_only: bool) -> bool {
             || o.settled_no_progress
             || o.settled_turn_error
             || o.settled_control_error
-            || o.caller_agent.as_ref().is_some_and(|v| v.settled_generation.is_some() && !matches!(o.status, "done" | "failed" | "cancelled"))
+            || o.caller_agent.as_ref().is_some_and(|v| v.settled_generation.is_some() && !matches!(o.status, "done" | "failed" | "cancelled" | "handed-over"))
             // A confirmed merge may still be in the supervisor's teardown window.
             // A report-only success has no merge authority and must be reviewed.
             || (o.report_only && !o.preserved_work.is_empty())

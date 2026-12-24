@@ -74,6 +74,10 @@ pub enum TerminalOutcome {
     /// work to a human via a plain `node report` (`success: false`, not
     /// cancelled, not an explicit merge). → [`Teardown::PreserveWork`].
     Blocked,
+    /// A completed handover: the worker ended its last task with a successful
+    /// report carrying `outcome: "handed-over"`. Its branch and worktree are
+    /// kept for the successor. → [`Teardown::PreserveWork`].
+    HandedOver,
     /// A failure the supervisor recorded: a told `worker.exited` non-zero/signal
     /// (A1) or the confirmed-death crash backstop (`success: false`, a known
     /// supervisor/worker failure reason). → [`Teardown::PreserveWork`].
@@ -137,6 +141,9 @@ impl TerminalOutcome {
         if ReportOrigin::report_is_confirmed_merge(report) {
             return Some(TerminalOutcome::Merged);
         }
+        if taskfleet_core::is_handed_over_report(report) {
+            return Some(TerminalOutcome::HandedOver);
+        }
         match success {
             // A negative report that is neither cancel nor merge: a blocked
             // handoff or a supervisor/worker-recorded failure. They share a
@@ -164,7 +171,9 @@ impl TerminalOutcome {
     pub fn teardown(self) -> Teardown {
         match self {
             TerminalOutcome::Merged => Teardown::Full,
-            TerminalOutcome::Blocked | TerminalOutcome::Failed => Teardown::PreserveWork,
+            TerminalOutcome::Blocked | TerminalOutcome::Failed | TerminalOutcome::HandedOver => {
+                Teardown::PreserveWork
+            }
             TerminalOutcome::Cancelled | TerminalOutcome::PlainSuccess => Teardown::SourceRelative,
         }
     }

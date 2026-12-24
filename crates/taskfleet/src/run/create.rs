@@ -15,6 +15,7 @@
 //! its tail-follow loop and is the sole spawner of child supervisors
 //! (single-arbiter invariant, design.md §7.2).
 
+use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -23,11 +24,15 @@ use serde::Serialize;
 use serde_json::{json, Value};
 
 use taskfleet_core::schema::ModelRefusalLaunch;
-use taskfleet_core::{ensure_root, new_run_id, AgentOwner, Kind, Lifecycle, ResidentPolicy, RunId};
+use taskfleet_core::{
+    ensure_root, new_run_id, AgentOwner, Kind, Lifecycle, Manifest, Node, NodeId, ResidentPolicy,
+    RunId, RunPaths,
+};
 
 use crate::error::CliError;
 use crate::idempotency;
 use crate::output::{self, OutputFormat, OutputSpec};
+use crate::run::worker::{classify_worker, WorkerState};
 use crate::run::{
     from_core, kind_kebab, lifecycle_for, lifecycle_kebab, parse_node_id, parse_run_id,
     require_nonempty, run_paths_exact, spawn, supervisor_spawn,
@@ -87,8 +92,10 @@ impl Drop for ReservationGuard {
 pub struct Args<'a> {
     pub agent_owner: AgentOwner,
     pub skip_materialize: bool,
-    pub kind: Kind,
-    pub title: String,
+    pub kind: Option<Kind>,
+    pub title: Option<String>,
+    /// Predecessor run selector for a successor worker.
+    pub continue_from: Option<String>,
     pub source_repo: Option<String>,
     pub source_branch: Option<String>,
     pub task: Option<String>,
@@ -158,6 +165,8 @@ struct CreatedPayload<'a> {
     parent_run_id: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     parent_node_id: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    predecessor_run_id: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     node_id: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -256,7 +265,7 @@ pub(super) fn parse_model_pair<'a>(
 }
 
 pub fn run(mut args: Args<'_>) -> Result<(), CliError> {
-    if args.kind == Kind::Conversation {
+    if args.continue_from.is_none() && args.kind == Some(Kind::Conversation) {
         #[cfg(target_os = "linux")]
         return super::structured_owner::conversation::create(&args);
         #[cfg(not(target_os = "linux"))]
@@ -278,6 +287,12 @@ pub fn run(mut args: Args<'_>) -> Result<(), CliError> {
         args.pi_trust_default = crate::home::pi_trust_default()?;
     }
     if args.agent_owner == AgentOwner::Caller {
+        if args.continue_from.is_some() {
+            return Err(CliError::user(
+                "invalid_arguments",
+                "--continue-from requires a Taskfleet-owned run",
+            ));
+        }
         return super::caller_create::run(&args);
     }
     let model_fallback = args
@@ -285,10 +300,81 @@ pub fn run(mut args: Args<'_>) -> Result<(), CliError> {
         .as_deref()
         .map(|raw| parse_model_pair(raw, "--model-fallback", "invalid_model_fallback"))
         .transpose()?;
-    let title = require_nonempty(&args.title, "title")?;
+    let root = crate::home::root_dir()?;
+    let continuation = match args.continue_from.as_deref() {
+        Some(raw) => Some(resolve_continuation(&root, raw)?),
+        None => None,
+    };
+    let kind = match args.kind {
+        Some(kind) => kind,
+        None => continuation
+            .as_ref()
+            .map(|c| c.old_manifest.kind)
+            .ok_or_else(|| CliError::user("missing_required_flag", "missing required --kind"))?,
+    };
+    if kind == Kind::Conversation {
+        return Err(CliError::user(
+            "invalid_arguments",
+            "--continue-from cannot continue a conversation run",
+        ));
+    }
+    let title = match args.title.as_deref() {
+        Some(raw) => require_nonempty(raw, "title")?,
+        None => continuation
+            .as_ref()
+            .map(|c| c.old_manifest.title.clone())
+            .filter(|t| !t.trim().is_empty())
+            .ok_or_else(|| CliError::user("missing_required_flag", "missing required --title"))?,
+    };
+    if let Some(c) = continuation.as_ref() {
+        if let Some(repo) = args.source_repo.as_deref() {
+            let same = Path::new(repo)
+                .canonicalize()
+                .ok()
+                .zip(Path::new(&c.source_repo).canonicalize().ok())
+                .is_some_and(|(a, b)| a == b)
+                || repo == c.source_repo;
+            if !same {
+                return Err(CliError::user(
+                    "invalid_arguments",
+                    "--source-repo must name the predecessor's recorded source repository",
+                ));
+            }
+        }
+        if args
+            .source_branch
+            .as_deref()
+            .is_some_and(|branch| branch != c.source_branch)
+        {
+            return Err(CliError::user(
+                "invalid_arguments",
+                "--source-branch must name the predecessor's recorded source branch",
+            ));
+        }
+        args.source_repo = Some(c.source_repo.clone());
+        args.source_branch = Some(c.source_branch.clone());
+        if args.profile.is_none() && args.harness.is_none() {
+            let selection = c.old_manifest.agent_selection.as_ref();
+            match selection {
+                Some(sel) if sel.profile != "builtin" && sel.profile != "legacy-unrecorded" => {
+                    args.profile = Some(sel.profile.clone());
+                }
+                _ => {
+                    if let Some(harness) = c.old_manifest.harness.clone() {
+                        args.harness = Some(harness);
+                    }
+                }
+            }
+        }
+        args.no_parent |= c.old_manifest.no_parent;
+        if args.idempotency_key.is_none() {
+            args.idempotency_key = Some(format!("continue-from:{}", c.old_id));
+        }
+    }
+    args.kind = Some(kind);
+    args.title = Some(title.clone());
     // Admission precedes all idempotency paths, including replay repair and
     // reclaim. Never wait for this gate while holding a per-run lock.
-    let root = crate::home::root_dir()?;
     let _admission = (!args.dry_run)
         .then(|| super::admission::admit(&root))
         .transpose()?;
@@ -296,14 +382,64 @@ pub fn run(mut args: Args<'_>) -> Result<(), CliError> {
     // How-run state is a TOLD fact from the explicit `--interactive` flag, not
     // inferred from `kind` (design.md §2/§6). `--interactive` → interactive; the
     // default falls back to the kind's autonomous seed (`lifecycle_for`), so a
-    // plain `run create` is byte-identical to before this flag existed.
+    // plain `run create` is byte-identical to before this flag existed. A
+    // successor keeps the predecessor's lifecycle unless `--interactive` is
+    // given.
     let lifecycle = if args.interactive {
         Lifecycle::Interactive
+    } else if let Some(c) = continuation.as_ref() {
+        c.old_manifest.lifecycle
     } else {
-        lifecycle_for(args.kind)
+        lifecycle_for(kind)
     };
 
-    let resident_policy = resident_policy(&args)?;
+    let resident_policy = resident_policy(&args, kind)?;
+
+    // A predecessor already linked to its successor returns that same run even
+    // when its caller used a different idempotency key on the repeat.
+    if !args.dry_run {
+        if let Some(c) = continuation.as_ref() {
+            if let Some(successor) = c.old_manifest.successor_run_id.clone() {
+                let logical = crate::home::logical_root()?;
+                let succ_paths = super::resolve_exact_across_stores(&logical, &successor)?;
+                let manifest =
+                    taskfleet_core::RunLock::with_shared_lock(&succ_paths.lock(), || {
+                        taskfleet_core::read_manifest_opt(&succ_paths)
+                    })
+                    .map_err(from_core)?
+                    .ok_or_else(|| {
+                        CliError::system(
+                            "run_not_published",
+                            format!("linked successor run {successor} has no manifest"),
+                        )
+                    })?;
+                let parent_run_id = manifest.parent_run_id.as_ref().map(ToString::to_string);
+                let parent_node_id = manifest.parent_node_id.as_ref().map(ToString::to_string);
+                let predecessor_run_id = manifest
+                    .predecessor_run_id
+                    .as_ref()
+                    .map(ToString::to_string);
+                let successor_id = successor.to_string();
+                return emit(EmitInput {
+                    run_id: &successor_id,
+                    dir: succ_paths.root.display().to_string(),
+                    kind: manifest.kind,
+                    lifecycle: manifest.lifecycle,
+                    parent_run_id: parent_run_id.as_deref(),
+                    parent_node_id: parent_node_id.as_deref(),
+                    predecessor_run_id: predecessor_run_id.as_deref(),
+                    node_id: None,
+                    spawn: None,
+                    supervisor_pid: None,
+                    idempotent_replay: Some(true),
+                    dry_run: None,
+                    selection: manifest.agent_selection.as_ref(),
+                    spec: args.spec,
+                    warnings: args.warnings,
+                });
+            }
+        }
+    }
 
     // Idempotent replay is a read of an already-published resource, not a new
     // resolution. Short-circuit before loading config or probing PATH so config
@@ -355,8 +491,15 @@ pub fn run(mut args: Args<'_>) -> Result<(), CliError> {
                             args.warnings,
                         );
                     }
+                    if let Some(c) = continuation.as_ref() {
+                        repair_successor_link(c, &existing_id)?;
+                    }
                     let parent_run_id = manifest.parent_run_id.as_ref().map(ToString::to_string);
                     let parent_node_id = manifest.parent_node_id.as_ref().map(ToString::to_string);
+                    let predecessor_run_id = manifest
+                        .predecessor_run_id
+                        .as_ref()
+                        .map(ToString::to_string);
                     return emit(EmitInput {
                         run_id: &existing.run_id,
                         dir: dir.display().to_string(),
@@ -364,6 +507,7 @@ pub fn run(mut args: Args<'_>) -> Result<(), CliError> {
                         lifecycle: manifest.lifecycle,
                         parent_run_id: parent_run_id.as_deref(),
                         parent_node_id: parent_node_id.as_deref(),
+                        predecessor_run_id: predecessor_run_id.as_deref(),
                         node_id: None,
                         spawn: None,
                         supervisor_pid: None,
@@ -387,15 +531,21 @@ pub fn run(mut args: Args<'_>) -> Result<(), CliError> {
         Lifecycle::Autonomous
     };
     let resolution = crate::harness::profile::resolve(
-        args.kind,
+        kind,
         explicit_interaction,
         args.profile.as_deref(),
         args.harness.as_deref(),
         args.source_repo.as_deref(),
     )?;
     let structured = !resolution.structured.is_empty();
+    if structured && continuation.is_some() {
+        return Err(CliError::user(
+            "structured_placement_unsupported",
+            "continuation supports terminal workers; choose a terminal profile for the successor",
+        ));
+    }
     if structured
-        && (!args.kind.is_autonomous_single_node_worker()
+        && (!kind.is_autonomous_single_node_worker()
             || args.tmux_session.is_some()
             || args.layout.is_some()
             || args.worker_launch == Some(crate::config::WorkerLaunch::Workmux)
@@ -495,7 +645,12 @@ pub fn run(mut args: Args<'_>) -> Result<(), CliError> {
     // `tests/`. Production callers never set it.
     let skip_materialize =
         args.skip_materialize || std::env::var("TASKFLEET_TEST_SKIP_MATERIALIZE").is_ok();
+    let mut parent_addition = None;
     let prompt_source = if skip_materialize {
+        None
+    } else if continuation.is_some() {
+        parent_addition =
+            resolve_optional_prompt_source(args.task.as_deref(), args.prompt_file.as_deref())?;
         None
     } else {
         Some(resolve_prompt_source(
@@ -511,9 +666,12 @@ pub fn run(mut args: Args<'_>) -> Result<(), CliError> {
         ));
     }
     if (direct || structured)
-        && prompt_source
+        && (prompt_source
             .as_deref()
             .is_some_and(|prompt| prompt.contains('\0'))
+            || parent_addition
+                .as_deref()
+                .is_some_and(|prompt| prompt.contains('\0')))
     {
         return Err(CliError::user(
             "invalid_value",
@@ -601,13 +759,15 @@ pub fn run(mut args: Args<'_>) -> Result<(), CliError> {
     }
 
     if args.dry_run {
+        let dry_predecessor = continuation.as_ref().map(|c| c.old_id.to_string());
         return emit(EmitInput {
             run_id: &run_id,
             dir: child_dir.display().to_string(),
-            kind: args.kind,
+            kind,
             lifecycle,
             parent_run_id: None,
             parent_node_id: None,
+            predecessor_run_id: dry_predecessor.as_deref(),
             // Dry-run writes nothing to disk, so there is no node to report.
             node_id: None,
             spawn: None,
@@ -701,6 +861,13 @@ pub fn run(mut args: Args<'_>) -> Result<(), CliError> {
                             args.warnings,
                         );
                     }
+                    if let Some(c) = continuation.as_ref() {
+                        repair_successor_link(c, &existing_id)?;
+                    }
+                    let predecessor_run_id = manifest
+                        .predecessor_run_id
+                        .as_ref()
+                        .map(ToString::to_string);
                     return emit(EmitInput {
                         run_id: &existing.run_id,
                         dir: dir.display().to_string(),
@@ -708,6 +875,7 @@ pub fn run(mut args: Args<'_>) -> Result<(), CliError> {
                         lifecycle: manifest.lifecycle,
                         parent_run_id: parent_run_id.as_deref(),
                         parent_node_id: parent_node_id.as_deref(),
+                        predecessor_run_id: predecessor_run_id.as_deref(),
                         node_id: None,
                         spawn: None,
                         supervisor_pid: None,
@@ -950,43 +1118,48 @@ pub fn run(mut args: Args<'_>) -> Result<(), CliError> {
     // Add the exact run context and issue-filing boundary to every worker.
     // Harnesses that need translation (currently pi research) receive that note
     // in the same generated preamble.
+    let branch_name = derive_branch_name(kind, &run_id_typed, &title);
     let mut private_prompt = None;
-    let prompt_path = match prompt_source {
-        Some(src) => {
-            let decider = if args.no_parent {
-                crate::harness::prompt::Decider::Nobody
-            } else {
-                crate::harness::prompt::Decider::Parent
-            };
-            let mut preamble = crate::harness::prompt::worker_prompt_preamble(
-                &harness.name,
-                args.kind,
-                &run_id,
-                decider,
-            );
-            if let Some(policy) = resident_policy.as_ref() {
-                preamble = crate::harness::prompt::with_resident_round_note(
-                    &preamble,
-                    &policy.name,
-                    &run_id,
-                );
+    let prompt_path = if skip_materialize {
+        None
+    } else {
+        let src = match continuation.as_ref() {
+            Some(c) => {
+                compose_successor_brief(c, &run_id, &branch_name, parent_addition.as_deref())
             }
-            if structured {
-                let prompt = format!("{preamble}\n\n{src}");
-                #[cfg(target_os = "linux")]
-                if prompt.len() > taskfleet_core::structured::delivery::MAX_BODY {
-                    return Err(CliError::user(
-                        "structured_input_too_large",
-                        "worker brief and generated preamble exceed the structured input limit",
-                    ));
-                }
-                private_prompt = Some(prompt);
-                None
-            } else {
-                Some(write_worker_prompt(&staging_dir, &src, &preamble)?)
-            }
+            None => prompt_source.expect("non-skip path resolves prompt source"),
+        };
+        if (direct || structured) && src.contains('\0') {
+            return Err(CliError::user(
+                "invalid_value",
+                "direct launch prompt cannot contain NUL",
+            ));
         }
-        None => None,
+        let decider = if args.no_parent {
+            crate::harness::prompt::Decider::Nobody
+        } else {
+            crate::harness::prompt::Decider::Parent
+        };
+        let mut preamble =
+            crate::harness::prompt::worker_prompt_preamble(&harness.name, kind, &run_id, decider);
+        if let Some(policy) = resident_policy.as_ref() {
+            preamble =
+                crate::harness::prompt::with_resident_round_note(&preamble, &policy.name, &run_id);
+        }
+        if structured {
+            let prompt = format!("{preamble}\n\n{src}");
+            #[cfg(target_os = "linux")]
+            if prompt.len() > taskfleet_core::structured::delivery::MAX_BODY {
+                return Err(CliError::user(
+                    "structured_input_too_large",
+                    "worker brief and generated preamble exceed the structured input limit",
+                ));
+            }
+            private_prompt = Some(prompt);
+            None
+        } else {
+            Some(write_worker_prompt(&staging_dir, &src, &preamble)?)
+        }
     };
 
     // Write run.created BEFORE shelling out so a native materializer crash leaves
@@ -995,7 +1168,7 @@ pub fn run(mut args: Args<'_>) -> Result<(), CliError> {
     // failure (see the spawn-failure arms below) — nothing references it yet
     // because `child.spawned` is emitted only after success.
     let mut data = serde_json::Map::new();
-    data.insert("kind".into(), Value::String(kind_kebab(args.kind).into()));
+    data.insert("kind".into(), Value::String(kind_kebab(kind).into()));
     data.insert(
         "lifecycle".into(),
         Value::String(lifecycle_kebab(lifecycle).into()),
@@ -1101,6 +1274,12 @@ pub fn run(mut args: Args<'_>) -> Result<(), CliError> {
     if args.no_parent {
         data.insert("no_parent".into(), Value::Bool(true));
     }
+    if let Some(c) = continuation.as_ref() {
+        data.insert(
+            "predecessor_run_id".into(),
+            Value::String(c.old_id.to_string()),
+        );
+    }
     if is_child {
         data.insert(
             "parent_run_id".into(),
@@ -1137,7 +1316,7 @@ pub fn run(mut args: Args<'_>) -> Result<(), CliError> {
         let child_data = json!({
             "child_run_id": run_id,
             "child_node_id": "n-0001",
-            "child_kind": kind_kebab(args.kind),
+            "child_kind": kind_kebab(kind),
             "child_title": title,
         });
         // The key is child-identity-specific, not the caller's create key. A
@@ -1163,6 +1342,9 @@ pub fn run(mut args: Args<'_>) -> Result<(), CliError> {
         if let Some(g) = reservation.as_mut() {
             g.disarm();
         }
+        if let Some(c) = continuation.as_ref() {
+            append_successor_link_if_missing(&c.old_paths, &run_id_typed)?;
+        }
         // Deterministic integration-test seam for the cross-log crash window.
         // It is reachable only through the test-only skeleton path, never for a
         // production materialization.
@@ -1182,13 +1364,15 @@ pub fn run(mut args: Args<'_>) -> Result<(), CliError> {
         // A `--skip-materialize` / `TASKFLEET_TEST_SKIP_MATERIALIZE` run is a pure
         // skeleton with NO supervisor (the only kind that needed a supervisor on
         // this path was the removed `orchestrate` driver).
+        let predecessor = continuation.as_ref().map(|c| c.old_id.to_string());
         return emit(EmitInput {
             run_id: &run_id,
             dir: child_dir.display().to_string(),
-            kind: args.kind,
+            kind,
             lifecycle,
             parent_run_id: parent_run_id.as_deref(),
             parent_node_id: parent_node_id.as_deref(),
+            predecessor_run_id: predecessor.as_deref(),
             node_id: None,
             spawn: None,
             supervisor_pid: None,
@@ -1217,7 +1401,7 @@ pub fn run(mut args: Args<'_>) -> Result<(), CliError> {
                         "structured Pi requires a canonical source repo",
                     )
                 })?;
-            let branch = derive_branch_name(args.kind, &run_id_typed, &title);
+            let branch = branch_name.clone();
             let candidate = resolution
                 .structured
                 .into_iter()
@@ -1284,9 +1468,8 @@ pub fn run(mut args: Args<'_>) -> Result<(), CliError> {
     // top-level and child runs alike, so neither can strand a visible 0-node
     // `pending` run. The cleanup is helper-wrapped so both failure arms (the
     // native materializer non-zero exit and the PID-liveness re-check) share it.
-    let branch_name = derive_branch_name(args.kind, &run_id_typed, &title);
     let spawn_req = spawn::SpawnRequest {
-        kind: kind_kebab(args.kind),
+        kind: kind_kebab(kind),
         branch: &branch_name,
         prompt_file: &prompt_path,
         layout: args.layout.as_deref(),
@@ -1298,6 +1481,9 @@ pub fn run(mut args: Args<'_>) -> Result<(), CliError> {
         // orchestrate integration branch) rather than workmux's default base.
         // `None` for runs without --source-branch keeps the prior behaviour.
         source_branch: args.source_branch.as_deref(),
+        // A successor forks from the predecessor's last commit while keeping
+        // the predecessor's source branch as the recorded merge target.
+        base_ref: continuation.as_ref().map(|c| c.base_commit.as_str()),
         // Pin the exact repository recorded in run.created so hard-kill
         // reconciliation and retries act on the same checkout.
         cwd: materialization_repo.as_deref().map(Path::new),
@@ -1416,7 +1602,7 @@ pub fn run(mut args: Args<'_>) -> Result<(), CliError> {
     // nodes/n-0001.json and fills a previously-unknown manifest source branch
     // in the same locked append/apply transaction.
     let mut node_data = json!({
-        "kind": kind_kebab(args.kind),
+        "kind": kind_kebab(kind),
         "branch": outcome.branch,
         "source_branch": materialized_source_branch,
         "base_sha": base_sha,
@@ -1494,6 +1680,9 @@ pub fn run(mut args: Args<'_>) -> Result<(), CliError> {
     // Emit-after-publication: only now that native materializer returned a live, verified
     // child does the parent learn about it. This preserves transactional parent
     // bookkeeping: a failed spawn emits no parent event and no public child.
+    if let Some(c) = continuation.as_ref() {
+        append_successor_link_if_missing(&c.old_paths, &run_id_typed)?;
+    }
     emit_child_spawned()?;
 
     // For top-level runs, spawn the supervisor and wait for its PID
@@ -1513,13 +1702,15 @@ pub fn run(mut args: Args<'_>) -> Result<(), CliError> {
     };
     let _ = spawn_result.agent_pid; // recorded on the node via reducer; unused in payload
 
+    let predecessor = continuation.as_ref().map(|c| c.old_id.to_string());
     emit(EmitInput {
         run_id: &run_id,
         dir: child_dir.display().to_string(),
-        kind: args.kind,
+        kind,
         lifecycle,
         parent_run_id: parent_run_id.as_deref(),
         parent_node_id: parent_node_id.as_deref(),
+        predecessor_run_id: predecessor.as_deref(),
         node_id: Some("n-0001"),
         spawn: Some(&spawn_result),
         supervisor_pid,
@@ -2044,6 +2235,527 @@ fn resolve_parent_session(
     }
 }
 
+struct Continuation {
+    old_id: RunId,
+    old_paths: RunPaths,
+    old_manifest: Manifest,
+    source_repo: String,
+    source_branch: String,
+    base_commit: String,
+    predecessor_status: &'static str,
+    original_brief: String,
+    handoff_message: Option<String>,
+    branch_summary: String,
+    leftover_summary: String,
+    session_summary: String,
+}
+
+fn resolve_predecessor_paths(root: &Path, arg: &str) -> Result<RunPaths, CliError> {
+    if let Some(stores) = crate::store::active() {
+        let (owner, id) = stores.selector(arg, false)?;
+        run_paths_exact(stores.root(owner), &id)
+    } else {
+        super::run_paths_from_cli_arg(root, arg)
+    }
+}
+
+fn resolve_continuation(root: &Path, arg: &str) -> Result<Continuation, CliError> {
+    let old_paths = resolve_predecessor_paths(root, arg)?;
+    let node_id = NodeId::parse_str("n-0001").expect("constant node id");
+    let (old_manifest, old_node) =
+        taskfleet_core::RunLock::with_shared_lock(&old_paths.lock(), || {
+            let manifest = taskfleet_core::read_manifest_opt(&old_paths)?;
+            let node = taskfleet_core::read_node_opt(&old_paths, &node_id)?;
+            Ok((manifest, node))
+        })
+        .map_err(from_core)?;
+    let old_manifest = old_manifest.ok_or_else(|| {
+        CliError::user(
+            "run_not_found",
+            format!("no run with id {}", old_paths.run_id),
+        )
+        .with_invalid_value(old_paths.run_id.to_string())
+    })?;
+    let old_node = old_node.ok_or_else(|| {
+        CliError::user(
+            "predecessor_not_worker",
+            format!(
+                "run {} has no n-0001 worker node to continue",
+                old_paths.run_id
+            ),
+        )
+        .with_invalid_value(old_paths.run_id.to_string())
+    })?;
+    if old_manifest.agent_owner != AgentOwner::Taskfleet {
+        return Err(CliError::user(
+            "predecessor_caller_owned",
+            format!(
+                "run {} is caller-owned; only a Taskfleet worker run can be continued",
+                old_paths.run_id
+            ),
+        ));
+    }
+    if !old_manifest.kind.is_autonomous_single_node_worker() {
+        return Err(CliError::user(
+            "predecessor_not_worker",
+            format!(
+                "run {} is a {} run, not a single-worker run that can have a successor",
+                old_paths.run_id,
+                kind_kebab(old_manifest.kind)
+            ),
+        ));
+    }
+    if !old_manifest.transport.is_terminal() {
+        return Err(CliError::user(
+            "predecessor_structured_unsupported",
+            format!(
+                "run {} uses structured transport; continuation supports terminal workers",
+                old_paths.run_id
+            ),
+        ));
+    }
+    match classify_worker(&old_node) {
+        WorkerState::Live { pid } => {
+            return Err(CliError::user(
+                "predecessor_alive",
+                format!(
+                    "the old worker of run {} is still alive (pid {pid}); end it before creating a successor",
+                    old_paths.run_id
+                ),
+            ))
+        }
+        WorkerState::Unverifiable { pid } => {
+            return Err(CliError::system(
+                "predecessor_unverifiable",
+                format!(
+                    "the old worker of run {} may still be alive (pid {pid}); its identity cannot be verified, so no successor was created",
+                    old_paths.run_id
+                ),
+            ))
+        }
+        WorkerState::Exited | WorkerState::NoPid | WorkerState::Gone => {}
+    }
+    let source_repo = old_manifest.source_repo.clone().ok_or_else(|| {
+        CliError::user(
+            "predecessor_source_missing",
+            format!("run {} has no recorded source repository", old_paths.run_id),
+        )
+    })?;
+    let source_branch = old_manifest.source_branch.clone().ok_or_else(|| {
+        CliError::user(
+            "predecessor_source_missing",
+            format!("run {} has no recorded source branch", old_paths.run_id),
+        )
+    })?;
+    let git = crate::git::repo::Git::with_bin(crate::supervise::cleanup::git_bin());
+    let old_branch = old_node.branch.clone().filter(|branch| !branch.is_empty());
+    let old_worktree = old_node
+        .worktree_path
+        .clone()
+        .filter(|path| !path.is_empty());
+    let branch_tip = old_branch
+        .as_deref()
+        .and_then(|branch| git.ref_oid(&source_repo, branch));
+    let base_commit = branch_tip
+        .clone()
+        .or_else(|| {
+            old_worktree
+                .as_deref()
+                .filter(|path| Path::new(path).is_dir())
+                .and_then(|path| git.head_oid(path))
+        })
+        .or_else(|| old_node.base_sha.clone())
+        .or_else(|| git.ref_oid(&source_repo, &source_branch))
+        .ok_or_else(|| {
+            CliError::user(
+                "predecessor_commit_missing",
+                format!(
+                    "run {} has no reachable last commit (branch, worktree and base are unavailable)",
+                    old_paths.run_id
+                ),
+            )
+        })?;
+    if git_commit_exists(&source_repo, &base_commit).is_none() {
+        return Err(CliError::user(
+            "predecessor_commit_missing",
+            format!(
+                "the predecessor commit {base_commit} of run {} is not readable in {source_repo}",
+                old_paths.run_id
+            ),
+        ));
+    }
+    let predecessor_status =
+        super::effective_status_kebab(old_manifest.status, old_node.last_report.as_ref());
+    let original_brief = predecessor_brief(&old_paths, &old_node)?;
+    let handoff_message = old_node
+        .last_report
+        .as_ref()
+        .and_then(taskfleet_core::report_handoff_message)
+        .map(str::to_string);
+    let branch_summary = describe_predecessor_branch(
+        &source_repo,
+        old_branch.as_deref(),
+        branch_tip.as_deref(),
+        &base_commit,
+        old_node.base_sha.as_deref(),
+    );
+    let leftover_summary = describe_predecessor_worktree(old_worktree.as_deref());
+    let session_summary = describe_predecessor_session(&old_paths, &old_manifest, &old_node);
+    Ok(Continuation {
+        old_id: old_paths.run_id.clone(),
+        old_paths,
+        old_manifest,
+        source_repo,
+        source_branch,
+        base_commit,
+        predecessor_status,
+        original_brief,
+        handoff_message,
+        branch_summary,
+        leftover_summary,
+        session_summary,
+    })
+}
+
+fn predecessor_brief(old_paths: &RunPaths, old_node: &Node) -> Result<String, CliError> {
+    if let Ok(brief) = std::fs::read_to_string(old_paths.root.join("brief.md")) {
+        if !brief.trim().is_empty() {
+            return Ok(brief);
+        }
+    }
+    if let Some(task) = old_node
+        .task
+        .as_deref()
+        .filter(|task| !task.trim().is_empty())
+    {
+        return Ok(task.to_string());
+    }
+    if let Ok(prompt) = std::fs::read_to_string(old_paths.root.join("prompt.md")) {
+        let brief = prompt
+            .split_once("\n---\n")
+            .map_or(prompt.as_str(), |(_, rest)| rest)
+            .trim_start_matches('\n');
+        if !brief.trim().is_empty() {
+            return Ok(brief.to_string());
+        }
+    }
+    Err(CliError::user(
+        "predecessor_brief_missing",
+        format!(
+            "run {} has no readable original brief (brief.md, task or prompt.md)",
+            old_paths.run_id
+        ),
+    ))
+}
+
+fn git_command(dir: &str, args: &[&str]) -> Option<std::process::Output> {
+    Command::new(crate::supervise::cleanup::git_bin())
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()
+}
+
+fn git_commit_exists(repo: &str, commit: &str) -> Option<String> {
+    let out = Command::new(crate::supervise::cleanup::git_bin())
+        .arg("-C")
+        .arg(repo)
+        .args([
+            "rev-parse",
+            "--verify",
+            "--end-of-options",
+            &format!("{commit}^{{commit}}"),
+        ])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let oid = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    (!oid.is_empty()).then_some(oid)
+}
+
+fn describe_predecessor_branch(
+    repo: &str,
+    branch: Option<&str>,
+    branch_tip: Option<&str>,
+    base_commit: &str,
+    recorded_base: Option<&str>,
+) -> String {
+    let mut out = String::new();
+    match branch {
+        Some(branch) => {
+            let _ = write!(out, "- Old branch: `{branch}`");
+        }
+        None => out.push_str("- Old branch: not recorded"),
+    }
+    if let Some(tip) = branch_tip {
+        let _ = write!(out, " at commit `{tip}`");
+    } else {
+        out.push_str(
+            " (the branch ref is no longer present; the successor starts from the recorded commit)",
+        );
+    }
+    out.push('\n');
+    let _ = writeln!(out, "- Successor fork commit: `{base_commit}`");
+    let log_range = format!("{base_commit}..{}", branch_tip.unwrap_or(base_commit));
+    let log = if branch_tip.is_some_and(|tip| tip != base_commit) {
+        match git_command(
+            repo,
+            &[
+                "log",
+                "--reverse",
+                "--format=%h %s",
+                &log_range,
+                "--",
+            ],
+        ) {
+            Some(out) if out.status.success() => {
+                let text = String::from_utf8_lossy(&out.stdout).trim_end().to_string();
+                if text.is_empty() {
+                    "- Commits made by the old worker: none recorded on the old branch.\n".to_string()
+                } else {
+                    format!("- Commits made by the old worker (oldest first):\n```\n{text}\n```\n")
+                }
+            }
+            _ => "- Commits made by the old worker: git could not list them; inspect the branch directly.\n".to_string(),
+        }
+    } else {
+        "- Commits made by the old worker: none ahead of the fork commit.\n".to_string()
+    };
+    out.push_str(&log);
+    if let Some(recorded) = recorded_base {
+        if recorded != base_commit {
+            let _ = writeln!(
+                out,
+                "- Old run recorded fork base `{recorded}`; the old branch tip was used as the fork commit."
+            );
+        }
+    }
+    out
+}
+
+fn describe_predecessor_worktree(worktree: Option<&str>) -> String {
+    let Some(path) = worktree else {
+        return "- Old worktree: not recorded; uncommitted leftovers cannot be inspected.\n".into();
+    };
+    if !Path::new(path).is_dir() {
+        return format!(
+            "- Old worktree `{path}` is gone; no uncommitted leftovers can be read from it.\n"
+        );
+    }
+    let Some(out) = git_command(path, &["status", "--porcelain", "--untracked-files=all"]) else {
+        return format!(
+            "- Old worktree `{path}` was kept, but `git status` could not inspect its uncommitted leftovers. Inspect it yourself with `git -C '{path}' status --short`.\n"
+        );
+    };
+    if !out.status.success() {
+        return format!(
+            "- Old worktree `{path}` was kept, but `git status` could not inspect its uncommitted leftovers. Inspect it yourself with `git -C '{path}' status --short`.\n"
+        );
+    }
+    let status = String::from_utf8_lossy(&out.stdout);
+    if status.trim().is_empty() {
+        format!("- Old worktree `{path}` was kept and is clean; it has no uncommitted leftovers.\n")
+    } else {
+        format!(
+            "- Old worktree `{path}` was kept and still has these uncommitted leftovers. Nothing was copied into your worktree; read them there if they matter:\n```\n{}\n```\n",
+            status.trim_end()
+        )
+    }
+}
+
+fn shell_quote(raw: &str) -> String {
+    format!("'{}'", raw.replace('\'', "'\\''"))
+}
+
+fn describe_predecessor_session(
+    old_paths: &RunPaths,
+    old_manifest: &Manifest,
+    old_node: &Node,
+) -> String {
+    let harness = old_node
+        .evidence
+        .as_ref()
+        .map(|_| "pi".to_string())
+        .or_else(|| {
+            old_manifest
+                .agent_selection
+                .as_ref()
+                .map(|selection| selection.selected.harness.clone())
+        })
+        .or_else(|| old_manifest.harness.clone());
+    if let Some(evidence) = old_node.evidence.as_ref() {
+        if let Some(relative) = evidence.transcript_path.as_deref() {
+            let path = old_paths.root.join(relative);
+            if path.is_file() {
+                return session_available("Pi archived transcript", &path);
+            }
+            return format!(
+                "Session file: unknown (recorded Pi transcript `{}` does not exist)\n",
+                path.display()
+            );
+        }
+        return "Session file: unknown (Pi evidence has no archived transcript path)\n".into();
+    }
+    match harness.as_deref() {
+        Some("pi") => "Session file: unknown (no Pi session evidence was recorded)\n".into(),
+        Some("claude") => match old_node.claude_session_id.as_deref() {
+            Some(session_id) => {
+                let found = find_claude_session_file(session_id);
+                match found.as_slice() {
+                    [path] => session_available("Claude conversation", path),
+                    [] => format!(
+                        "Session file: unknown (no Claude session file named `{session_id}.jsonl` was found under the Claude projects directory)\n"
+                    ),
+                    _ => format!(
+                        "Session file: unknown (more than one Claude session file named `{session_id}.jsonl` was found)\n"
+                    ),
+                }
+            }
+            None => "Session file: unknown (no Claude session id was recorded)\n".into(),
+        },
+        Some(other) => format!(
+            "Session file: unknown (harness `{other}` has no known session-file location)\n"
+        ),
+        None => "Session file: unknown (the harness was not recorded)\n".into(),
+    }
+}
+
+fn find_claude_session_file(session_id: &str) -> Vec<std::path::PathBuf> {
+    let config = std::env::var_os("CLAUDE_CONFIG_DIR")
+        .filter(|value| !value.is_empty())
+        .map(std::path::PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .filter(|value| !value.is_empty())
+                .map(|home| std::path::PathBuf::from(home).join(".claude"))
+        });
+    let Some(config) = config else {
+        return Vec::new();
+    };
+    let projects = config.join("projects");
+    let filename = format!("{session_id}.jsonl");
+    let mut found = Vec::new();
+    let direct = projects.join(&filename);
+    if direct.is_file() {
+        found.push(direct);
+    }
+    if let Ok(entries) = std::fs::read_dir(&projects) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                let candidate = path.join(&filename);
+                if candidate.is_file() && !found.contains(&candidate) {
+                    found.push(candidate);
+                }
+            }
+        }
+    }
+    found.sort();
+    found
+}
+
+fn session_available(label: &str, path: &Path) -> String {
+    let quoted = shell_quote(&path.display().to_string());
+    format!(
+        "Session file: `{}` ({label}; checked and exists)\nThis file holds the old conversation, not the Taskfleet event log. Never read it whole: its lines can be tens of thousands of characters long. Cut every line, for example:\n  tail -n 50 -- {quoted} | cut -c1-300\n  grep -n -i -- '<word>' {quoted} | cut -c1-300\n",
+        path.display()
+    )
+}
+
+fn compose_successor_brief(
+    c: &Continuation,
+    new_run_id: &str,
+    new_branch: &str,
+    parent_text: Option<&str>,
+) -> String {
+    let mut out = String::new();
+    let _ = write!(out, "# Successor of run {}\n\n", c.old_id);
+    let _ = write!(
+        out,
+        "You are continuing the work of run `{}` as run `{}`. The facts win over the handoff message: the branch and its commits, the repository state, the tests you run, and your own run id `{}` are authoritative. The old worker's message below is help, not proof; verify its claims before relying on them.\n\n",
+        c.old_id, new_run_id, new_run_id
+    );
+    out.push_str("## Original brief (as it was given to the old worker)\n\n");
+    out.push_str(c.original_brief.trim_end());
+    out.push_str("\n\n## Old worker's handoff message\n\n");
+    match c.handoff_message.as_deref() {
+        Some(message) => out.push_str(message.trim_end()),
+        None => out.push_str(
+            "No handoff message was recorded; the old worker ended without one. Work out the state from the branch, the old worktree, and the end of the old session.",
+        ),
+    }
+    out.push_str("\n\n## Where the work stands\n\n");
+    let _ = write!(
+        out,
+        "- Predecessor run: `{}` (recorded status: {})\n- Source repository: `{}`\n- Merge target (source branch): `{}`\n- Your branch: `{}` (started from the predecessor's last commit; merge into `{}`)\n",
+        c.old_id,
+        c.predecessor_status,
+        c.source_repo,
+        c.source_branch,
+        new_branch,
+        c.source_branch
+    );
+    out.push_str(&c.branch_summary);
+    out.push_str(&c.leftover_summary);
+    out.push_str("\n## Old worker's session\n\n");
+    out.push_str(&c.session_summary);
+    if let Some(parent_text) = parent_text {
+        out.push_str("\n## Additional note from the parent\n\n");
+        out.push_str(parent_text.trim_end());
+        out.push('\n');
+    }
+    out
+}
+
+fn append_successor_link_if_missing(
+    predecessor: &RunPaths,
+    successor_id: &RunId,
+) -> Result<(), CliError> {
+    let key = format!("successor-linked:{successor_id}");
+    taskfleet_core::RunLock::with_lock(predecessor, |lock| {
+        let events = taskfleet_core::read_all_events(&predecessor.events())?;
+        let already = events.iter().any(|event| {
+            event.kind == "run.successor_linked"
+                && event.data.get("successor_run_id").and_then(Value::as_str)
+                    == Some(successor_id.as_str())
+        });
+        if already {
+            return Ok(());
+        }
+        taskfleet_core::append_and_apply_unlocked(
+            lock,
+            predecessor,
+            "run.successor_linked",
+            None,
+            Some(&key),
+            json!({"successor_run_id": successor_id.as_str()}),
+        )?;
+        Ok(())
+    })
+    .map_err(from_core)
+}
+
+fn repair_successor_link(c: &Continuation, successor_id: &RunId) -> Result<(), CliError> {
+    append_successor_link_if_missing(&c.old_paths, successor_id)
+}
+
+fn resolve_optional_prompt_source(
+    task: Option<&str>,
+    prompt_file: Option<&str>,
+) -> Result<Option<String>, CliError> {
+    match (task, prompt_file) {
+        (None, None) => Ok(None),
+        (task, prompt_file) => resolve_prompt_source(task, prompt_file).map(Some),
+    }
+}
+
 fn resolve_prompt_source(
     task: Option<&str>,
     prompt_file: Option<&str>,
@@ -2089,6 +2801,7 @@ fn write_worker_prompt(
     brief: &str,
     preamble: &str,
 ) -> Result<PathBuf, CliError> {
+    spawn::write_run_file(run_dir, "brief.md", brief)?;
     spawn::write_prompt_file(run_dir, &format!("{preamble}\n\n{brief}"))
 }
 
@@ -2151,6 +2864,7 @@ struct EmitInput<'a> {
     lifecycle: Lifecycle,
     parent_run_id: Option<&'a str>,
     parent_node_id: Option<&'a str>,
+    predecessor_run_id: Option<&'a str>,
     /// The id of this run's own primary node, surfaced as the envelope's
     /// `node_id` so callers can discover it without guessing. `Some("n-0001")`
     /// once the node exists on disk (materialized worker, or the synthetic
@@ -2167,7 +2881,7 @@ struct EmitInput<'a> {
 
 /// Validate `--resident --name [--idle-expiry]` (ADR 0003). A resident is an
 /// autonomous, top-level, single-node, Taskfleet-owned worker.
-fn resident_policy(args: &Args<'_>) -> Result<Option<ResidentPolicy>, CliError> {
+fn resident_policy(args: &Args<'_>, kind: Kind) -> Result<Option<ResidentPolicy>, CliError> {
     if !args.resident {
         if args.name.is_some() || args.idle_expiry.is_some() {
             return Err(CliError::user(
@@ -2190,12 +2904,12 @@ fn resident_policy(args: &Args<'_>) -> Result<Option<ResidentPolicy>, CliError> 
             "--resident cannot be combined with --interactive: a resident worker is autonomous and works in told rounds",
         ));
     }
-    if !args.kind.is_autonomous_single_node_worker() {
+    if !kind.is_autonomous_single_node_worker() {
         return Err(CliError::user(
             "invalid_arguments",
             format!(
                 "--resident requires a single-worker kind (spinoff, research, technical-decision), not {}",
-                kind_kebab(args.kind)
+                kind_kebab(kind)
             ),
         ));
     }
@@ -2244,6 +2958,7 @@ fn emit(i: EmitInput<'_>) -> Result<(), CliError> {
         lifecycle: i.lifecycle.into(),
         parent_run_id: i.parent_run_id,
         parent_node_id: i.parent_node_id,
+        predecessor_run_id: i.predecessor_run_id,
         node_id: i.node_id,
         tmux_window: i.spawn.map(|s| s.tmux_window.as_str()),
         worktree_path: i.spawn.map(|s| s.worktree_path.as_str()),
@@ -2271,6 +2986,9 @@ fn emit(i: EmitInput<'_>) -> Result<(), CliError> {
             }
             println!("dir:    {}", payload.dir);
             println!("kind:   {}", kind_kebab(i.kind));
+            if let Some(predecessor) = payload.predecessor_run_id {
+                println!("predecessor: {predecessor}");
+            }
             match &payload.selection {
                 SelectionView::Recorded(selection) => {
                     println!(

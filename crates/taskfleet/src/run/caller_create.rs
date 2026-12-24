@@ -132,7 +132,10 @@ fn verify(repo: &Path, source: &str, plan: &CallerPlan) -> Result<(), CliError> 
 }
 
 pub(super) fn run(args: &Args<'_>) -> Result<(), CliError> {
-    if args.kind != Kind::Spinoff
+    let kind = args
+        .kind
+        .ok_or_else(|| CliError::user("missing_required_flag", "missing required --kind"))?;
+    if kind != Kind::Spinoff
         || args.source_repo.is_none()
         || args.source_branch.is_none()
         || args.task.is_none()
@@ -156,7 +159,11 @@ pub(super) fn run(args: &Args<'_>) -> Result<(), CliError> {
     {
         return Err(CliError::user("invalid_arguments", "caller-owned spinoff requires --source-repo, --source-branch, --title, --task, --idempotency-key; worker/profile/tmux/parent/dry-run flags are unsupported"));
     }
-    let title = super::require_nonempty(&args.title, "title")?;
+    let raw_title = args
+        .title
+        .as_deref()
+        .ok_or_else(|| CliError::user("missing_required_flag", "missing required --title"))?;
+    let title = super::require_nonempty(raw_title, "title")?;
     let task = super::require_nonempty(args.task.as_deref().unwrap(), "task")?;
     let key = super::require_nonempty(args.idempotency_key.as_deref().unwrap(), "idempotency-key")?;
     let raw = Path::new(args.source_repo.as_deref().unwrap());

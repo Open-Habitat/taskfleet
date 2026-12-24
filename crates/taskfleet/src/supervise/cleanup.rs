@@ -242,6 +242,9 @@ fn report_via(n: &Node) -> Option<&str> {
 fn preserve_reason(outcome: Option<crate::supervise::outcome::TerminalOutcome>) -> &'static str {
     match outcome {
         Some(crate::supervise::outcome::TerminalOutcome::Failed) => "failed (branch preserved)",
+        Some(crate::supervise::outcome::TerminalOutcome::HandedOver) => {
+            "handed over (branch preserved)"
+        }
         _ => "blocked report",
     }
 }
@@ -833,6 +836,20 @@ fn cleanup_node_after_evidence(paths: &RunPaths, n: &Node, tmux: &str, git: &str
         crate::supervise::outcome::Teardown::SourceRelative,
         crate::supervise::outcome::TerminalOutcome::teardown,
     );
+
+    // A completed handover always keeps its branch and worktree for the
+    // successor and its uncommitted leftovers, even when the handoff branch is
+    // already contained and would otherwise qualify for automatic disposal.
+    if outcome == Some(crate::supervise::outcome::TerminalOutcome::HandedOver) {
+        record_branch_preserved(
+            paths,
+            n,
+            n.branch.as_deref(),
+            worktree_path,
+            "handed over (branch preserved)",
+        );
+        return;
+    }
 
     // A terminal native checkout may have nothing unique left even when the
     // outcome is not a merge. Failed proof must not fall through to a weaker

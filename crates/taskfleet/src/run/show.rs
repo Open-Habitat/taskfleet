@@ -366,7 +366,9 @@ pub fn run(run_id: &str, spec: &OutputSpec, warnings: &[String]) -> Result<(), C
     // Git-verified `landed` (issue `landing-signal-reliable-after-rebase`),
     // computed outside the shared lock: the rebase-robust signal a caller should
     // trust instead of hand-rolling `git merge-base --is-ancestor`.
-    let signal = crate::run::landed::landing_signal(
+    let signal = crate::run::landed::landing_signal_for_run(
+        &root,
+        &manifest,
         &crate::run::landed::LandingInputs {
             source_repo: landing.source_repo.as_deref(),
             source_branch: landing.source_branch.as_deref(),
@@ -377,6 +379,8 @@ pub fn run(run_id: &str, spec: &OutputSpec, warnings: &[String]) -> Result<(), C
         },
         &crate::supervise::cleanup::git_bin(),
     );
+    let effective_status =
+        crate::run::effective_status_kebab(manifest.status, landing.report.as_ref());
     // Suspected false-failed (issue `raw-git-selfmerge-false-failed`): a `failed`
     // run whose worker content git CONFIRMS is in source, with no `run merge` on
     // record — the raw-git self-merge-then-death tradeoff. Computed off the same
@@ -398,6 +402,7 @@ pub fn run(run_id: &str, spec: &OutputSpec, warnings: &[String]) -> Result<(), C
     // both verbs (issue `run-show-json-null-fields`). `manifest` keeps the full
     // nested detail alongside it.
     let mut summary = crate::run::dto::RunSummary::from(&manifest)
+        .with_status(effective_status)
         .with_run_root(&paths)
         .with_node_transcripts(transcripts)
         .with_worktree_path(landing.worktree_path.clone())
@@ -423,7 +428,7 @@ pub fn run(run_id: &str, spec: &OutputSpec, warnings: &[String]) -> Result<(), C
     let payload = ShowPayload {
         attach,
         summary,
-        manifest: ManifestView::from(&manifest),
+        manifest: ManifestView::from(&manifest).with_status(effective_status),
         pi_trust: nodes
             .iter()
             .find(|node| node.node_id.as_str() == DEFAULT_NODE_ID)
@@ -507,6 +512,12 @@ pub fn run(run_id: &str, spec: &OutputSpec, warnings: &[String]) -> Result<(), C
                 output::escape_one_line(payload.manifest.title)
             );
             println!("status:        {}", payload.manifest.status);
+            if let Some(predecessor) = payload.manifest.predecessor_run_id {
+                println!("predecessor:   {predecessor}");
+            }
+            if let Some(successor) = payload.manifest.successor_run_id {
+                println!("successor:     {successor}");
+            }
             if let Some(reason) = &payload.summary.cancel_reason {
                 println!("cancel-reason: {}", output::escape_one_line(reason));
             }

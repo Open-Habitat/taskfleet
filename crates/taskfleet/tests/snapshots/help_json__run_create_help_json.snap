@@ -79,6 +79,35 @@ expression: value
         }
       },
       {
+        "name": "continue_from",
+        "long": "continue-from",
+        "long_aliases": [],
+        "short_aliases": [],
+        "help": "Create this run as the successor of a worker run: start a new worktree branch from the predecessor's last commit, merge into the predecessor's source branch, and compose the brief from the original brief, the predecessor's handoff message, its branch and uncommitted leftovers, and its session file. Refuses while the predecessor's worker is alive; repeating returns the same successor. Use --task or --prompt-file to add the parent's own text, and --profile to choose another profile",
+        "value_names": [
+          "RUN_ID"
+        ],
+        "takes_value": true,
+        "multiple": false,
+        "required": false,
+        "is_global": false,
+        "hidden": false,
+        "deprecated": false,
+        "defaults": [],
+        "accepted_values": [],
+        "accepts_file_paths": false,
+        "conflicts_with": [],
+        "requires": [],
+        "required_unless_present": [],
+        "arity": {
+          "min": 1,
+          "max": 1,
+          "repeated": false,
+          "multi_value": false,
+          "require_equals": false
+        }
+      },
+      {
         "name": "dry_run",
         "long": "dry-run",
         "long_aliases": [],
@@ -379,7 +408,7 @@ expression: value
         ],
         "takes_value": true,
         "multiple": false,
-        "required": true,
+        "required": false,
         "is_global": false,
         "hidden": false,
         "deprecated": false,
@@ -394,7 +423,9 @@ expression: value
         "accepts_file_paths": false,
         "conflicts_with": [],
         "requires": [],
-        "required_unless_present": [],
+        "required_unless_present": [
+          "continue_from"
+        ],
         "arity": {
           "min": 1,
           "max": 1,
@@ -953,7 +984,7 @@ expression: value
         ],
         "takes_value": true,
         "multiple": false,
-        "required": true,
+        "required": false,
         "is_global": false,
         "hidden": false,
         "deprecated": false,
@@ -962,7 +993,9 @@ expression: value
         "accepts_file_paths": false,
         "conflicts_with": [],
         "requires": [],
-        "required_unless_present": [],
+        "required_unless_present": [
+          "continue_from"
+        ],
         "arity": {
           "min": 1,
           "max": 1,

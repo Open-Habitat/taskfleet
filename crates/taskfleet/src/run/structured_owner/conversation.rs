@@ -320,7 +320,11 @@ pub(crate) fn create(args: &crate::run::create::Args<'_>) -> Result<(), CliError
                 "conversation create requires a nonblank --idempotency-key of at most 256 bytes",
             )
         })?;
-    let title = crate::run::require_nonempty(&args.title, "title")?;
+    let raw_title = args
+        .title
+        .as_deref()
+        .ok_or_else(|| CliError::user("missing_required_flag", "missing required --title"))?;
+    let title = crate::run::require_nonempty(raw_title, "title")?;
     let expected = args
         .expected_launch
         .as_deref()

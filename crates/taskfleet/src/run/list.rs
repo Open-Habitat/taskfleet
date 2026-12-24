@@ -256,6 +256,10 @@ pub fn run(args: Args<'_>) -> Result<(), CliError> {
                 .as_ref()
                 .map_or_default(|n| crate::run::ask::views(m.run_id.as_str(), n, now));
             let worktree_path = default_node.as_ref().and_then(|n| n.worktree_path.clone());
+            let effective_status = crate::run::effective_status_kebab(
+                m.status,
+                default_node.as_ref().and_then(|n| n.last_report.as_ref()),
+            );
             // Startup-blocked (`crate::run::startup`): lowest precedence, and
             // only while the supervisor is not confirmed dead (a dead one is a
             // stall whose remedy is `run reattach`, not `run attach`).
@@ -310,6 +314,7 @@ pub fn run(args: Args<'_>) -> Result<(), CliError> {
                 attention,
                 awaiting_input,
                 worktree_path,
+                effective_status,
                 transcripts,
                 resident,
                 ask_views,
@@ -327,6 +332,7 @@ pub fn run(args: Args<'_>) -> Result<(), CliError> {
             attention,
             awaiting_input,
             worktree_path,
+            effective_status,
             transcripts,
             resident,
             ask_views,
@@ -347,6 +353,7 @@ pub fn run(args: Args<'_>) -> Result<(), CliError> {
         // `kind` / `status` through the `run/mod.rs` helpers rather than
         // round-tripping the enums through `serde_json::to_value`.
         let mut summary = RunSummary::from(&m)
+            .with_status(effective_status)
             .with_run_root(&paths)
             .with_node_transcripts(transcripts)
             .with_worktree_path(worktree_path)
