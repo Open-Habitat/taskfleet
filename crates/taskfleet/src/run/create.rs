@@ -1213,6 +1213,19 @@ pub fn run(mut args: Args<'_>) -> Result<(), CliError> {
             let original_brief = continuation
                 .as_ref()
                 .map_or(src.as_str(), |c| c.original_brief.as_str());
+            let mut parent_notes = continuation
+                .as_ref()
+                .and_then(|c| c.parent_notes.clone())
+                .unwrap_or_default();
+            if let Some(note) = parent_addition.as_deref().map(str::trim) {
+                if !parent_notes.is_empty() {
+                    parent_notes.push_str("\n\n");
+                }
+                parent_notes.push_str(note);
+            }
+            if !parent_notes.trim().is_empty() {
+                spawn::write_run_file(&staging_dir, "parent-notes.md", &parent_notes)?;
+            }
             Some(write_worker_prompt(
                 &staging_dir,
                 &src,
@@ -1583,13 +1596,16 @@ pub fn run(mut args: Args<'_>) -> Result<(), CliError> {
                 }
             };
             rejected.record(&paths, None, launch)?;
-            if let (Some(guard), super::model_resolver::Rejected::Unavailable(_)) =
-                (reservation.as_mut(), &rejected)
-            {
-                // A transient failure is not the answer to this key. Release
-                // before publication so a hard kill between the two cannot
-                // strand a reservation on an unavailable resolver.
-                guard.release()?;
+            if let Some(guard) = reservation.as_mut() {
+                if continuation.is_some()
+                    || matches!(rejected, super::model_resolver::Rejected::Unavailable(_))
+                {
+                    // A transient failure is not the answer to this key, and a
+                    // continuation's derived key must stay retryable with
+                    // another profile. Release before publication so a hard kill
+                    // between the two cannot strand the reservation.
+                    guard.release()?;
+                }
             }
             publish_staging_run(&staging_dir, &child_dir)?;
             if let Some(guard) = reservation.as_mut() {
@@ -2308,6 +2324,7 @@ struct Continuation {
     branch_summary: String,
     leftover_summary: String,
     session_summary: String,
+    parent_notes: Option<String>,
 }
 
 fn resolve_predecessor_paths(root: &Path, arg: &str) -> Result<RunPaths, CliError> {
@@ -2404,6 +2421,19 @@ fn resolve_continuation(root: &Path, arg: &str) -> Result<Continuation, CliError
         }
         WorkerState::Exited | WorkerState::NoPid | WorkerState::Gone => {}
     }
+    let supervisor_live = matches!(
+        super::dto::SupervisorView::probe(&old_paths).state,
+        super::dto::SupervisorState::Alive
+    );
+    if supervisor_live && !old_node.status.is_terminal() && old_node.worker_exit.is_none() {
+        return Err(CliError::user(
+            "predecessor_supervisor_live",
+            format!(
+                "run {} is still supervised and its worker may be retried; wait for it to settle or `run cancel` it before creating a successor",
+                old_paths.run_id
+            ),
+        ));
+    }
     let source_repo = old_manifest.source_repo.clone().ok_or_else(|| {
         CliError::user(
             "predecessor_source_missing",
@@ -2462,6 +2492,7 @@ fn resolve_continuation(root: &Path, arg: &str) -> Result<Continuation, CliError
         .map(str::to_string);
     let branch_summary = describe_predecessor_branch(
         &source_repo,
+        &source_branch,
         old_branch.as_deref(),
         branch_tip.as_deref(),
         &base_commit,
@@ -2469,6 +2500,9 @@ fn resolve_continuation(root: &Path, arg: &str) -> Result<Continuation, CliError
     );
     let leftover_summary = describe_predecessor_worktree(old_worktree.as_deref());
     let session_summary = describe_predecessor_session(&old_paths, &old_manifest, &old_node);
+    let parent_notes = std::fs::read_to_string(old_paths.root.join("parent-notes.md"))
+        .ok()
+        .filter(|notes| !notes.trim().is_empty());
     Ok(Continuation {
         old_id: old_paths.run_id.clone(),
         old_paths,
@@ -2482,6 +2516,7 @@ fn resolve_continuation(root: &Path, arg: &str) -> Result<Continuation, CliError
         branch_summary,
         leftover_summary,
         session_summary,
+        parent_notes,
     })
 }
 
@@ -2557,6 +2592,7 @@ fn git_commit_exists(repo: &str, commit: &str) -> Option<String> {
 
 fn describe_predecessor_branch(
     repo: &str,
+    source_branch: &str,
     branch: Option<&str>,
     branch_tip: Option<&str>,
     base_commit: &str,
@@ -2578,37 +2614,42 @@ fn describe_predecessor_branch(
     }
     out.push('\n');
     let _ = writeln!(out, "- Successor fork commit: `{base_commit}`");
-    let log_range = format!("{base_commit}..{}", branch_tip.unwrap_or(base_commit));
-    let log = if branch_tip.is_some_and(|tip| tip != base_commit) {
-        match git_command(
-            repo,
-            &[
-                "log",
-                "--reverse",
-                "--format=%h %s",
-                &log_range,
-                "--",
-            ],
-        ) {
-            Some(out) if out.status.success() => {
-                let text = String::from_utf8_lossy(&out.stdout).trim_end().to_string();
-                if text.is_empty() {
-                    "- Commits made by the old worker: none recorded on the old branch.\n".to_string()
-                } else {
-                    format!("- Commits made by the old worker (oldest first):\n```\n{text}\n```\n")
+    let log_base = recorded_base
+        .filter(|base| git_commit_exists(repo, base).is_some())
+        .unwrap_or(source_branch);
+    let log = match branch_tip {
+        Some(tip) if tip != log_base => {
+            let log_range = format!("{log_base}..{tip}");
+            match git_command(
+                repo,
+                &[
+                    "log",
+                    "--reverse",
+                    "--format=%h %s",
+                    &log_range,
+                    "--",
+                ],
+            ) {
+                Some(out) if out.status.success() => {
+                    let text = String::from_utf8_lossy(&out.stdout).trim_end().to_string();
+                    if text.is_empty() {
+                        "- Commits on the old branch: none listed.\n".to_string()
+                    } else {
+                        format!("- Commits on the old branch (oldest first):\n```\n{text}\n```\n")
+                    }
                 }
+                _ => "- Commits on the old branch: git could not list them; inspect the branch directly.\n".to_string(),
             }
-            _ => "- Commits made by the old worker: git could not list them; inspect the branch directly.\n".to_string(),
         }
-    } else {
-        "- Commits made by the old worker: none ahead of the fork commit.\n".to_string()
+        Some(_) => "- Commits on the old branch: none ahead of its recorded base.\n".to_string(),
+        None => "- Commits on the old branch: the branch ref is gone; inspect the recorded fork commit directly.\n".to_string(),
     };
     out.push_str(&log);
     if let Some(recorded) = recorded_base {
         if recorded != base_commit {
             let _ = writeln!(
                 out,
-                "- Old run recorded fork base `{recorded}`; the old branch tip was used as the fork commit."
+                "- Old run recorded fork base `{recorded}`; the successor forked from `{base_commit}`."
             );
         }
     }
@@ -2792,6 +2833,11 @@ fn compose_successor_brief(
     out.push_str(&c.leftover_summary);
     out.push_str("\n## Old worker's session\n\n");
     out.push_str(&c.session_summary);
+    if let Some(notes) = c.parent_notes.as_deref() {
+        out.push_str("\n## Earlier parent notes\n\n");
+        out.push_str(notes.trim_end());
+        out.push('\n');
+    }
     if let Some(parent_text) = parent_text {
         out.push_str("\n## Additional note from the parent\n\n");
         out.push_str(parent_text.trim_end());

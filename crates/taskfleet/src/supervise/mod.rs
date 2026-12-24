@@ -2644,9 +2644,14 @@ fn reconcile_agent_retries(
         // fresh spawn is torn down. This is the retry ⟂ salvage guard — a retry can
         // never rewire away from, or clobber, a branch that gained committed work.
         let recheck = read_node_opt(paths, &nid).ok().flatten();
+        let manifest_has_successor = match read_manifest_opt(paths) {
+            Ok(Some(manifest)) => manifest.successor_run_id.is_some(),
+            _ => true,
+        };
         let still_retryable = recheck.as_ref().is_some_and(|n| {
             !matches!(n.status, Status::Done | Status::Failed | Status::Cancelled)
                 && cleanup::node_is_empty_handed(paths, n, &git)
+                && !manifest_has_successor
         });
         if !still_retryable {
             let terminal = recheck.as_ref().is_some_and(|n| {

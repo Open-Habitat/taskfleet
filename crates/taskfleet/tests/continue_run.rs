@@ -288,6 +288,8 @@ fn continuation_chain_handover_refusal_race_and_discard() {
         "--profile",
         "two",
         "--headless",
+        "--task",
+        "PARENT-NOTE-FOR-TWO",
     ]));
     let run2 = created2["data"]["run_id"].as_str().unwrap().to_string();
     assert_eq!(created2["data"]["predecessor_run_id"], run1);
@@ -303,6 +305,9 @@ fn continuation_chain_handover_refusal_race_and_discard() {
         std::fs::read_to_string(home.path().join("runs").join(&run2).join("prompt.md")).unwrap();
     assert!(brief2.contains("ORIGINAL BRIEF FOR CHAIN"));
     assert!(brief2.contains("MESSAGE-FROM-ONE: finish the chain carefully."));
+    assert!(brief2.contains("Commits on the old branch (oldest first)"));
+    assert!(brief2.contains("one.txt"));
+    assert!(brief2.contains("PARENT-NOTE-FOR-TWO"));
     assert!(brief2.contains("leftover.txt"));
     assert!(brief2.contains("nothing was copied") || brief2.contains("Nothing was copied"));
     assert!(brief2.contains("facts win over the handoff message"));
@@ -391,6 +396,7 @@ fn continuation_chain_handover_refusal_race_and_discard() {
     let brief3 =
         std::fs::read_to_string(home.path().join("runs").join(&run3).join("prompt.md")).unwrap();
     assert!(brief3.contains("ORIGINAL BRIEF FOR CHAIN"));
+    assert!(brief3.contains("PARENT-NOTE-FOR-TWO"));
     assert_eq!(brief3.matches("Successor of run").count(), 1);
     assert!(brief3.contains("dirty.txt"));
     assert!(brief3.contains("No handoff message was recorded"));
