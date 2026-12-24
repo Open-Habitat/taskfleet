@@ -1,13 +1,14 @@
 ---
 created: 2026-12-24
-updated: 2026-12-24
+updated: 2026-12-25
 type: feature
-status: open
+status: done
 priority: normal
 related: ['@context-size-notices']
 preparation: ready
 lane: worker-handoff
 lane_seq: 10
+closed: 2026-12-25
 ---
 
 # Steer a working Claude worker with run message
@@ -24,3 +25,9 @@ A parent agent cannot steer a Claude worker: `run message` refuses it with `mess
 - [x] Taskfleet's workers cannot send messages to other sessions, and still can use their own subagents if the client allows telling the two apart; otherwise the loss is documented.
 - [x] A worker with no usable inbox is refused with a reason, as today.
 - [x] The generated run context and the bundled skills no longer say that live messages are for Pi only, and tell the worker how to recognise its parent's message.
+
+## Resolution
+
+### 2026-12-24T22:46:58Z · @issuectl
+
+Proven with a real worker; see result.md.
