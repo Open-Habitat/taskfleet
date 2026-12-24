@@ -34,3 +34,5 @@ Direction from the maintainer: no running memo during the work. The brief alread
 3. **When the old worker cannot write** (allowance used up, crashed), the follow-up gets the same without the message and works out the state from the commits and the end of the session.
 
 The last task reaches the worker as a steering message, for Claude workers too. `run message` supports only Pi there today; how to deliver it to Claude reliably, and what happens when the parent itself is handed over at the same moment, is being researched before the design is agreed.
+
+First use by hand, on 24 December: a Claude worker at about 500,000 tokens got its last task as the answer to its own question. In about eight minutes it finished the open piece, wrote a 60-line message and ended. The successor's brief needed only the path to that message, what had changed, and the rule that facts win over the message.
