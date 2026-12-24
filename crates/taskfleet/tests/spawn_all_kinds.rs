@@ -627,6 +627,12 @@ fn claude_generated_hooks_detect_and_recover_without_worker_telemetry() {
     let get = |flag| argv[argv.iter().position(|s| s == flag).unwrap() + 1].clone();
     let session = get("--session-id");
     let settings: Value = serde_json::from_str(&get("--settings")).unwrap();
+    assert_eq!(settings["crossSessionInbound"], "accept");
+    assert_eq!(
+        settings["permissions"]["deny"],
+        serde_json::json!(["SendMessage", "ListAgents"])
+    );
+    assert!(settings["hooks"]["SessionStart"][0]["hooks"][0]["command"].is_string());
     assert_eq!(
         settings["hooks"]["Notification"][0]["matcher"],
         "permission_prompt"

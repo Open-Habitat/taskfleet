@@ -10,6 +10,7 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ### Added
 
 - `taskfleet run upgrade-home --plan FILE --json` applies or resumes a Linux home upgrade without moving run state. Add `--dry-run` to check the plan and list retained executable paths without changing the home.
+- Steer a live Taskfleet-launched Claude worker with `run message`. Its invocation-local settings accept peer messages and deny sending to other sessions; the worker context names the `[taskfleet-parent-message <uuid>]` header, a hook records the receipt when the model gets the text, and `--idempotency-key` prevents duplicate delivery on repeat.
 
 ### Changed
 

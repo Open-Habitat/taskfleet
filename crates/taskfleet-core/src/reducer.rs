@@ -67,9 +67,9 @@ use crate::projections::{read_manifest_opt, read_node_opt, write_manifest, write
 use crate::report::ReportOrigin;
 use crate::schema::{
     AgentOwner, CallerPiLifecycle, CallerPiSession, CallerPiState, CallerSettlementIntent,
-    ChildRef, Event, EvidenceStatus, IdValidationError, Kind, Lifecycle, Manifest, MergeTxn,
-    ModelRefusal, ModelRefusalLaunch, Node, NodeId, ResidentPolicy, RoundLanding, RoundReport,
-    RunId, Status, TmuxIdentity, WorkerEvidence, WorkerExit, STATE_SCHEMA_VERSION,
+    ChildRef, ClaudeInbox, Event, EvidenceStatus, IdValidationError, Kind, Lifecycle, Manifest,
+    MergeTxn, ModelRefusal, ModelRefusalLaunch, Node, NodeId, ResidentPolicy, RoundLanding,
+    RoundReport, RunId, Status, TmuxIdentity, WorkerEvidence, WorkerExit, STATE_SCHEMA_VERSION,
 };
 
 /// Map an id-validation failure on an event-sourced id to a [`CorruptEventLog`]
@@ -324,6 +324,7 @@ pub(crate) fn reduce_event_to_ops(paths: &RunPaths, ev: &Event) -> Result<Vec<Pr
         crate::conversation::EVENT => conversation::reduce(paths, ev),
         crate::structured::ATTEMPT_CONTROL => structured::reduce_control(paths, ev),
         crate::structured::delivery::EVENT => structured::reduce_delivery(paths, ev),
+        "worker.claude_inbox" => reduce_worker_claude_inbox(paths, ev),
         "worker.evidence.archived" => reduce_worker_evidence_archived(paths, ev),
         "worker.evidence.failed" => reduce_worker_evidence_failed(paths, ev),
         "worker.display.retained" => reduce_worker_display_retained(paths, ev),
@@ -403,6 +404,10 @@ pub(crate) fn reduce_event_to_ops(paths: &RunPaths, ev: &Event) -> Result<Vec<Pr
         // explicitly so the append path's transactional gate runs the same
         // no-op plan and the intent is documented here.
         "supervisor.child_id_quarantined" => Ok(vec![]),
+        // Model-receipt audit records from a Claude UserPromptSubmit hook mutate
+        // no projection; the event log is their only home. Listed explicitly so
+        // the append path validates them as clean no-ops.
+        "worker.message.receipt" => Ok(vec![]),
         _ => Ok(vec![]),
     }
 }
@@ -1067,6 +1072,67 @@ fn claude_session_from_data(events_path: &Path, ev: &Event, d: &Value) -> Result
     Ok(Some(id.to_string()))
 }
 
+/// Fold `worker.claude_inbox`: the exact peer-message inbox Claude Code
+/// exported to one of Taskfleet's own hooks for the current attempt. Stale
+/// attempts/sessions and terminal nodes are clean no-ops.
+fn reduce_worker_claude_inbox(paths: &RunPaths, ev: &Event) -> Result<Vec<ProjectionOp>> {
+    let events_path = paths.events();
+    let node_id = require_envelope_node_id(&events_path, ev)?;
+    let d = &ev.data;
+    let attempt = match d.get("attempt") {
+        Some(value) => value
+            .as_u64()
+            .and_then(|raw| u32::try_from(raw).ok())
+            .ok_or_else(|| Error::CorruptEventLog {
+                path: events_path.clone(),
+                reason: format!("event seq={} attempt must be a u32", ev.seq),
+            })?,
+        None => {
+            return Err(Error::CorruptEventLog {
+                path: events_path,
+                reason: format!("event seq={} missing attempt", ev.seq),
+            })
+        }
+    };
+    let session_id = want_str(&events_path, ev, d, "session_id")?;
+    let socket = want_str(&events_path, ev, d, "socket")?;
+    if socket.is_empty()
+        || socket.len() > 4096
+        || !socket.starts_with('/')
+        || socket.chars().any(char::is_control)
+    {
+        return Err(Error::CorruptEventLog {
+            path: events_path,
+            reason: format!(
+                "event seq={} socket must be an absolute path without control characters",
+                ev.seq
+            ),
+        });
+    }
+    let Some(mut n) = read_node_opt(paths, &node_id)? else {
+        return Ok(vec![]);
+    };
+    if n.status.is_terminal()
+        || n.worker_exit.is_some()
+        || n.retry_attempts != attempt
+        || n.claude_session_id.as_deref() != Some(session_id)
+    {
+        return Ok(vec![]);
+    }
+    if n.claude_inbox.as_ref().is_some_and(|inbox| {
+        inbox.attempt == attempt && inbox.session_id == session_id && inbox.socket == socket
+    }) {
+        return Ok(vec![]);
+    }
+    n.claude_inbox = Some(ClaudeInbox {
+        attempt,
+        session_id: session_id.to_string(),
+        socket: socket.to_string(),
+    });
+    n.updated_at = ev.ts;
+    Ok(vec![ProjectionOp::Node(n)])
+}
+
 fn reduce_node_created(paths: &RunPaths, ev: &Event) -> Result<Vec<ProjectionOp>> {
     let events_path = paths.events();
     // The envelope `node_id` is already a validated `NodeId` (parsed on read),
@@ -1147,6 +1213,7 @@ fn reduce_node_created(paths: &RunPaths, ev: &Event) -> Result<Vec<ProjectionOp>
         open_ask: None,
         last_ask: None,
         claude_session_id: claude_session_from_data(&events_path, ev, d)?,
+        claude_inbox: None,
         pi_trust: optional_value(&events_path, ev, d, "pi_trust")?,
         resident: None,
     };
@@ -1458,6 +1525,7 @@ fn reduce_node_retry(paths: &RunPaths, ev: &Event) -> Result<Vec<ProjectionOp>> 
     n.tmux_identity = tmux_identity_from_data(d).map(Box::new);
     n.evidence = worker_evidence_from_spawn_data(&events_path, ev, d)?;
     n.claude_session_id = claude_session_from_data(&events_path, ev, d)?;
+    n.claude_inbox = None;
     n.pi_trust = optional_value(&events_path, ev, d, "pi_trust")?;
     n.retained_display = None;
     n.retention_unavailable = None;
@@ -2531,6 +2599,7 @@ fn reduce_node_resumed(paths: &RunPaths, ev: &Event) -> Result<Vec<ProjectionOp>
     }
     n.evidence = evidence;
     n.claude_session_id = claude_session_id;
+    n.claude_inbox = None;
     n.pi_trust = optional_value(&events_path, ev, d, "pi_trust")?;
     n.agent_pid = optional_i32(d, "agent_pid", &events_path, ev)?;
     n.agent_pid_start_time = optional_ts(d, "agent_pid_start_time", &events_path, ev)?;

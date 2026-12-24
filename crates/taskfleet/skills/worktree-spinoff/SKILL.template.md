@@ -486,11 +486,17 @@ can decide and respawn with that answer and the preserved branch in the new
 brief.
 
 On terminal transport, `run message` delivers to live Taskfleet-launched Pi
-workers with the message adapter, and to named residents between rounds. On
-structured transport, send with `run message --idempotency-key <stable-key>`
-and inspect uncertain or delayed delivery with `run receipt <run-id> <request-id>`;
-do not repost under a new key just because an acknowledgement was lost.
-An accepted message is not proof it was read or acted on. For a structured
+workers with the message adapter, to live Claude workers through their recorded
+cross-session inbox socket, and to named residents between rounds. On Claude the
+delivered text starts with `[taskfleet-parent-message <uuid>]` and the socket
+write is not a receipt: the run records a receipt only when the `UserPromptSubmit`
+hook sees that exact text. Pass `--idempotency-key <stable-key>` and reuse it
+when repeating a Claude message, including after an uncertain result; a new key
+is another message. On structured transport, send with
+`run message --idempotency-key <stable-key>` and inspect uncertain or delayed
+delivery with `run receipt <run-id> <request-id>`; do not repost under a new key
+just because an acknowledgement was lost. An accepted message is not proof it
+was read or acted on. For a structured
 `pending_dialog`, inspect it privately with `run dialog <run-id> <dialog-id>`
 and pipe the typed JSON answer to `run reply <run-id> <dialog-id>
 --idempotency-key <stable-key>`. This is not `node ask`; use `run answer` for

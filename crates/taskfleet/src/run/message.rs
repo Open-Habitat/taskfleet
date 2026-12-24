@@ -10,7 +10,8 @@ use std::time::Duration;
 use serde::Serialize;
 use serde_json::{json, Value};
 use taskfleet_core::{
-    append_and_apply_unlocked, read_manifest_opt, read_node_opt, AgentOwner, RunLock, Status,
+    append_and_apply_unlocked, read_all_events, read_manifest_opt, read_node_opt, AgentOwner,
+    NodeId, RunLock, Status,
 };
 
 use crate::error::CliError;
@@ -18,6 +19,54 @@ use crate::output::{self, OutputFormat, OutputSpec};
 use crate::run::{from_core, parse_node_id};
 
 const MAX_MESSAGE: usize = 32 * 1024;
+/// Adapter label of a Taskfleet steering message injected into a Claude inbox.
+pub(crate) const CLAUDE_INBOX_ADAPTER: &str = "claude-inbox-v1";
+/// First line prefix of a Claude steering message. The worker context names
+/// this exact header so a worker can tell the parent's message apart.
+const PARENT_MESSAGE_HEADER_PREFIX: &str = "[taskfleet-parent-message ";
+const CLAUDE_INBOX_FROM: &str = "uds:taskfleet-parent";
+
+/// The exact prompt text handed to a Claude worker, with the message id that a
+/// `UserPromptSubmit` hook can correlate with Taskfleet's attempted event.
+pub(crate) fn claude_delivery_text(id: &str, text: &str) -> String {
+    format!("{PARENT_MESSAGE_HEADER_PREFIX}{id}]\n\n{text}")
+}
+
+/// Parse a steering message id from a prompt's first header line. This is only
+/// a candidate: the hook authorizes it against the recorded attempted event.
+pub(crate) fn steering_message_id(prompt: &str) -> Option<&str> {
+    let rest = prompt.strip_prefix(PARENT_MESSAGE_HEADER_PREFIX)?;
+    let (id, _) = rest.split_once("]\n\n")?;
+    let uuid = id.len() == 36
+        && id.bytes().enumerate().all(|(i, b)| {
+            if matches!(i, 8 | 13 | 18 | 23) {
+                b == b'-'
+            } else {
+                b.is_ascii_digit() || (b'a'..=b'f').contains(&b)
+            }
+        });
+    uuid.then_some(id)
+}
+
+/// A recorded Claude inbox path is usable only while it is an owned socket.
+pub(crate) fn usable_claude_socket(path: &Path) -> bool {
+    use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _};
+    if !path.is_absolute() {
+        return false;
+    }
+    std::fs::symlink_metadata(path)
+        .is_ok_and(|meta| meta.file_type().is_socket() && meta.uid() == unsafe { libc::geteuid() })
+}
+
+fn validate_claude_key(key: &str) -> Result<String, CliError> {
+    if key.trim().is_empty() || key.len() > 256 || key.chars().any(char::is_control) {
+        return Err(CliError::user(
+            "invalid_idempotency_key",
+            "--idempotency-key must be nonblank, at most 256 bytes, and contain no control characters",
+        ));
+    }
+    Ok(format!("claude-message:{key}"))
+}
 
 #[derive(Serialize)]
 struct Receipt<'a> {
@@ -225,14 +274,23 @@ pub(super) fn run(args: Args<'_>) -> Result<(), CliError> {
         );
     }
     crate::run::require_terminal_transport(&manifest)?;
-    if follow_up || (idempotency_key.is_some() && manifest.resident.is_none()) {
+    let manifest_harness = manifest
+        .agent_selection
+        .as_ref()
+        .map(|a| a.selected.harness.as_str());
+    if follow_up
+        || (idempotency_key.is_some()
+            && manifest.resident.is_none()
+            && manifest_harness != Some("claude"))
+    {
         return Err(CliError::user(
             "structured_controls_unsupported",
-            "--follow-up requires structured transport; --idempotency-key requires structured transport or a new resident round",
+            "--follow-up requires structured transport; --idempotency-key requires structured transport, a live Claude worker, or a new resident round",
         ));
     }
     // A resident between rounds (ADR 0003) is resumed from its native session;
-    // a Pi resident mid-round keeps the acknowledged adapter path below.
+    // a mid-round Pi resident keeps the acknowledged adapter path below, and a
+    // mid-round Claude resident now takes the live inbox path too.
     if manifest.resident.is_some() {
         let node_data = read_node_opt(&paths, &node_id)
             .map_err(from_core)?
@@ -243,12 +301,16 @@ pub(super) fn run(args: Args<'_>) -> Result<(), CliError> {
                 .as_deref()
                 .and_then(taskfleet_core::ResidentState::open_round)
                 .is_some_and(|r| r.attempt == node_data.retry_attempts);
-        let pi = manifest
-            .agent_selection
-            .as_ref()
-            .is_some_and(|a| a.selected.harness == "pi");
+        let pi = manifest_harness == Some("pi");
+        let resident_replay = if pi {
+            idempotency_key.is_some()
+        } else if let Some(key) = idempotency_key {
+            has_resident_resume_intent(&paths, &node_id, key)?
+        } else {
+            false
+        };
         if round_model.is_some()
-            || idempotency_key.is_some()
+            || resident_replay
             || between_rounds
             || node_data.status.is_terminal()
             || manifest.status.is_terminal()
@@ -283,35 +345,28 @@ pub(super) fn run(args: Args<'_>) -> Result<(), CliError> {
                 _ => output::emit_envelope(&payload, spec, warnings),
             };
         }
-        if !pi {
-            return Err(CliError::user(
-                "worker_running",
-                format!(
-                    "resident run {} is in the middle of a round and its Claude worker has no live                      input channel; wait for its round report (`taskfleet run wait {}`), then message it",
-                    paths.run_id, paths.run_id
-                ),
-            )
-            .with_invalid_value(paths.run_id.to_string()));
-        }
     }
-    let id = uuid::Uuid::new_v4().to_string();
-    let (session, attempt, seq) = {
+    let prepared = {
         let guard = RunLock::acquire_existing(&paths.lock()).map_err(from_core)?;
         let witness = guard.witness();
+        taskfleet_core::replay_unapplied_unlocked(&witness, &paths).map_err(from_core)?;
         let manifest = read_manifest_opt(&paths)
             .map_err(from_core)?
             .ok_or_else(|| CliError::user("run_not_found", "run disappeared"))?;
         let node_data = read_node_opt(&paths, &node_id)
             .map_err(from_core)?
             .ok_or_else(|| CliError::user("node_not_found", format!("node {node} not found")))?;
+        let harness = manifest
+            .agent_selection
+            .as_ref()
+            .map(|a| a.selected.harness.as_str());
         if manifest.agent_owner != AgentOwner::Taskfleet
-            || manifest
-                .agent_selection
-                .as_ref()
-                .map(|a| a.selected.harness.as_str())
-                != Some("pi")
+            || !matches!(harness, Some("pi" | "claude"))
         {
-            return Err(CliError::user("message_unsupported", "only Taskfleet-launched Pi workers with the bundled message adapter support delivery"));
+            return Err(CliError::user(
+                "message_unsupported",
+                "only Taskfleet-launched Pi and Claude workers support live delivery",
+            ));
         }
         if manifest.status.is_terminal() || node_data.status.is_terminal() {
             return Err(CliError::user(
@@ -326,52 +381,183 @@ pub(super) fn run(args: Args<'_>) -> Result<(), CliError> {
             ));
         }
         // Native workers start Pending, with their session already recorded.
-        // Running is not a liveness signal: the attempt-specific adapter below
-        // must acknowledge delivery for either eligible lifecycle state.
+        // Running is not a liveness signal: the attempt-specific channel below
+        // must accept delivery for either eligible lifecycle state.
         if !matches!(node_data.status, Status::Pending | Status::Running) {
             return Err(CliError::user(
                 "worker_not_active",
                 format!("node {node} is neither pending nor running"),
             ));
         }
-        let evidence = node_data.evidence.as_ref().ok_or_else(|| {
-            CliError::user(
-                "message_unsupported",
-                "worker has no native Pi session identity",
-            )
-        })?;
-        let socket = taskfleet_core::staging_dir(&root).join(format!(
-            "message-{}-{}.sock",
-            paths.run_id, evidence.attempt
-        ));
-        let extension =
-            taskfleet_core::staging_dir(&root).join(format!("message-{}.ts", paths.run_id));
-        if !extension.is_file() {
-            return Err(CliError::user(
-                "message_unsupported",
-                "this worker has no bundled Pi message adapter (older runs are unsupported)",
+        if harness == Some("pi") {
+            let evidence = node_data.evidence.as_ref().ok_or_else(|| {
+                CliError::user(
+                    "message_unsupported",
+                    "worker has no native Pi session identity",
+                )
+            })?;
+            let socket = taskfleet_core::staging_dir(&root).join(format!(
+                "message-{}-{}.sock",
+                paths.run_id, evidence.attempt
             ));
+            let extension =
+                taskfleet_core::staging_dir(&root).join(format!("message-{}.ts", paths.run_id));
+            if !extension.is_file() {
+                return Err(CliError::user(
+                    "message_unsupported",
+                    "this worker has no bundled Pi message adapter (older runs are unsupported)",
+                ));
+            }
+            if !socket.exists() {
+                return Err(CliError::user(
+                    "message_undeliverable",
+                    "current-attempt Pi adapter is unavailable; it may still be starting or already shut down (no message sent)",
+                ));
+            }
+            let id = uuid::Uuid::new_v4().to_string();
+            let seq = append_and_apply_unlocked(&witness, &paths, "worker.message.attempted", Some(&node_id), Some(&id), json!({"message_id":id,"sender":whoami(),"sender_uid":unsafe { libc::geteuid() },"adapter":"pi-extension-v1","bytes":text.len(),"attempt":evidence.attempt})).map_err(from_core)?;
+            Prepared {
+                kind: PreparedKind::Pi,
+                id,
+                seq,
+                socket,
+                session: evidence.session_id.clone(),
+                body: text.clone(),
+                replayed: false,
+            }
+        } else {
+            let attempt = node_data.retry_attempts;
+            let session = node_data.claude_session_id.clone().ok_or_else(|| {
+                CliError::user(
+                    "message_unsupported",
+                    "Claude worker has no recorded session identity",
+                )
+            })?;
+            let namespaced_key = idempotency_key.map(validate_claude_key).transpose()?;
+            let events = read_all_events(&paths.events()).map_err(from_core)?;
+            if let Some(key) = namespaced_key.as_deref() {
+                if let Some((id, seq)) = claude_replay(&paths, &events, &node_id, key, &text)? {
+                    Prepared {
+                        kind: PreparedKind::Claude,
+                        id,
+                        seq,
+                        socket: std::path::PathBuf::new(),
+                        session,
+                        body: String::new(),
+                        replayed: true,
+                    }
+                } else {
+                    let socket = claude_inbox_socket(&node_data, attempt, &session)?;
+                    let id = uuid::Uuid::new_v4().to_string();
+                    let delivered = claude_delivery_text(&id, &text);
+                    let body_tag = super::message_journal::body_tag(&paths, &id, &delivered, true)?;
+                    let seq = append_and_apply_unlocked(
+                        &witness,
+                        &paths,
+                        "worker.message.attempted",
+                        Some(&node_id),
+                        Some(key),
+                        json!({
+                            "message_id": id,
+                            "sender": whoami(),
+                            "sender_uid": unsafe { libc::geteuid() },
+                            "adapter": CLAUDE_INBOX_ADAPTER,
+                            "bytes": text.len(),
+                            "attempt": attempt,
+                            "body_tag": body_tag,
+                        }),
+                    )
+                    .map_err(from_core)?;
+                    Prepared {
+                        kind: PreparedKind::Claude,
+                        id,
+                        seq,
+                        socket,
+                        session,
+                        body: delivered,
+                        replayed: false,
+                    }
+                }
+            } else {
+                let socket = claude_inbox_socket(&node_data, attempt, &session)?;
+                let id = uuid::Uuid::new_v4().to_string();
+                let delivered = claude_delivery_text(&id, &text);
+                let body_tag = super::message_journal::body_tag(&paths, &id, &delivered, true)?;
+                let seq = append_and_apply_unlocked(
+                    &witness,
+                    &paths,
+                    "worker.message.attempted",
+                    Some(&node_id),
+                    Some(&id),
+                    json!({
+                        "message_id": id,
+                        "sender": whoami(),
+                        "sender_uid": unsafe { libc::geteuid() },
+                        "adapter": CLAUDE_INBOX_ADAPTER,
+                        "bytes": text.len(),
+                        "attempt": attempt,
+                        "body_tag": body_tag,
+                    }),
+                )
+                .map_err(from_core)?;
+                Prepared {
+                    kind: PreparedKind::Claude,
+                    id,
+                    seq,
+                    socket,
+                    session,
+                    body: delivered,
+                    replayed: false,
+                }
+            }
         }
-        if !socket.exists() {
-            return Err(CliError::user(
-                "message_undeliverable",
-                "current-attempt Pi adapter is unavailable; it may still be starting or already shut down (no message sent)",
-            ));
+    };
+    if prepared.replayed {
+        let payload = Receipt {
+            run_id: paths.run_id.as_str(),
+            node,
+            message_id: &prepared.id,
+            delivery: "accepted",
+            read_or_acted: "unconfirmed",
+            attempt_seq: prepared.seq,
+            resumed: None,
+        };
+        return match spec.format {
+            OutputFormat::Text => {
+                println!(
+                    "message {}: already accepted by Claude inbox socket (read/acted unconfirmed)",
+                    prepared.id
+                );
+                output::emit_text_warnings(warnings);
+                Ok(())
+            }
+            _ => output::emit_envelope(&payload, spec, warnings),
+        };
+    }
+    let id = prepared.id;
+    let seq = prepared.seq;
+    let status = match prepared.kind {
+        PreparedKind::Pi => {
+            let result = deliver(&prepared.socket, &id, &prepared.session, &text);
+            let status = match &result {
+                Ok(true) => "accepted",
+                Ok(false) => "rejected",
+                Err(error) if error.code == "message_undeliverable" => "failed",
+                Err(_) => "unknown",
+            };
+            (result.map(|_| ()), status)
         }
-        let seq = append_and_apply_unlocked(&witness, &paths, "worker.message.attempted", Some(&node_id), Some(&id), json!({"message_id":id,"sender":whoami(),"sender_uid":unsafe { libc::geteuid() },"adapter":"pi-extension-v1","bytes":text.len(),"attempt":evidence.attempt})).map_err(from_core)?;
-        (evidence.session_id.clone(), evidence.attempt, seq)
+        PreparedKind::Claude => {
+            let result = deliver_claude(&prepared.socket, &id, &prepared.body);
+            let status = match &result {
+                Ok(()) => "accepted",
+                Err(error) if error.code == "message_undeliverable" => "failed",
+                Err(_) => "unknown",
+            };
+            (result, status)
+        }
     };
-    let socket =
-        taskfleet_core::staging_dir(&root).join(format!("message-{}-{attempt}.sock", paths.run_id));
-    let result = deliver(&socket, &id, &session, &text);
-    // A failed connect sent nothing. Once connected, a timeout is unknown:
-    // Pi may have accepted the message before the acknowledgement was lost.
-    let status = match &result {
-        Ok(true) => "accepted",
-        Ok(false) => "rejected",
-        Err(error) if error.code == "message_undeliverable" => "failed",
-        Err(_) => "unknown",
-    };
+    let (result, status) = status;
     let audit_error = |error: taskfleet_core::Error| {
         from_core(error).with_details(json!({
             "message_id":id,"attempt_seq":seq,"delivery":status,
@@ -410,12 +596,173 @@ pub(super) fn run(args: Args<'_>) -> Result<(), CliError> {
     }
     match spec.format {
         OutputFormat::Text => {
-            println!("message {id}: accepted by Pi (read/acted unconfirmed)");
+            if prepared.kind == PreparedKind::Claude {
+                println!(
+                    "message {id}: accepted by Claude inbox socket (model receipt pending; read/acted unconfirmed)"
+                );
+            } else {
+                println!("message {id}: accepted by Pi (read/acted unconfirmed)");
+            }
             output::emit_text_warnings(warnings);
             Ok(())
         }
         _ => output::emit_envelope(&payload, spec, warnings),
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PreparedKind {
+    Pi,
+    Claude,
+}
+
+struct Prepared {
+    kind: PreparedKind,
+    id: String,
+    seq: u64,
+    socket: std::path::PathBuf,
+    session: String,
+    body: String,
+    replayed: bool,
+}
+
+fn claude_inbox_socket(
+    node: &taskfleet_core::Node,
+    attempt: u32,
+    session: &str,
+) -> Result<std::path::PathBuf, CliError> {
+    let socket = node
+        .claude_inbox
+        .as_ref()
+        .filter(|inbox| {
+            inbox.attempt == attempt
+                && inbox.session_id == session
+                && node.claude_session_id.as_deref() == Some(inbox.session_id.as_str())
+                && usable_claude_socket(Path::new(&inbox.socket))
+        })
+        .map(|inbox| inbox.socket.clone())
+        .ok_or_else(|| {
+            CliError::user(
+                "message_undeliverable",
+                "Claude worker has no usable recorded inbox socket; it may still be starting, run in bare mode, or have an unavailable inbox (no message sent)",
+            )
+        })?;
+    Ok(std::path::PathBuf::from(socket))
+}
+
+fn has_resident_resume_intent(
+    paths: &taskfleet_core::RunPaths,
+    node_id: &NodeId,
+    key: &str,
+) -> Result<bool, CliError> {
+    let key = format!("resident-message:{key}");
+    RunLock::with_shared_lock(&paths.lock(), || {
+        let events = read_all_events(&paths.events())?;
+        Ok(events.iter().any(|ev| {
+            ev.kind == "worker.message.attempted"
+                && ev.node_id.as_ref() == Some(node_id)
+                && ev.idempotency_key.as_deref() == Some(key.as_str())
+                && ev.data["adapter"] == "resident-resume-v2"
+        }))
+    })
+    .map_err(from_core)
+}
+
+fn claude_replay(
+    paths: &taskfleet_core::RunPaths,
+    events: &[taskfleet_core::Event],
+    node_id: &NodeId,
+    key: &str,
+    text: &str,
+) -> Result<Option<(String, u64)>, CliError> {
+    let Some(intent) = events.iter().find(|ev| {
+        ev.kind == "worker.message.attempted"
+            && ev.node_id.as_ref() == Some(node_id)
+            && ev.idempotency_key.as_deref() == Some(key)
+            && ev.data["adapter"] == CLAUDE_INBOX_ADAPTER
+    }) else {
+        return Ok(None);
+    };
+    let id = intent.data["message_id"].as_str().ok_or_else(|| {
+        CliError::system(
+            "invalid_message_receipt",
+            "Claude attempt has no message ID",
+        )
+    })?;
+    let delivered = claude_delivery_text(id, text);
+    let tag = super::message_journal::body_tag(paths, id, &delivered, false)?;
+    if intent.data["body_tag"].as_str() != Some(tag.as_str()) {
+        return Err(CliError::user(
+            "idempotency_key_conflict",
+            "this key already accepted a different Claude message (no message sent)",
+        ));
+    }
+    if let Some(result) = events.iter().find(|ev| {
+        ev.kind == "worker.message.result"
+            && ev.node_id.as_ref() == Some(node_id)
+            && ev.data["message_id"].as_str() == Some(id)
+            && ev.data["attempt_seq"].as_u64() == Some(intent.seq)
+    }) {
+        let delivery = result.data["delivery"].as_str().unwrap_or("unknown");
+        if delivery == "accepted" {
+            return Ok(Some((id.to_string(), intent.seq)));
+        }
+        let code = if delivery == "failed" {
+            "message_not_delivered"
+        } else {
+            "message_outcome_unknown"
+        };
+        return Err(CliError::user(
+            code,
+            "a Claude message with this key was already attempted without a confirmed socket delivery; inspect the run (no message sent on this call)",
+        )
+        .with_details(json!({"message_id": id, "attempt_seq": intent.seq, "delivery": delivery})));
+    }
+    Err(CliError::user(
+        "message_outcome_unknown",
+        "a Claude message with this key was already attempted and its delivery is unknown; inspect the run (no message sent on this call)",
+    )
+    .with_details(json!({"message_id": id, "attempt_seq": intent.seq, "delivery": "unknown"})))
+}
+
+fn deliver_claude(socket: &Path, id: &str, content: &str) -> Result<(), CliError> {
+    if !usable_claude_socket(socket) {
+        return Err(CliError::user(
+            "message_undeliverable",
+            "Claude inbox socket is no longer usable (no message sent)",
+        ));
+    }
+    let mut stream = UnixStream::connect(socket).map_err(|e| {
+        CliError::user(
+            "message_undeliverable",
+            format!("Claude inbox socket is not accepting connections (no message sent): {e}"),
+        )
+    })?;
+    stream
+        .set_write_timeout(Some(Duration::from_secs(3)))
+        .map_err(|e| {
+            CliError::system(
+                "message_ack_unknown",
+                format!("Claude inbox write setup failed; delivery may have happened: {e}"),
+            )
+        })?;
+    let frame = json!({
+        "type": "user",
+        "message": {"role": "user", "content": content},
+        "from": CLAUDE_INBOX_FROM,
+        "msg_id": id,
+    });
+    let mut line = serde_json::to_vec(&frame)
+        .map_err(|e| CliError::system("message_protocol", e.to_string()))?;
+    line.push(b'\n');
+    stream.write_all(&line).map_err(|e| {
+        CliError::system(
+            "message_ack_unknown",
+            format!("Claude inbox write failed; delivery may have happened: {e}"),
+        )
+    })?;
+    let _ = stream.shutdown(std::net::Shutdown::Write);
+    Ok(())
 }
 
 fn deliver(socket: &Path, id: &str, session: &str, text: &str) -> Result<bool, CliError> {

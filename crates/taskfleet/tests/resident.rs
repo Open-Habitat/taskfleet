@@ -1082,7 +1082,7 @@ fn failed_one_shot_pi_run_leaves_no_message_adapter() {
 }
 
 #[test]
-fn claude_resident_resumes_by_session_id_and_refuses_mid_round_messages() {
+fn claude_resident_resumes_by_session_id_and_refuses_mid_round_without_inbox() {
     let f = Fixture::new("claude");
     let id = f.create(
         "review-fix",
@@ -1094,8 +1094,16 @@ fn claude_resident_resumes_by_session_id_and_refuses_mid_round_messages() {
     assert!(first.iter().any(|a| a == "--print"));
     assert_eq!(f.node(&id)["claude_session_id"], session);
 
+    // The stub never ran Claude's hook, so no usable inbox was recorded.
     let busy = f.fail(&["run", "message", "review-fix", "hello", "--json"]);
-    assert_eq!(busy["error"]["code"], "worker_running");
+    assert_eq!(busy["error"]["code"], "message_undeliverable");
+    assert!(
+        busy["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("no usable recorded inbox socket"),
+        "{busy}"
+    );
 
     f.report_round(&id, "findings listed");
     // Even a failing exit after the round report ends the round, not the run.

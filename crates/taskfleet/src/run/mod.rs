@@ -27,6 +27,7 @@ pub mod list;
 pub mod merge;
 pub mod merge_recovery;
 pub mod message;
+pub(crate) mod message_journal;
 pub(crate) mod model_resolver;
 pub mod no_progress;
 pub mod ownership;
@@ -423,14 +424,18 @@ pub enum RunAction {
     /// Example: taskfleet run attach 01arz3ndektsv4rrffq69g5fav --json
     Attach { run_id: String },
     /// Send a message to a worker. A live Taskfleet-launched Pi worker gets it
-    /// through its acknowledged extension adapter. A resident worker between
-    /// rounds (ADR 0003) is resumed: its branch is rebased onto the source tip
-    /// (conflicts become the round's first task), then its next attempt starts
-    /// from the same native session (Pi `--session`, Claude `--resume`) in the
-    /// same worktree with the message as first input, closing the open round.
-    /// Acceptance does not prove the message was read or acted on.
-    /// Structured workers require --idempotency-key and return a durable
-    /// request ID; use `run receipt` to inspect native delivery.
+    /// through its acknowledged extension adapter; a live Claude worker gets it
+    /// through its recorded cross-session inbox socket, where a socket write is
+    /// not proof the model received it until the UserPromptSubmit hook records
+    /// its receipt. A resident worker between rounds (ADR 0003) is resumed: its
+    /// branch is rebased onto the source tip (conflicts become the round's
+    /// first task), then its next attempt starts from the same native session
+    /// (Pi `--session`, Claude `--resume`) in the same worktree with the message
+    /// as first input, closing the open round. Acceptance does not prove the
+    /// message was read or acted on. Claude messages accept --idempotency-key so
+    /// repeating a request, including after an uncertain result, does not
+    /// deliver twice. Structured workers require --idempotency-key and return a
+    /// durable request ID; use `run receipt` to inspect native delivery.
     Message {
         /// Run id, unambiguous prefix, or resident name (this repository).
         run_id: String,
@@ -444,7 +449,7 @@ pub enum RunAction {
         /// reported its round but is still stopping.
         #[arg(long, value_parser = wait::parse_duration, default_value = "2m")]
         wait_exit: Duration,
-        /// Stable request key for structured delivery or a new resident round; reuse only for the same input.
+        /// Stable request key for structured delivery, a live Claude worker, or a new resident round; reuse only for the same input.
         #[arg(long)]
         idempotency_key: Option<String>,
         /// Terminal Pi residents only: exact provider/model for the new round, checked by the model resolver.

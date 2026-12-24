@@ -71,6 +71,47 @@ No notification means **unknown**, not “healthy” or “not blocked”. Hooks
 cannot fix those cases retroactively. Check-in is the bounded inspection path;
 it is not a substitute claim that every possible modal is detected.
 
+## Live steering through `run message`
+
+Taskfleet's invocation-local Claude `--settings` also sets
+`crossSessionInbound: "accept"` and denies the `SendMessage` and `ListAgents`
+tools. A print-mode (`claude -p`) worker then accepts steering from its parent
+through the per-session inbox socket, while a Taskfleet worker cannot message
+other sessions. Claude uses the same `SendMessage` tool for its own subagents
+and agent-team teammates, so denying it removes that messaging too; the worker
+can still use its ordinary subagent tools. An older launcher, bare mode, or a
+session whose inbox is unavailable has no recorded socket and `run message`
+refuses it with `message_undeliverable` and a reason. Project or local Claude
+settings can still force `refuse` over Taskfleet's `--settings` value; Taskfleet
+does not edit them.
+
+A hook that receives `CLAUDE_CODE_MESSAGING_SOCKET` records that exact path into
+the node's optional `claude_inbox` field (`worker.claude_inbox`) with the attempt
+and launcher-assigned session. The path is used instead of assuming the
+default `/run/user/<uid>/cc-socks` directory, because Claude Code can fall back
+to `/tmp/cc-socks-<uid>`. Taskfleet sends one JSON line to that unix socket:
+
+```json
+{"type":"user","message":{"role":"user","content":"..."},"from":"uds:taskfleet-parent","msg_id":"<uuid>"}
+```
+
+The delivered content starts with `[taskfleet-parent-message <uuid>]` and is
+handed over between tool calls, or starts a new turn when the worker is idle.
+Taskfleet sends no socket auth line and never prints auth data. Write success
+only means the socket accepted the line: `run message` reports `delivery:
+accepted` and `read_or_acted: unconfirmed`, never that the model received it.
+
+The `UserPromptSubmit` hook carries the delivered prompt. When the prompt's
+header id matches a recorded `worker.message.attempted` event for this node and
+attempt and its full text matches the recorded keyed tag, the hook appends
+`worker.message.receipt` with `received_by_model: true` and leaves any pending
+permission `awaiting_input` untouched. An unrecorded or mismatched marker is not
+authorized steering and stays an ordinary prompt turn boundary (which clears a
+solely hook-owned permission notice). Claude's own duplicate suppression is not
+relied on: `run message --idempotency-key` consumes the key before delivery, so
+repeating the same request, including after an unknown or failed delivery
+result, never sends a second copy. A different key is a new message.
+
 ## Parent check-ins
 
 ```sh

@@ -864,7 +864,7 @@ fn claude_headless_unresolved_decision_reports_failure_and_preserves_work() {
         .unwrap();
     assert!(!rejected.status.success());
     let error: Value = serde_json::from_slice(&rejected.stderr).unwrap();
-    assert_eq!(error["error"]["code"], "message_unsupported");
+    assert_eq!(error["error"]["code"], "message_undeliverable");
     std::fs::write(&input, serde_json::json!({"event_seq":seq}).to_string()).unwrap();
     run_ok(
         command()
@@ -910,10 +910,10 @@ fn claude_headless_unresolved_decision_reports_failure_and_preserves_work() {
     );
 }
 
-/// ADR 0004 end to end, with a Claude-style worker that cannot receive
-/// `run message`: the worker asks from its worktree with plain shell
-/// commands (`node ask --current`), the parent's default `run wait` wakes on
-/// the question, `run message` is refused, the parent answers with
+/// ADR 0004 end to end, with a Claude-style worker that records no inbox: the
+/// worker asks from its worktree with plain shell commands (`node ask
+/// --current`), the parent's default `run wait` wakes on the question,
+/// `run message` is refused for the missing inbox, the parent answers with
 /// `run answer`, and the worker continues on the answer, commits, and lands
 /// with `run merge`.
 #[test]
@@ -1014,15 +1014,15 @@ exec '{bin}' run merge "$id" --source main --output json > '{merge_out}'
         serde_json::json!(["keep", "drop"])
     );
 
-    // A Claude worker cannot receive a live message; the answer goes through
-    // the run's event log instead.
+    // This stub never ran Claude's hook, so it has no recorded inbox socket;
+    // the answer goes through the run's event log instead.
     let rejected = command()
         .args(["run", "message", &id, "drop it"])
         .output()
         .unwrap();
     assert!(!rejected.status.success());
     let error: Value = serde_json::from_slice(&rejected.stderr).unwrap();
-    assert_eq!(error["error"]["code"], "message_unsupported");
+    assert_eq!(error["error"]["code"], "message_undeliverable");
 
     run_ok(command().args([
         "--output", "json", "run", "answer", &id, "--ask", &ask_id, "--choice", "drop",

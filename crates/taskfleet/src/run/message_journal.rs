@@ -1,5 +1,6 @@
-//! The event log is the resident resume authority. In particular, an
-//! older projection writer cannot erase an accepted one-round choice.
+//! Per-run message audit tags and the resident resume replay authority.
+//! The event log remains the authority: an older projection writer cannot
+//! erase an accepted one-round choice or a delivered steering message.
 
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Write};
@@ -10,17 +11,18 @@ use serde_json::json;
 use sha2::Sha256;
 use taskfleet_core::{read_all_events, Event, NodeId, RunLock, RunPaths};
 
-use super::{from_core, ResumeReceipt, RoundModel};
 use crate::error::CliError;
+use crate::run::from_core;
+use crate::run::resume::{ResumeReceipt, RoundModel};
 
-pub(super) fn read(paths: &RunPaths) -> Result<Vec<Event>, CliError> {
+pub(crate) fn read(paths: &RunPaths) -> Result<Vec<Event>, CliError> {
     RunLock::with_shared_lock(&paths.lock(), || read_all_events(&paths.events())).map_err(from_core)
 }
 
 /// The durable attempted event consumes a key before launch. A missing result
 /// cannot distinguish a crash before launch from one after Pi received input.
 /// Replay never launches in either case. Refusals happen before this boundary.
-pub(super) fn replay(
+pub(crate) fn replay(
     paths: &RunPaths,
     events: &[Event],
     node_id: &NodeId,
@@ -60,7 +62,7 @@ pub(super) fn replay(
     Err(unconfirmed(intent, failed(events, intent)))
 }
 
-fn is_intent(ev: &Event, node_id: &NodeId) -> bool {
+pub(crate) fn is_intent(ev: &Event, node_id: &NodeId) -> bool {
     ev.kind == "worker.message.attempted"
         && ev.node_id.as_ref() == Some(node_id)
         && ev.data["adapter"] == "resident-resume-v2"
@@ -93,7 +95,7 @@ fn unconfirmed(intent: &Event, failed: bool) -> CliError {
 /// wrote it back: that round may have exited without a reply.
 /// An unresolved dispatch can also still own the transcript, regardless of
 /// which request key the next caller uses.
-pub(super) fn use_recorded_selection(events: &[Event], node_id: &NodeId) -> Result<bool, CliError> {
+pub(crate) fn use_recorded_selection(events: &[Event], node_id: &NodeId) -> Result<bool, CliError> {
     let mut override_seen = false;
     let mut passed_resume = false;
     for ev in events
@@ -116,8 +118,10 @@ pub(super) fn use_recorded_selection(events: &[Event], node_id: &NodeId) -> Resu
 
 /// This per-run secret makes an audit tag useful for equality checks without
 /// allowing offline guesses of short message bodies from the event log alone.
-/// The caller may create it only while holding the resident operation lock.
-pub(super) fn body_tag(
+/// The caller may create it only while holding the run lock or the resident
+/// operation lock. The file keeps its historical resident name so existing
+/// resident runs keep the same secret.
+pub(crate) fn body_tag(
     paths: &RunPaths,
     key: &str,
     text: &str,
@@ -158,7 +162,7 @@ pub(super) fn body_tag(
     {
         return Err(CliError::system(
             "resident_message_key_unavailable",
-            "invalid private resident message key",
+            "invalid private run message key",
         ));
     }
     use std::io::Seek as _;

@@ -21,6 +21,7 @@ use crate::error::CliError;
 use crate::run::from_core;
 
 const SOURCE: &str = "claude-notification-v1";
+const RECEIPT_SOURCE: &str = "claude-user-prompt-submit-v1";
 // Native progress hook JSON includes tool inputs/results, not just metadata.
 // Keep ingestion bounded without rejecting ordinary large Read/Write payloads.
 const MAX_BYTES: u64 = 16 * 1024 * 1024;
@@ -85,13 +86,26 @@ pub fn settings(
     for event in RECOVERY {
         hooks.insert((*event).into(), json!([{"hooks": [hook.clone()]}]));
     }
-    json!({"hooks": hooks})
+    // SessionStart records the inbox socket before any other hook can run.
+    hooks.insert("SessionStart".into(), json!([{"hooks": [hook.clone()]}]));
+    json!({
+        "hooks": hooks,
+        // A print-mode session binds an inbox, but a default inbound rule holds
+        // messages from an undeclared sender. Accept is scoped to Taskfleet's
+        // invocation-local settings. Denying SendMessage/ListAgents keeps this
+        // worker from messaging other sessions; Claude uses the same tool for
+        // subagents/teammates, so that loss is deliberate and documented.
+        "crossSessionInbound": "accept",
+        "permissions": {"deny": ["SendMessage", "ListAgents"]}
+    })
 }
 
 #[derive(Debug, PartialEq, Eq)]
 enum Signal {
     Permission,
+    SessionStart,
     Progress { turn_boundary: bool },
+    Steering { message_id: String, prompt: String },
     Ignore,
 }
 
@@ -115,7 +129,18 @@ fn parse(bytes: &[u8], session: &str) -> Result<Signal, CliError> {
             Some("permission_prompt") => Signal::Permission,
             _ => Signal::Ignore,
         }
+    } else if event == "SessionStart" {
+        Signal::SessionStart
     } else if RECOVERY.contains(&event) {
+        if event == "UserPromptSubmit" {
+            let prompt = v.get("prompt").and_then(Value::as_str).unwrap_or("");
+            if let Some(message_id) = crate::run::message::steering_message_id(prompt) {
+                return Ok(Signal::Steering {
+                    message_id: message_id.to_string(),
+                    prompt: prompt.to_string(),
+                });
+            }
+        }
         Signal::Progress {
             turn_boundary: matches!(event, "UserPromptSubmit" | "Stop"),
         }
@@ -131,10 +156,11 @@ pub fn dispatch(args: HookArgs) -> Result<(), CliError> {
         .read_to_end(&mut bytes)
         .map_err(|e| CliError::system("io_error", format!("read Claude hook: {e}")))?;
     let signal = parse(&bytes, &args.session_id)?;
-    ingest(&args, signal)
+    let socket = std::env::var("CLAUDE_CODE_MESSAGING_SOCKET").ok();
+    ingest(&args, signal, socket.as_deref())
 }
 
-fn ingest(args: &HookArgs, signal: Signal) -> Result<(), CliError> {
+fn ingest(args: &HookArgs, mut signal: Signal, socket: Option<&str>) -> Result<(), CliError> {
     let run = taskfleet_core::RunId::parse_str(&args.run_id)
         .map_err(|e| CliError::user("invalid_run_id", e.to_string()))?;
     let node_id = NodeId::parse_str(&args.node_id)
@@ -172,6 +198,22 @@ fn ingest(args: &HookArgs, signal: Signal) -> Result<(), CliError> {
     {
         return Ok(());
     }
+    if let Some(socket) = socket {
+        record_inbox(&lock, &paths, &node, args, socket)?;
+    }
+    if matches!(&signal, Signal::SessionStart) {
+        return Ok(());
+    }
+    if let Signal::Steering { message_id, prompt } = &signal {
+        if try_receipt(&lock, &paths, &node_id, args, message_id, prompt)? {
+            return Ok(());
+        }
+        // An unrecorded or mismatched marker is not authorized steering: it
+        // remains an ordinary prompt turn boundary, as before.
+        signal = Signal::Progress {
+            turn_boundary: true,
+        };
+    }
     if let Some(open) = node.awaiting_input.as_ref() {
         // Never clear a manual request, including one appended to ours. Duplicate
         // notifications also leave the durable first-open timestamp untouched.
@@ -193,11 +235,11 @@ fn ingest(args: &HookArgs, signal: Signal) -> Result<(), CliError> {
         // Other tools may finish while a parallel tool is still in a modal.
         // Tool progress can clear legacy idle input, but permission needs a turn boundary.
         let resolves = matches!(
-            signal,
+            &signal,
             Signal::Progress {
                 turn_boundary: true
             }
-        ) || (!permission && matches!(signal, Signal::Progress { .. }));
+        ) || (!permission && matches!(&signal, Signal::Progress { .. }));
         if resolves && solely_ours {
             append_and_apply_unlocked(
                 &lock,
@@ -216,7 +258,10 @@ fn ingest(args: &HookArgs, signal: Signal) -> Result<(), CliError> {
             "Claude reported a permission prompt; inspect the worker before deciding",
             "permission_prompt",
         ),
-        Signal::Progress { .. } | Signal::Ignore => return Ok(()),
+        Signal::SessionStart
+        | Signal::Steering { .. }
+        | Signal::Progress { .. }
+        | Signal::Ignore => return Ok(()),
     };
     append_and_apply_unlocked(
         &lock,
@@ -231,6 +276,93 @@ fn ingest(args: &HookArgs, signal: Signal) -> Result<(), CliError> {
     )
     .map_err(from_core)?;
     Ok(())
+}
+
+/// Record the inbox path Claude Code exported to this hook. The path is only
+/// metadata for Taskfleet's own `run message`; the hook never prints auth data.
+fn record_inbox(
+    lock: &taskfleet_core::LockedRun<'_>,
+    paths: &RunPaths,
+    node: &taskfleet_core::Node,
+    args: &HookArgs,
+    socket: &str,
+) -> Result<(), CliError> {
+    if node.claude_session_id.as_deref() != Some(args.session_id.as_str())
+        || !crate::run::message::usable_claude_socket(std::path::Path::new(socket))
+    {
+        return Ok(());
+    }
+    if node.claude_inbox.as_ref().is_some_and(|inbox| {
+        inbox.attempt == args.attempt
+            && inbox.session_id == args.session_id
+            && inbox.socket == socket
+    }) {
+        return Ok(());
+    }
+    append_and_apply_unlocked(
+        lock,
+        paths,
+        "worker.claude_inbox",
+        Some(&taskfleet_core::NodeId::parse_str(&args.node_id).expect("validated node id")),
+        None,
+        json!({"attempt": args.attempt, "session_id": args.session_id, "socket": socket}),
+    )
+    .map_err(from_core)?;
+    Ok(())
+}
+
+/// A UserPromptSubmit prompt is the parent's only when it exactly matches the
+/// text Taskfleet recorded for that message ID and attempt. The marker in the
+/// prompt alone is never authority. Returns whether a steering delivery was
+/// authorized and therefore must not be treated as a turn boundary.
+fn try_receipt(
+    lock: &taskfleet_core::LockedRun<'_>,
+    paths: &RunPaths,
+    node_id: &taskfleet_core::NodeId,
+    args: &HookArgs,
+    message_id: &str,
+    prompt: &str,
+) -> Result<bool, CliError> {
+    let events = taskfleet_core::read_all_events(&paths.events()).map_err(from_core)?;
+    let Some(intent) = events.iter().find(|ev| {
+        ev.kind == "worker.message.attempted"
+            && ev.node_id.as_ref() == Some(node_id)
+            && ev.data["adapter"] == crate::run::message::CLAUDE_INBOX_ADAPTER
+            && ev.data["message_id"].as_str() == Some(message_id)
+            && ev.data["attempt"].as_u64() == Some(u64::from(args.attempt))
+    }) else {
+        return Ok(false);
+    };
+    let tag = match crate::run::message_journal::body_tag(paths, message_id, prompt, false) {
+        Ok(tag) => tag,
+        Err(_) => return Ok(false),
+    };
+    if intent.data["body_tag"].as_str() != Some(tag.as_str()) {
+        return Ok(false);
+    }
+    if events.iter().any(|ev| {
+        ev.kind == "worker.message.receipt"
+            && ev.node_id.as_ref() == Some(node_id)
+            && ev.data["message_id"].as_str() == Some(message_id)
+    }) {
+        return Ok(true);
+    }
+    append_and_apply_unlocked(
+        lock,
+        paths,
+        "worker.message.receipt",
+        Some(node_id),
+        Some(message_id),
+        json!({
+            "message_id": message_id,
+            "attempt_seq": intent.seq,
+            "attempt": args.attempt,
+            "received_by_model": true,
+            "source": RECEIPT_SOURCE,
+        }),
+    )
+    .map_err(from_core)?;
+    Ok(true)
 }
 
 #[cfg(test)]

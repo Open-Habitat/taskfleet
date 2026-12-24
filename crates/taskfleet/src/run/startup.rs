@@ -400,6 +400,7 @@ mod tests {
             open_ask: None,
             last_ask: None,
             claude_session_id: None,
+            claude_inbox: None,
             pi_trust: None,
             resident: None,
         }

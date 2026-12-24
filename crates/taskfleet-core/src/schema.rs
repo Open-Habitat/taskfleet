@@ -1202,6 +1202,22 @@ pub struct TmuxRetentionPolicy {
     pub completed_window_max: u32,
 }
 
+/// Claude Code's recorded cross-session inbox for one worker attempt.
+///
+/// The socket path comes from `CLAUDE_CODE_MESSAGING_SOCKET`, which Claude Code
+/// exports to Taskfleet's own hooks. Optional and additive: older projections
+/// simply lack it and live steering is refused as before.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ClaudeInbox {
+    /// Worker attempt that bound the inbox.
+    pub attempt: u32,
+    /// Launcher-assigned Claude session that owns the inbox.
+    pub session_id: String,
+    /// Absolute socket path recorded from the hook environment.
+    pub socket: String,
+}
+
 /// Durable identity of one inert completed-worker display.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct RetainedDisplay {
@@ -1538,6 +1554,10 @@ pub struct Node {
     /// for runs created before the field existed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub claude_session_id: Option<String>,
+    /// Claude Code's cross-session inbox for this attempt, recorded by a hook.
+    /// Absent before the first hook, in bare mode, and for older runs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claude_inbox: Option<ClaudeInbox>,
     /// Pi trust resolution at the latest recorded worker launch, not a live store lookup.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pi_trust: Option<PiTrustDecision>,

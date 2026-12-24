@@ -31,7 +31,7 @@ use taskfleet_core::{
     append_and_apply_unlocked, read_node_opt, Manifest, Node, NodeId, RunLock, RunPaths,
 };
 
-mod journal;
+use super::message_journal as journal;
 
 use crate::error::CliError;
 use crate::run::resident::{self, ResidentLock};
@@ -98,9 +98,9 @@ pub struct Resumed {
 }
 
 #[derive(Clone, Copy)]
-pub(super) struct RoundModel<'a> {
-    pair: &'a str,
-    provider: &'a str,
+pub(crate) struct RoundModel<'a> {
+    pub(crate) pair: &'a str,
+    pub(crate) provider: &'a str,
 }
 
 impl<'a> RoundModel<'a> {
@@ -296,7 +296,7 @@ fn recorded_session(
     }
 }
 
-type ResumeReceipt = (String, u64, Resumed);
+pub(crate) type ResumeReceipt = (String, u64, Resumed);
 
 /// Display the latest launched round's override, not a pending launch intent.
 /// `run show` calls this under the same shared lock as its projection reads.
