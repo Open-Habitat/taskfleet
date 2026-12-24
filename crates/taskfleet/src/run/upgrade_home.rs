@@ -22,6 +22,13 @@ pub(super) use publication::is_native_inhibit;
 
 const MAX_PLAN: u64 = 1024 * 1024;
 
+/// Live supervisors hold their run locks briefly but often. Waiting a little
+/// keeps an ordinary tick from failing apply between its marker and reply.
+const APPLY_WAIT_SECS: u64 = 5;
+
+// Another state schema needs its own qualified edge, not this one.
+const _: () = assert!(STATE_SCHEMA_VERSION == 5);
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Plan {
@@ -259,11 +266,16 @@ fn supported(version: &str, owner: Owner) -> bool {
     match owner {
         Owner::Legacy => matches!(version, "0.28.0" | "0.28.1"),
         Owner::Four => version == "0.29.1",
+        // Every release since 0.30.0 writes schema 5. A list would refuse the
+        // live work of any predecessor that a release forgot to add.
         Owner::Native => {
-            matches!(
-                version,
-                "0.30.0" | "0.31.0" | "0.32.0" | "0.33.0" | "0.34.0" | "0.35.0"
-            ) || version == env!("CARGO_PKG_VERSION")
+            let parse = |v| semver::Version::parse(v).ok();
+            parse(version)
+                .zip(parse(env!("CARGO_PKG_VERSION")))
+                .is_some_and(|(v, target)| {
+                    v == target
+                        || (v.pre.is_empty() && v >= semver::Version::new(0, 30, 0) && v < target)
+                })
         }
     }
 }
@@ -436,13 +448,56 @@ fn evidence_free(path: &Path, scaffolding: &[&str]) -> Result<(), CliError> {
     })
 }
 
+/// Accept only what the owning gate's `--abandon-stale-creations` writes: it
+/// proved that nothing can still write the creation before moving it here. A
+/// caller-owned retry republishes the same ID, so an archived ID may also be
+/// a published run. Returns whether there is any archive.
+fn archives(root: &Path) -> Result<bool, CliError> {
+    #[derive(Deserialize)]
+    struct Record {
+        creation_id: String,
+        receipt_id: String,
+    }
+    let dir = upgrade_survey::abandoned_dir(root);
+    let mut any = false;
+    if !store::directory(&dir, false)? {
+        return Ok(false);
+    }
+    for entry in fs::read_dir(&dir).map_err(|e| io_failure(&dir, &e))? {
+        let path = entry.map_err(|e| io_failure(&dir, &e))?.path();
+        let id = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
+        let mut bytes = Vec::new();
+        let proved = RunId::parse_str(id).is_ok()
+            && path.symlink_metadata().is_ok_and(|m| m.is_dir())
+            && regular(&path.join("abandoned.json"))
+                .and_then(|f| f.take(MAX_PLAN).read_to_end(&mut bytes))
+                .is_ok()
+            && serde_json::from_slice::<Record>(&bytes)
+                .is_ok_and(|r| r.creation_id == id && RunId::parse_str(&r.receipt_id).is_ok());
+        if !proved {
+            return Err(refusal(
+                "unknown_state",
+                "archive has no abandonment record from the owning gate; preserve it and inspect",
+                &[],
+                &[&path],
+            ));
+        }
+        any = true;
+    }
+    Ok(any)
+}
+
 /// Key records are shared at the logical home; materialization leases live
 /// with their physical writer. A killed creator can leave a leased child
 /// before any staging directory appears.
-fn reservations(home: &Path, ids: Option<&BTreeMap<String, Owner>>) -> Result<(), CliError> {
+///
+/// Returns whether a schema-3 key outlives its creator without a run. Its
+/// first writer still owns the retry, so the router needs that writer's pin.
+fn reservations(home: &Path, ids: Option<&BTreeMap<String, Owner>>) -> Result<bool, CliError> {
     let dir = home.join("idempotency");
+    let mut unpublished_legacy = false;
     if !store::directory(&dir, false)? {
-        return Ok(());
+        return Ok(false);
     }
     for entry in fs::read_dir(&dir).map_err(|e| io_failure(&dir, &e))? {
         let entry = entry.map_err(|e| io_failure(&dir, &e))?;
@@ -508,10 +563,24 @@ fn reservations(home: &Path, ids: Option<&BTreeMap<String, Owner>>) -> Result<()
         if RunId::parse_str(id).is_err() {
             return Err(unknown());
         }
-        if !record.stale_run_ids.is_empty() || !ids.contains_key(id) {
+        // The survey already refused every staged creation. What remains of a
+        // provably dead creator is only the key, and the router sends its
+        // retry to the same writer whether or not the home is upgraded.
+        let published = ids.contains_key(id);
+        let creator_dead = || {
+            record
+                .creator
+                .as_ref()
+                .and_then(|c| c.materializer_lease_path.as_deref())
+                .is_some_and(|lease| {
+                    crate::idempotency::materializer_liveness(lease)
+                        == crate::idempotency::LeaseLiveness::Dead
+                })
+        };
+        if !(published && record.stale_run_ids.is_empty() || creator_dead()) {
             return Err(refusal(
                 "unfinished_create",
-                "reservation has unresolved creation evidence",
+                "creator of this reservation is not provably dead; repeat its create with the original writer",
                 &[id],
                 &[&path],
             ));
@@ -522,7 +591,7 @@ fn reservations(home: &Path, ids: Option<&BTreeMap<String, Owner>>) -> Result<()
             3 => Owner::Native,
             _ => return Err(unknown()),
         };
-        if ids.get(id) != Some(&owner) || record.structured_request.is_some() {
+        if ids.get(id).is_some_and(|found| *found != owner) || record.structured_request.is_some() {
             return Err(refusal(
                 "unknown_state",
                 "reservation does not match its store",
@@ -530,8 +599,9 @@ fn reservations(home: &Path, ids: Option<&BTreeMap<String, Owner>>) -> Result<()
                 &[&path],
             ));
         }
+        unpublished_legacy |= !published && owner == Owner::Legacy;
     }
-    Ok(())
+    Ok(unpublished_legacy)
 }
 
 struct Assessment<'a> {
@@ -540,7 +610,7 @@ struct Assessment<'a> {
     publication: Option<Stores>,
 }
 
-fn classify(plan: &Plan, locked: bool) -> Result<Assessment<'_>, CliError> {
+fn classify(plan: &Plan, locked: bool, wait_secs: u64) -> Result<Assessment<'_>, CliError> {
     let home = plan.home.as_path();
     let stores = store::load(home)?;
     store::validate_legacy_layout(home)?;
@@ -580,11 +650,11 @@ fn classify(plan: &Plan, locked: bool) -> Result<Assessment<'_>, CliError> {
                 }
             }
         }
-        evidence_free(&upgrade_survey::abandoned_dir(root), &[])?;
+        let archived = archives(root)?;
         if owner != Owner::Legacy {
             reservations(root, None)?;
         }
-        let survey = upgrade_survey::survey_home(root, owner.schema())?;
+        let survey = upgrade_survey::survey_home(root, owner.schema(), wait_secs)?;
         if !survey.unverifiable_runs.is_empty() {
             return Err(refusal(
                 "unknown_state",
@@ -619,8 +689,8 @@ fn classify(plan: &Plan, locked: bool) -> Result<Assessment<'_>, CliError> {
                 ));
             }
         }
-        has_legacy |= owner == Owner::Legacy && !survey.published.is_empty();
-        if owner == Owner::Legacy && survey.published.is_empty() {
+        has_legacy |= (archived || !survey.published.is_empty()) && owner == Owner::Legacy;
+        if owner == Owner::Legacy && survey.published.is_empty() && !archived {
             evidence_free(&taskfleet_core::staging_dir(root).join("pi-sessions"), &[])?;
         }
         for (id, schemas, executables) in survey
@@ -649,7 +719,7 @@ fn classify(plan: &Plan, locked: bool) -> Result<Assessment<'_>, CliError> {
         live += survey.live.len();
         waiting += survey.waiting_residents.len();
     }
-    reservations(home, Some(&ids))?;
+    has_legacy |= reservations(home, Some(&ids))?;
     if !locked {
         let lock_path = home.join(admission::FILE);
         if marker(home)?
@@ -667,7 +737,7 @@ fn classify(plan: &Plan, locked: bool) -> Result<Assessment<'_>, CliError> {
         if !ids.is_empty() || stores.is_some() {
             return Err(refusal(
                 "unknown_state",
-                "populated home has no admission lock; inspect with its original writer",
+                "populated home has no admission lock; run the original writer's `run upgrade-lock -- /bin/true` to establish it",
                 &[],
                 &[&lock_path],
             ));
@@ -787,7 +857,6 @@ pub(super) fn run(path: &Path, dry_run: bool, spec: &OutputSpec) -> Result<(), C
     if spec.file.is_some() || spec.format == OutputFormat::Text {
         return Err(invalid("upgrade-home requires JSON on stdout; use --json"));
     }
-    debug_assert_eq!(STATE_SCHEMA_VERSION, 5);
     let home = crate::home::logical_root()?;
     if crate::home::home_source()? != crate::home::HomeSource::CanonicalExplicit {
         return Err(invalid(
@@ -807,4 +876,19 @@ pub(super) fn run(path: &Path, dry_run: bool, spec: &OutputSpec) -> Result<(), C
         }
     })?;
     output::emit_envelope(&preview, spec, &[])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_earlier_schema_five_release_can_own_live_work() {
+        for version in ["0.30.0", "0.34.0", env!("CARGO_PKG_VERSION")] {
+            assert!(supported(version, Owner::Native), "{version}");
+        }
+        for version in ["0.29.1", "0.30.0-rc.1", "99.0.0", "current"] {
+            assert!(!supported(version, Owner::Native), "{version}");
+        }
+    }
 }

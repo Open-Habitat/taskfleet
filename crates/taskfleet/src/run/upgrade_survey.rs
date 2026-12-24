@@ -186,8 +186,8 @@ pub(super) fn survey(
 
 /// The home upgrade never takes resident operation locks (which may create
 /// files) or stops supervisors. It only needs a consistent, replay-free read.
-pub(super) fn survey_home(root: &Path, schema: u32) -> Result<Survey, CliError> {
-    survey_with(root, 0, Some(schema), true)
+pub(super) fn survey_home(root: &Path, schema: u32, wait_secs: u64) -> Result<Survey, CliError> {
+    survey_with(root, wait_secs, Some(schema), true)
 }
 
 fn survey_with(

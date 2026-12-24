@@ -75,6 +75,11 @@ fn active_pre_three_and_unpartitioned_four_are_not_admitted() {
 #[test]
 fn two_installers_have_one_publication_and_retry_the_same_plan() {
     let f = Fixture::new();
+    race(&f, "empty");
+    assert_eq!(fs::read_dir(f.home.join("formats")).unwrap().count(), 1);
+}
+
+fn race(f: &Fixture, before: &str) {
     let start = || {
         f.command(BIN)
             .args(f.upgrade_args())
@@ -89,7 +94,7 @@ fn two_installers_have_one_publication_and_retry_the_same_plan() {
         let out = child.wait_with_output().unwrap();
         if out.status.success() {
             let data = success(&out)["data"].clone();
-            created += u32::from(data["before"] == "empty");
+            created += u32::from(data["before"] == before);
             assert_eq!(data["state"], "done");
         } else {
             error(&out, 2, "busy");
@@ -97,8 +102,35 @@ fn two_installers_have_one_publication_and_retry_the_same_plan() {
     }
     assert_eq!(created, 1);
     assert_eq!(success(&f.apply())["data"]["before"], "isolated-5");
-    assert_eq!(fs::read_dir(f.home.join("formats")).unwrap().count(), 1);
     assert!(!f.home.join(MARKER).exists());
+}
+
+/// What a killed apply leaves on an empty home, in the marker's one encoding.
+/// The ignored release tests check the same endpoints with real kills.
+fn strand(f: &Fixture, published: bool) {
+    let policy = br#"{"four_writer":null,"legacy_writer":null}"#;
+    let sha = |bytes: &[u8]| format!("{:x}", Sha256::digest(bytes));
+    let marker = format!(
+        concat!(
+            r#"{{"upgrade_home":1,"operation":"0123456789abcdef0123456789abcdef","#,
+            r#""plan_sha256":"{}","uid":{},"home":{},"target_sha256":"{}","#,
+            r#""source":{{"four_policy":null,"four_continuation":null,"five_policy":null}},"#,
+            r#""target":{{"four_policy":null,"four_continuation":null,"five_policy":"{}"}},"#,
+            r#""required":{{}}}}"#
+        ),
+        sha(&fs::read(&f.plan).unwrap()),
+        unsafe { libc::geteuid() },
+        json!(f.home),
+        *TARGET_SHA,
+        sha(policy),
+    );
+    common::create_private_dir_all(&f.home);
+    common::write_private_file(&f.home.join(GATE), b"");
+    common::write_private_file(&f.home.join(MARKER), marker);
+    if published {
+        common::create_private_dir_all(&f.home.join("formats/5"));
+        common::write_private_file(&f.home.join(POLICY), policy);
+    }
 }
 
 fn artifact(path: &Path) -> String {
@@ -107,17 +139,18 @@ fn artifact(path: &Path) -> String {
 
 // Release archives are independently authenticated outside the test. The
 // binaries here are the extracted originals, never wrappers claiming a version.
-fn releases() -> Option<BTreeMap<&'static str, PathBuf>> {
-    let dir = PathBuf::from(std::env::var_os("TASKFLEET_TEST_UPGRADE_RELEASES")?);
-    Some(
-        ["0.28.1", "0.29.1", "0.33.0", "0.34.0"]
-            .into_iter()
-            .map(|version| {
-                let file = dir.join(version).join("taskfleet").canonicalize().unwrap();
-                (version, file)
-            })
-            .collect(),
-    )
+fn releases() -> BTreeMap<&'static str, PathBuf> {
+    let dir = PathBuf::from(
+        std::env::var_os("TASKFLEET_TEST_UPGRADE_RELEASES")
+            .expect("directory with <version>/taskfleet for each qualified release"),
+    );
+    ["0.28.1", "0.29.1", "0.33.0", "0.34.0"]
+        .into_iter()
+        .map(|version| {
+            let file = dir.join(version).join("taskfleet").canonicalize().unwrap();
+            (version, file)
+        })
+        .collect()
 }
 
 fn plan(f: &Fixture, releases: &BTreeMap<&str, PathBuf>, source: &str) {
@@ -249,7 +282,15 @@ fn wait_event(history: &Path, kind: &str, count: usize) {
 // Releases all use the original generated launchers, supervisors and Git
 // transactions. Only the harness, workmux/tmux and user-manager boundaries
 // are fixture-backed. Both rounds record the real launch argv.
-fn live_release(source: &str, releases: &BTreeMap<&str, PathBuf>, resident: bool) {
+//
+// `killed` stops the first apply just before (false) or after (true) the
+// policy is visible, and lets the old worker finish behind the fence.
+fn live_release(
+    source: &str,
+    releases: &BTreeMap<&str, PathBuf>,
+    resident: bool,
+    killed: Option<bool>,
+) {
     let f = Fixture::new();
     let tools = common::NativeSpawnTools::new();
     let repo = tools.repo_path();
@@ -344,8 +385,83 @@ fn live_release(source: &str, releases: &BTreeMap<&str, PathBuf>, resident: bool
         surveyed["data"][if resident { "waiting" } else { "live" }],
         if resident { 1 } else { 2 }
     );
+    let finish = || {
+        fs::write(worktree.join("fixture.txt"), "old work\n").unwrap();
+        git(&worktree, &["add", "-A"]);
+        git(
+            &worktree,
+            &[
+                "-c",
+                "user.name=Fixture",
+                "-c",
+                "user.email=test@example.invalid",
+                "commit",
+                "-qm",
+                "old work",
+            ],
+        );
+        let report = ctrl.join("report.json");
+        fs::write(&report, br#"{"success":true,"summary":"old work"}"#).unwrap();
+        success(&fixture_call(
+            old,
+            &[
+                "run",
+                "merge",
+                run,
+                "--report-file",
+                report.to_str().unwrap(),
+                "--json",
+            ],
+        ));
+        wait_event(&history, "node.report", 1);
+        if !resident {
+            fs::write(ctrl.join("exit-0"), "exit").unwrap();
+        }
+        assert_eq!(git(repo, &["show", "main:fixture.txt"]), "old work");
+        wait_for(
+            || {
+                success(&fixture_call(old, &["run", "show", run, "--json"]))["data"]["status"]
+                    == "done"
+            },
+            "old supervisor roll-up",
+        );
+    };
+    if let Some(published) = killed {
+        kill_apply(&f, published);
+        let fence = fs::read(f.home.join(MARKER)).unwrap();
+        let fenced = |exe: &Path| {
+            create(&f, exe, repo, "fenced")
+                .args(["--agent-owner", "caller"])
+                .output()
+                .unwrap()
+        };
+        error(&fenced(old), 2, "upgrade_inhibited");
+        assert!(!fenced(target).status.success());
+        if resident {
+            let refused = fixture_call(old, &["run", "message", run, "too early", "--json"]);
+            error(&refused, 2, "upgrade_inhibited");
+            assert_eq!(histories(&f.home), baseline);
+        } else {
+            finish();
+        }
+        assert_eq!(fs::read(f.home.join(MARKER)).unwrap(), fence);
+        check_old_prefixes(&f.home, &baseline, 2);
+    }
+    let baseline = if killed.is_some() {
+        wait_event(&history, "supervisor.exited", usize::from(!resident));
+        histories(&f.home)
+    } else {
+        baseline
+    };
     let applied = retry_busy(|| f.apply());
-    assert_eq!(applied["data"]["before"], before);
+    assert_eq!(
+        applied["data"]["before"],
+        if killed == Some(true) {
+            "isolated-5"
+        } else {
+            before
+        }
+    );
     assert_eq!(applied["data"]["state"], "done");
     if source == "0.28.1" {
         assert!(!f.home.join("formats/4").exists());
@@ -425,45 +541,9 @@ fn live_release(source: &str, releases: &BTreeMap<&str, PathBuf>, resident: bool
         fs::write(ctrl.join("exit-1"), "exit").unwrap();
         wait_event(&history, "worker.exited", 2);
     }
-    fs::write(worktree.join("fixture.txt"), "old work\n").unwrap();
-    git(&worktree, &["add", "-A"]);
-    git(
-        &worktree,
-        &[
-            "-c",
-            "user.name=Fixture",
-            "-c",
-            "user.email=test@example.invalid",
-            "commit",
-            "-qm",
-            "old work",
-        ],
-    );
-    let report = ctrl.join("report.json");
-    fs::write(&report, br#"{"success":true,"summary":"old work"}"#).unwrap();
-    success(&fixture_call(
-        old,
-        &[
-            "run",
-            "merge",
-            run,
-            "--report-file",
-            report.to_str().unwrap(),
-            "--json",
-        ],
-    ));
-    wait_event(&history, "node.report", 1);
-    if !resident {
-        fs::write(ctrl.join("exit-0"), "exit").unwrap();
+    if resident || killed.is_none() {
+        finish();
     }
-    assert_eq!(git(repo, &["show", "main:fixture.txt"]), "old work");
-    wait_for(
-        || {
-            success(&fixture_call(target, &["run", "show", run, "--json"]))["data"]["status"]
-                == "done"
-        },
-        "old supervisor roll-up",
-    );
     check_old_prefixes(&f.home, &baseline, expected_count);
     assert_eq!(
         fs::read_to_string(unrelated.join("keep.txt")).unwrap(),
@@ -482,8 +562,13 @@ fn live_release(source: &str, releases: &BTreeMap<&str, PathBuf>, resident: bool
         );
     }
     eprintln!(
-        "released {source}, {before}: {} kept original store and event prefix",
-        if resident { "resident" } else { "live worker" }
+        "released {source}, {before}: {} kept original store and event prefix{}",
+        if resident { "resident" } else { "live worker" },
+        match killed {
+            None => "",
+            Some(false) => " across a kill before publication",
+            Some(true) => " across a kill after publication",
+        }
     );
 }
 
@@ -504,14 +589,21 @@ fn retry_busy(mut call: impl FnMut() -> Output) -> Value {
 }
 
 #[test]
+#[ignore = "needs strace and TASKFLEET_TEST_UPGRADE_RELEASES"]
 fn released_writers_finish_live_work_and_resume_waiting_residents() {
-    let Some(releases) = releases() else { return };
+    let releases = releases();
     for (release, exe) in &releases {
         let f = Fixture::new();
         let out = success(&f.command(exe).args(["version", "--json"]).output().unwrap());
         assert_eq!(out["data"]["version"], *release);
         for resident in [false, true] {
-            live_release(release, &releases, resident);
+            live_release(release, &releases, resident, None);
+            // An isolated-5 home has nothing to publish, so nothing to fence.
+            if matches!(*release, "0.28.1" | "0.29.1") {
+                for published in [false, true] {
+                    live_release(release, &releases, resident, Some(published));
+                }
+            }
         }
     }
 }
@@ -526,6 +618,16 @@ const BOUNDARIES: &str = "fsync,rename,renameat,renameat2,unlink,unlinkat,mkdir,
 struct Boundary(String, usize);
 
 fn trace(f: &Fixture, fault: Option<&Boundary>) -> (Output, Vec<(Boundary, String)>) {
+    let mut apply = f.command(BIN);
+    apply.args(f.upgrade_args());
+    trace_command(f, &apply, fault)
+}
+
+fn trace_command(
+    f: &Fixture,
+    traced: &Command,
+    fault: Option<&Boundary>,
+) -> (Output, Vec<(Boundary, String)>) {
     let trace = f.root.path().join("trace");
     let mut cmd = f.command("/usr/bin/strace");
     cmd.args(["-qq", "-s", "8192", "-o"])
@@ -537,7 +639,11 @@ fn trace(f: &Fixture, fault: Option<&Boundary>) -> (Output, Vec<(Boundary, Strin
             &format!("inject={name}:signal=SIGKILL:when={ordinal}"),
         ]);
     }
-    let out = cmd.arg(BIN).args(f.upgrade_args()).output().unwrap();
+    let out = cmd
+        .arg(traced.get_program())
+        .args(traced.get_args())
+        .output()
+        .unwrap();
     let mut counts = BTreeMap::new();
     let lines = fs::read_to_string(trace)
         .unwrap()
@@ -556,7 +662,13 @@ fn trace(f: &Fixture, fault: Option<&Boundary>) -> (Output, Vec<(Boundary, Strin
 }
 
 fn stop(f: &Fixture, boundary: &Boundary) {
-    let (out, _) = trace(f, Some(boundary));
+    let mut apply = f.command(BIN);
+    apply.args(f.upgrade_args());
+    stop_command(f, &apply, boundary);
+}
+
+fn stop_command(f: &Fixture, traced: &Command, boundary: &Boundary) {
+    let (out, _) = trace_command(f, traced, Some(boundary));
     // Depending on strace, tracee SIGKILL propagates as a signal or 128+9.
     assert!(
         out.status.signal() == Some(9) || out.status.code() == Some(137),
@@ -565,33 +677,211 @@ fn stop(f: &Fixture, boundary: &Boundary) {
     assert!(out.stdout.is_empty(), "published reply before {boundary:?}");
 }
 
-fn trace_with_marker(f: &Fixture, after_publication: bool) {
+fn find(calls: &[(Boundary, String)], call: &str, path: &str) -> Boundary {
+    let found = calls
+        .iter()
+        .find(|(b, line)| b.0.starts_with(call) && line.contains(path));
+    found
+        .unwrap_or_else(|| panic!("no {call} of {path}"))
+        .0
+        .clone()
+}
+
+fn kill_apply(f: &Fixture, after_publication: bool) {
     let fresh = Fixture::new();
     let (out, calls) = trace(&fresh, None);
     success(&out);
-    let (boundary, _) = calls
-        .iter()
-        .find(|(b, line)| {
-            if after_publication {
-                b.0.starts_with("unlink") && line.contains(MARKER)
-            } else {
-                b.0.starts_with("rename") && line.contains(".policy-pending-")
-            }
-        })
-        .unwrap();
-    stop(f, boundary);
+    let boundary = if after_publication {
+        find(&calls, "unlink", MARKER)
+    } else {
+        find(&calls, "rename", ".policy-pending-")
+    };
+    stop(f, &boundary);
     assert!(f.home.join(MARKER).is_file());
     assert_eq!(f.home.join(POLICY).exists(), after_publication);
 }
 
+fn source_repo(f: &Fixture) -> PathBuf {
+    let repo = f.root.path().join("source");
+    fs::create_dir(&repo).unwrap();
+    git(&repo, &["init", "-qb", "main"]);
+    git(
+        &repo,
+        &[
+            "-c",
+            "user.name=Fixture",
+            "-c",
+            "user.email=test@example.invalid",
+            "commit",
+            "--allow-empty",
+            "-qm",
+            "base",
+        ],
+    );
+    repo
+}
+
+// The live fixture checks genuine continuation. Settled history lets the
+// crash matrix compare bytes that no supervisor is still appending to.
+fn settled_run(f: &Fixture, exe: &Path) {
+    let repo = source_repo(f);
+    let data = success(
+        &create(f, exe, &repo, "before")
+            .args(["--agent-owner", "caller"])
+            .output()
+            .unwrap(),
+    );
+    let dir = Path::new(data["data"]["dir"].as_str().unwrap());
+    success(
+        &f.command(exe)
+            .args(["run", "cancel", id(&data)])
+            .args(["--settlement-key", "settle-fixture"])
+            .args(["--note", "settled before the upgrade rehearsal", "--json"])
+            .output()
+            .unwrap(),
+    );
+    wait_event(&dir.join("events.jsonl"), "supervisor.exited", 1);
+}
+
+/// Kill a real 0.28.1 creator, then follow the documented recovery. Its key
+/// must still belong to it, and must create exactly one run.
 #[test]
-fn repeated_crashes_preserve_owner_and_verify_exact_endpoints() {
-    if std::env::var_os("TASKFLEET_TEST_UPGRADE_CRASHES").is_none() {
-        return;
+#[ignore = "needs strace and TASKFLEET_TEST_UPGRADE_RELEASES"]
+fn a_killed_original_creator_does_not_lock_the_home_out() {
+    let releases = releases();
+    let old = &releases["0.28.1"];
+    for staged in [false, true] {
+        let make = || {
+            let f = Fixture::new();
+            setup_store(&f, &releases, "0.28.1");
+            plan(&f, &releases, "0.28.1");
+            let repo = source_repo(&f);
+            let mut cmd = create(&f, old, &repo, "killed");
+            cmd.args(["--agent-owner", "caller"]);
+            (f, repo, cmd)
+        };
+        let (twin, _, cmd) = make();
+        let (out, calls) = trace_command(&twin, &cmd, None);
+        success(&out);
+        let boundary = if staged {
+            find(&calls, "rename", ".creating/runs/")
+        } else {
+            find(&calls, "mkdir", ".creating/runs/")
+        };
+        let (f, repo, cmd) = make();
+        stop_command(&f, &cmd, &boundary);
+        let stage = f.home.join(".creating/runs");
+        assert_eq!(fs::read_dir(&stage).unwrap().count(), usize::from(staged));
+        assert!(histories(&f.home).is_empty());
+        if staged {
+            let before = tree(&f.home);
+            let err = error(&f.apply(), 2, "unfinished_create");
+            assert_eq!(err["error"]["details"]["inhibited"], false);
+            assert_eq!(tree(&f.home), before);
+            success(
+                &f.command(old)
+                    .args(["run", "upgrade-lock", "--abandon-stale-creations"])
+                    .args(["--json", "--", "/bin/true"])
+                    .output()
+                    .unwrap(),
+            );
+        }
+        let applied = success(&f.apply());
+        assert_eq!(applied["data"]["before"], "legacy-3");
+        assert_eq!(applied["data"]["required"], json!([old]));
+        let retry = || {
+            let mut cmd = create(&f, Path::new(BIN), &repo, "killed");
+            success(&cmd.args(["--agent-owner", "caller"]).output().unwrap())
+        };
+        let first = retry();
+        assert_eq!(id(&retry()), id(&first));
+        assert!(f.home.join("runs").join(id(&first)).is_dir());
+        assert_eq!(histories(&f.home).len(), 1);
+        assert_eq!(success(&f.apply())["data"]["state"], "done");
     }
+}
+
+/// History older than the admission lock: the refusal's own advice must work.
+#[test]
+#[ignore = "needs strace and TASKFLEET_TEST_UPGRADE_RELEASES"]
+fn a_populated_home_without_an_admission_lock_can_follow_the_advice() {
+    let releases = releases();
+    let old = &releases["0.28.1"];
+    let f = Fixture::new();
+    setup_store(&f, &releases, "0.28.1");
+    plan(&f, &releases, "0.28.1");
+    settled_run(&f, old);
+    fs::remove_file(f.home.join(GATE)).unwrap();
+    let history = histories(&f.home);
+    let before = tree(&f.home);
+    error(&f.apply(), 2, "unknown_state");
+    assert_eq!(tree(&f.home), before);
+    success(
+        &f.command(old)
+            .args(["run", "upgrade-lock", "--json", "--", "/bin/true"])
+            .output()
+            .unwrap(),
+    );
+    assert_eq!(success(&f.apply())["data"]["before"], "legacy-3");
+    assert_eq!(histories(&f.home), history);
+}
+
+/// Neither side may clear, or read past, the other's marker.
+#[test]
+#[ignore = "needs strace and TASKFLEET_TEST_UPGRADE_RELEASES"]
+fn released_gates_and_this_one_leave_each_others_markers_alone() {
+    let releases = releases();
+    let recover = [
+        "run",
+        "upgrade-lock",
+        "--recover",
+        "--confirm-quiescent",
+        "--json",
+        "--",
+        "/bin/true",
+    ];
+    let init: &[&str] = &["run", "init-isolated", "--json"];
     for published in [false, true] {
         let f = Fixture::new();
-        trace_with_marker(&f, published);
+        kill_apply(&f, published);
+        let before = tree(&f.home);
+        for (version, exe) in &releases {
+            for args in [&recover[..], init] {
+                let out = f.command(exe).args(args).output().unwrap();
+                assert!(!out.status.success(), "{version} {args:?}: {out:?}");
+                // The command may log its refusal, but touches nothing else.
+                let after = tree(&f.home);
+                assert!(before.iter().all(|entry| after.contains(entry)));
+                assert!(after
+                    .iter()
+                    .filter(|entry| !before.contains(entry))
+                    .all(|(path, ..)| path.starts_with(f.home.join("logs"))));
+            }
+        }
+        assert_eq!(success(&f.apply())["data"]["state"], "done");
+    }
+    let start = |f: &Fixture| {
+        let mut cmd = f.command(&releases["0.34.0"]);
+        cmd.args(init);
+        cmd
+    };
+    let twin = Fixture::new();
+    let (out, calls) = trace_command(&twin, &start(&twin), None);
+    success(&out);
+    let f = Fixture::new();
+    stop_command(&f, &start(&f), &find(&calls, "rename", ".policy-pending-"));
+    let before = tree(&f.home);
+    error(&f.apply(), 2, "foreign_inhibit");
+    assert_eq!(tree(&f.home), before);
+    success(&start(&f).output().unwrap());
+    assert_eq!(success(&f.apply())["data"]["before"], "isolated-5");
+}
+
+#[test]
+fn interrupted_apply_preserves_owner_and_verifies_exact_endpoints() {
+    for published in [false, true] {
+        let f = Fixture::new();
+        strand(&f, published);
         let original = fs::read(&f.plan).unwrap();
         let mut changed = original.clone();
         changed.push(b'\n');
@@ -634,28 +924,34 @@ fn repeated_crashes_preserve_owner_and_verify_exact_endpoints() {
         assert_eq!(err["error"]["details"]["inhibited"], published);
         assert!(stage.exists());
         fs::remove_dir(&stage).unwrap(); // operator settles the fixture
+                                         // Same rule for evidence that nobody can classify.
+        if !published {
+            strand(&f, published);
+            let unknown = f
+                .home
+                .join("abandoned-creations")
+                .join(taskfleet_core::new_run_id());
+            common::create_private_dir_all(&unknown);
+            let err = error(&f.apply(), 2, "unknown_state");
+            assert_eq!(err["error"]["details"]["inhibited"], false);
+            fs::remove_dir(&unknown).unwrap();
+        }
         assert_eq!(success(&f.apply())["data"]["state"], "done");
         assert!(!f.home.join(MARKER).exists());
     }
 }
 
 #[test]
+#[ignore = "needs strace and TASKFLEET_TEST_UPGRADE_RELEASES"]
 fn released_source_homes_survive_sigkill_at_publication_boundaries() {
-    if std::env::var_os("TASKFLEET_TEST_UPGRADE_CRASHES").is_none() {
-        return;
-    }
-    let inventory = releases();
+    let releases = &releases();
     for mode in ["empty", "legacy-3", "isolated-4", "late-3", "current"] {
-        if mode != "empty" && inventory.is_none() {
-            continue;
-        }
         let make = || {
             let mut f = Fixture::new();
             if mode == "empty" {
                 f.home = f.home.join("nested/home");
                 f.write_plan(&f.empty_plan());
             } else {
-                let releases = inventory.as_ref().unwrap();
                 let (version, writer) = match mode {
                     "legacy-3" => ("0.28.1", "0.28.1"),
                     "isolated-4" => ("0.29.1", "0.29.1"),
@@ -664,53 +960,13 @@ fn released_source_homes_survive_sigkill_at_publication_boundaries() {
                 };
                 setup_store(&f, releases, version);
                 plan(&f, releases, version);
-                let repo = f.root.path().join("source");
-                fs::create_dir(&repo).unwrap();
-                git(&repo, &["init", "-qb", "main"]);
-                git(
-                    &repo,
-                    &[
-                        "-c",
-                        "user.name=Fixture",
-                        "-c",
-                        "user.email=test@example.invalid",
-                        "commit",
-                        "--allow-empty",
-                        "-qm",
-                        "base",
-                    ],
-                );
-                let exe = &releases[writer];
-                let data = success(
-                    &create(&f, exe, &repo, "before")
-                        .args(["--agent-owner", "caller"])
-                        .output()
-                        .unwrap(),
-                );
-                let old = id(&data);
-                let dir = Path::new(data["data"]["dir"].as_str().unwrap());
-                // The live fixture separately checks genuine continuation;
-                // use settled history here so a supervisor cannot change the
-                // bytes being compared while strace kills the installer.
-                success(
-                    &f.command(exe)
-                        .args([
-                            "run",
-                            "cancel",
-                            old,
-                            "--settlement-key",
-                            "settle-fixture",
-                            "--note",
-                            "settled before the upgrade rehearsal",
-                            "--json",
-                        ])
-                        .output()
-                        .unwrap(),
-                );
-                wait_event(&dir.join("events.jsonl"), "supervisor.exited", 1);
+                settled_run(&f, &releases[writer]);
             }
             f
         };
+        if mode == "legacy-3" {
+            race(&make(), mode);
+        }
         let f = make();
         let (out, steps) = trace(&f, None);
         success(&out);

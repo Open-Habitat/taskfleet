@@ -295,6 +295,31 @@ fn unfinished_creates_and_archives_are_not_an_empty_home() {
     fs::remove_dir(&stage).unwrap();
     common::create_private_dir_all(&f.home.join("abandoned-creations").join(&id));
     error(&f.preview(), 2, "unknown_state");
+    // Even a proved archive shows that a writer was here before.
+    archive(&f.home.join("abandoned-creations"), &id);
+    error(&f.preview(), 2, "unsupported_origin");
+}
+
+/// The record that `--abandon-stale-creations` leaves beside a moved creation.
+fn archive(archives: &Path, id: &str) {
+    let dir = archives.join(id);
+    common::create_private_dir_all(&dir.join("run"));
+    let record = json!({"creation_id": id, "receipt_id": taskfleet_core::new_run_id()});
+    fs::write(dir.join("abandoned.json"), record.to_string()).unwrap();
+}
+
+#[test]
+fn proved_archives_do_not_lock_out_an_isolated_home() {
+    let f = Fixture::new();
+    let (run, _) = f.seed_native();
+    let archives = f.home.join("formats/5/abandoned");
+    // A caller-owned retry publishes under its archived ID.
+    for id in [&run, &taskfleet_core::new_run_id()] {
+        archive(&archives, id);
+    }
+    let before = tree(&f.home);
+    assert_eq!(success(&f.apply())["data"]["state"], "done");
+    assert_eq!(tree(&f.home), before);
 }
 
 #[test]

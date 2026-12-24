@@ -210,6 +210,7 @@ pub(super) fn upgrade<'a>(
     let home = &plan.home;
     let path = home.join(admission::INHIBIT);
     let gate = admission::observe(home)?;
+    let wait = if dry { 0 } else { APPLY_WAIT_SECS };
     if gate.is_none() && marker(home)? {
         // A protocol owner always held the permanent inode before publishing.
         let pending = read(home)?;
@@ -227,11 +228,11 @@ pub(super) fn upgrade<'a>(
     }
     let gate = match gate {
         Some(gate) => gate,
-        None if dry => return Ok(classify(plan, false)?.view),
+        None if dry => return Ok(classify(plan, false, wait)?.view),
         None => {
             // Never fabricate a missing lock for a populated home. Repeat the
             // same survey under the resulting inode before the first change.
-            classify(plan, false)?;
+            classify(plan, false, wait)?;
             admission::establish(home)?
         }
     };
@@ -248,7 +249,7 @@ pub(super) fn upgrade<'a>(
         }
         return resume(plan, dry, &record, &bytes);
     }
-    let assessment = classify(plan, true)?;
+    let assessment = classify(plan, true, wait)?;
     if dry {
         return Ok(assessment.view);
     }
@@ -293,18 +294,21 @@ fn resume<'a>(
         return Err(changed(home));
     }
     let retained = verify_saved(plan, record)?;
-    let assessment = match classify(plan, true) {
+    let assessment = match classify(plan, true, if dry { 0 } else { APPLY_WAIT_SECS }) {
         Ok(assessment) => assessment,
         // The source store layout, policy bytes and recorded artifacts
         // still define the original routes. Let that owner settle blocked
-        // work if doing so requires admission. An uncertain read or missing
-        // continuation never earns an unblock, even at source.
+        // work: reattach and resume need the admission that we fence. A
+        // first attempt refused the same way leaves exactly this state. A
+        // busy read, an I/O fault or a missing continuation settles nothing.
         Err(err)
             if !dry
                 && at_source
                 && matches!(
                     err.code.as_str(),
                     "unfinished_create"
+                        | "unknown_state"
+                        | "unsupported_origin"
                         | "upgrade_state_unverifiable"
                         | "upgrade_state_schema_incompatible"
                 ) =>
@@ -365,7 +369,7 @@ fn complete<'a>(
     }
     sync_endpoint(home, stores.as_ref())?;
     let retained = verify_saved(plan, record)?;
-    let assessment = classify(plan, true)?;
+    let assessment = classify(plan, true, APPLY_WAIT_SECS)?;
     if assessment.publication.is_some() {
         return Err(changed(home));
     }

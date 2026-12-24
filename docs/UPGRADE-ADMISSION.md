@@ -42,26 +42,46 @@ an empty home, enroll authenticated 0.28.1 directly from unpartitioned schema
 3 without creating a schema-4 store, or upgrade an isolated-4 home while
 retaining its 0.29.1 writer. It can also verify an already-isolated-5 home and
 enroll a qualified late schema-3 writer without replacing an existing pin.
-Do not mix in unpartitioned schema 4 or 5 or active pre-3 work. Keep
-all `data.required` paths, links and targets across preview and every attempt;
-no reply is permission to prune. An installer must keep its own durable
-entry guard closed until it receives `done` and retain the same plan bytes,
-operation ID and executable bytes for retry.
+Unpartitioned schema 4 (0.29.0) or 5 and active pre-3 work are refused.
+Keep all `data.required` paths, links and targets across preview and every
+attempt; no reply is permission to prune. An installer must keep its own
+durable entry guard closed until it receives `done` and retain the same plan
+bytes, operation ID and executable bytes for retry.
 
 If interrupted, or if the reply is lost, repeat apply with that same plan.
-`busy` is retryable. If `inhibited:true`, start, reattach and resident resume
-can be blocked even though existing workers can still report and merge.
-Restore any reported missing paths to their original bytes; do not generate
-another operation or delete the marker. At the unchanged source the router
-can release its own fence with a refusal so the original writer can settle
-work. At the published target it keeps the fence if it cannot verify the
-home. If the recorded evidence cannot be restored, preserve it for operator
-reconciliation. Unknown archival or staging evidence is not admitted by
-this command; keep it and use the owning release's recovery procedure. If that procedure
-archives evidence, use the historical activation path below rather than
-expecting the native gate to certify that archive.
-`foreign_inhibit` means to recover with the original gate and its evidence,
-not with `upgrade-home`.
+`busy` is retryable. While `error.details.inhibited` is true, starts, reattach
+and resident resume are blocked, but existing workers still report and merge
+and waiting residents keep their session. Do not generate another operation or
+delete the marker.
+
+| Refusal | What to do |
+| --- | --- |
+| `busy`, `io_uncertain` | Resolve any I/O fault, then repeat. |
+| `unfinished_create` | Let the creator finish, or repeat its create with the same key. If it was killed, run the **original** release's `run upgrade-lock --abandon-stale-creations --json -- /bin/true`, adding its live-run flags if work is running. Then repeat. |
+| `continuity_missing` | Restore the named paths to their original bytes, then repeat. |
+| `unknown_state`: no admission lock | Run the original release's `run upgrade-lock --json -- /bin/true`, then repeat. |
+| `unknown_state`, `unsupported_origin` | Inspect the named runs and paths with the original writer. Settle the work or keep the home on its original installation. |
+| `plan_changed` | Restore the exact plan bytes and target that started the operation. |
+| `foreign_inhibit` | Finish with the gate and evidence that wrote the marker. Neither this command nor an older gate can clear the other's marker. |
+
+A refusal at the unchanged source clears this command's own fence, so the
+original writer can settle the work. Uncertain reads, I/O faults and missing
+artifacts keep it. After publication the fence stays until the home verifies;
+if its evidence cannot be restored, preserve it for operator reconciliation.
+Archives made by `--abandon-stale-creations` are kept and do not block a later
+upgrade. A key whose creator was killed stays with its original writer.
+
+These edges were exercised with the published 0.28.1, 0.29.1, 0.33.0 and
+0.34.0 Linux binaries, on amd64 natively and on arm64 under full-system
+emulation (an emulated CPU with a real arm64 kernel and ext4): SIGKILL around
+every sync, rename, mkdir and marker change; two installers at once; a live
+worker that merges and a waiting resident that resumes, both across a killed
+apply; and keyed retries. The user manager, tmux and agent harness were
+stand-ins. Physical power loss and native arm64 hardware were not tested. The
+same tests run with `cargo test --release -p taskfleet --test upgrade_home --
+--include-ignored`, with `strace` installed and
+`TASKFLEET_TEST_UPGRADE_RELEASES` naming a directory that holds
+`<version>/taskfleet` for each release.
 
 ## Activating isolated schema 5 on Linux
 
