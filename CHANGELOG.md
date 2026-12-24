@@ -9,7 +9,7 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
-- `taskfleet run upgrade-home --dry-run` previews a Linux home upgrade and identifies retained executable paths or blockers without changing the home. Apply is not supported.
+- `taskfleet run upgrade-home --plan FILE --json` applies or resumes a Linux home upgrade without moving run state. Add `--dry-run` to check the plan and list retained executable paths without changing the home.
 
 ### Changed
 

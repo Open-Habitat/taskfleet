@@ -18,12 +18,16 @@ its parent exits. The lock is not process-tree containment. A nonzero exit
 also leaves admission inhibited, even if the installation looks unchanged.
 Keep activation synchronous; no detached installers or post-exit writes.
 
-## Preview an installer plan on Linux
+## Preview and apply an installer plan on Linux
 
-`TASKFLEET_HOME="$canonical_home" "$target" run upgrade-home --plan "$plan" --dry-run --json`
-checks the installer’s authenticated v1 plan and the existing stores without
-creating a home, lock or log, replaying events, or stopping workers. Run it as
-the bound non-root account. The installer must authenticate the target and the
+```sh
+TASKFLEET_HOME="$canonical_home" "$target" run upgrade-home --plan "$plan" --dry-run --json
+TASKFLEET_HOME="$canonical_home" "$target" run upgrade-home --plan "$plan" --json
+```
+
+Preview checks the installer’s authenticated v1 plan and the existing stores
+without creating a home, lock or log, replaying events, or stopping workers.
+Run both calls as the bound non-root account. The installer must authenticate the target and the
 artifact inventory, establish the source writer and mount identity, and exclude
 incompatible writers; run schemas alone do not prove origin. The plan is
 strict JSON: `version: 1`, a 32-digit lowercase hex `operation`, integer
@@ -32,10 +36,32 @@ strict JSON: `version: 1`, a 32-digit lowercase hex `operation`, integer
 `null` on first install). Digests have 64 hex digits. Keep the plan and all
 verified artifacts unchanged for the operation.
 
-The result predicts the destination and lists executable paths to retain. It
-is not an admission result or permission to prune, and a busy snapshot can be
-retried. Use the existing gates below for activation and for any existing
-inhibit. Apply and direct publication over a legacy home are not available.
+Only apply with `data.state: "done"` admits the home. Apply publishes the
+schema-5 policy without moving or rewriting runs. It can select schema 5 on
+an empty home, enroll authenticated 0.28.1 directly from unpartitioned schema
+3 without creating a schema-4 store, or upgrade an isolated-4 home while
+retaining its 0.29.1 writer. It can also verify an already-isolated-5 home and
+enroll a qualified late schema-3 writer without replacing an existing pin.
+Do not mix in unpartitioned schema 4 or 5 or active pre-3 work. Keep
+all `data.required` paths, links and targets across preview and every attempt;
+no reply is permission to prune. An installer must keep its own durable
+entry guard closed until it receives `done` and retain the same plan bytes,
+operation ID and executable bytes for retry.
+
+If interrupted, or if the reply is lost, repeat apply with that same plan.
+`busy` is retryable. If `inhibited:true`, start, reattach and resident resume
+can be blocked even though existing workers can still report and merge.
+Restore any reported missing paths to their original bytes; do not generate
+another operation or delete the marker. At the unchanged source the router
+can release its own fence with a refusal so the original writer can settle
+work. At the published target it keeps the fence if it cannot verify the
+home. If the recorded evidence cannot be restored, preserve it for operator
+reconciliation. Unknown archival or staging evidence is not admitted by
+this command; keep it and use the owning release's recovery procedure. If that procedure
+archives evidence, use the historical activation path below rather than
+expecting the native gate to certify that archive.
+`foreign_inhibit` means to recover with the original gate and its evidence,
+not with `upgrade-home`.
 
 ## Activating isolated schema 5 on Linux
 
@@ -95,8 +121,9 @@ initialization or activation actually succeeded before selecting the router.
 
 ### Staged 0.29.1 → 0.30 upgrade
 
-The supported edge is from authenticated **0.29.1 with an active isolated-4
-policy**. There is no direct 0.28.x → 0.30 transition. The published 0.29.0
+For this historical gate the supported edge is from authenticated **0.29.1
+with an active isolated-4 policy**. This command does not offer a direct
+0.28.x → 0.30 transition. The published 0.29.0
 wrote schema 4 in `runs/`, not `formats/4/records/`; its unpartitioned state
 is not an eligible origin. Development homes with unpartitioned 5 are also not
 eligible. Keep standalone mode to a single compatible writer family; the

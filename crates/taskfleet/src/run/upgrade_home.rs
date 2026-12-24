@@ -1,4 +1,4 @@
-//! Installer-facing ADR 0008 classifier. The installer authenticates the
+//! Installer-facing ADR 0008 classifier and admission transaction. The installer authenticates the
 //! inventory (including version and origin) and holds its own launch guard.
 //! Home records can name an artifact, but never authenticate one.
 
@@ -15,7 +15,10 @@ use taskfleet_core::{RunId, STATE_SCHEMA_VERSION};
 use super::{admission, upgrade_survey};
 use crate::error::CliError;
 use crate::output::{self, OutputFormat, OutputSpec};
-use crate::store::{self, Continuation, Owner, Stores};
+use crate::store::{self, Continuation, FivePolicy, Owner, Stores};
+
+mod publication;
+pub(super) use publication::is_native_inhibit;
 
 const MAX_PLAN: u64 = 1024 * 1024;
 
@@ -142,7 +145,7 @@ fn regular(path: &Path) -> io::Result<File> {
     Ok(file)
 }
 
-fn read_plan(path: &Path, home: &Path) -> Result<Plan, CliError> {
+fn read_plan(path: &Path, home: &Path) -> Result<(Plan, String), CliError> {
     if !absolute(path) {
         return Err(invalid("--plan must be a normalized absolute path"));
     }
@@ -212,7 +215,7 @@ fn read_plan(path: &Path, home: &Path) -> Result<Plan, CliError> {
             "target_sha256 does not match the running and reachable executable",
         ));
     }
-    Ok(plan)
+    Ok((plan, format!("{:x}", Sha256::digest(&bytes))))
 }
 
 fn canonical_home(home: &Path, uid: u32) -> Result<(), CliError> {
@@ -272,7 +275,15 @@ struct Inventory<'a> {
     required: BTreeMap<PathBuf, String>,
 }
 
-impl Inventory<'_> {
+impl<'a> Inventory<'a> {
+    fn new(plan: &'a Plan) -> Result<Self, CliError> {
+        Ok(Self {
+            plan,
+            target: std::env::current_exe().map_err(|e| io_failure(&plan.home, &e))?,
+            required: BTreeMap::new(),
+        })
+    }
+
     fn artifact(&self, path: &Path) -> Option<&Artifact> {
         self.plan.artifacts.iter().find(|art| art.path == path)
     }
@@ -425,7 +436,10 @@ fn evidence_free(path: &Path, scaffolding: &[&str]) -> Result<(), CliError> {
     })
 }
 
-fn reservations(home: &Path, ids: &BTreeMap<String, Owner>) -> Result<(), CliError> {
+/// Key records are shared at the logical home; materialization leases live
+/// with their physical writer. A killed creator can leave a leased child
+/// before any staging directory appears.
+fn reservations(home: &Path, ids: Option<&BTreeMap<String, Owner>>) -> Result<(), CliError> {
     let dir = home.join("idempotency");
     if !store::directory(&dir, false)? {
         return Ok(());
@@ -478,6 +492,7 @@ fn reservations(home: &Path, ids: &BTreeMap<String, Owner>) -> Result<(), CliErr
             }
             continue;
         }
+        let ids = ids.ok_or_else(unknown)?;
         let lock_key = name.strip_suffix(".lock");
         if !kind.is_file() || !hex(lock_key.unwrap_or(name), 32) {
             return Err(unknown());
@@ -519,15 +534,18 @@ fn reservations(home: &Path, ids: &BTreeMap<String, Owner>) -> Result<(), CliErr
     Ok(())
 }
 
-fn classify<'a>(plan: &'a Plan, home: &Path, locked: bool) -> Result<Preview<'a>, CliError> {
+struct Assessment<'a> {
+    view: Preview<'a>,
+    required: BTreeMap<PathBuf, String>,
+    publication: Option<Stores>,
+}
+
+fn classify(plan: &Plan, locked: bool) -> Result<Assessment<'_>, CliError> {
+    let home = plan.home.as_path();
     let stores = store::load(home)?;
     store::validate_legacy_layout(home)?;
     evidence_free(&home.join(".structured-fixtures"), &[])?;
-    let mut inv = Inventory {
-        plan,
-        target: std::env::current_exe().map_err(|e| io_failure(home, &e))?,
-        required: BTreeMap::new(),
-    };
+    let mut inv = Inventory::new(plan)?;
     let mut ids = BTreeMap::new();
     let mut live = 0;
     let mut waiting = 0;
@@ -563,6 +581,9 @@ fn classify<'a>(plan: &'a Plan, home: &Path, locked: bool) -> Result<Preview<'a>
             }
         }
         evidence_free(&upgrade_survey::abandoned_dir(root), &[])?;
+        if owner != Owner::Legacy {
+            reservations(root, None)?;
+        }
         let survey = upgrade_survey::survey_home(root, owner.schema())?;
         if !survey.unverifiable_runs.is_empty() {
             return Err(refusal(
@@ -628,7 +649,7 @@ fn classify<'a>(plan: &'a Plan, home: &Path, locked: bool) -> Result<Preview<'a>
         live += survey.live.len();
         waiting += survey.waiting_residents.len();
     }
-    reservations(home, &ids)?;
+    reservations(home, Some(&ids))?;
     if !locked {
         let lock_path = home.join(admission::FILE);
         if marker(home)?
@@ -676,17 +697,9 @@ fn classify<'a>(plan: &'a Plan, home: &Path, locked: bool) -> Result<Preview<'a>
     let pin = stores.as_ref().and_then(Stores::continuation);
     let before = match &stores {
         Some(existing) if existing.native_selected() => Layout::Isolated5,
-        Some(_) if source_family == Some(Owner::Four) => Layout::Isolated4,
-        Some(_) => {
-            return Err(refusal(
-                "unsupported_origin",
-                "isolated-4 requires its authenticated source writer",
-                &[],
-                &[home],
-            ))
-        }
+        Some(_) => Layout::Isolated4,
         None if source_family == Some(Owner::Legacy) => Layout::Legacy3,
-        None if matches!(source_family, None | Some(Owner::Native)) && !has_legacy => Layout::Empty,
+        None if !has_legacy => Layout::Empty,
         None => {
             return Err(refusal(
                 "unsupported_origin",
@@ -705,7 +718,7 @@ fn classify<'a>(plan: &'a Plan, home: &Path, locked: bool) -> Result<Preview<'a>
             &[home],
         ));
     }
-    if enroll || pin.is_some() {
+    let legacy = if enroll || pin.is_some() {
         let writer = inv.select(Owner::Legacy, pin)?;
         if pin.is_none()
             && inv
@@ -719,11 +732,14 @@ fn classify<'a>(plan: &'a Plan, home: &Path, locked: bool) -> Result<Preview<'a>
                 &[&writer.legacy_writer],
             ));
         }
-    }
+        Some(writer)
+    } else {
+        None
+    };
     let four = stores.as_ref().and_then(Stores::four_writer);
-    if before == Layout::Isolated4 || four.is_some() {
-        inv.select(Owner::Four, four)?;
-    }
+    let four_writer = (before == Layout::Isolated4 || four.is_some())
+        .then(|| inv.select(Owner::Four, four))
+        .transpose()?;
     let mut would = Vec::new();
     if enroll {
         would.push("enroll-3");
@@ -734,29 +750,40 @@ fn classify<'a>(plan: &'a Plan, home: &Path, locked: bool) -> Result<Preview<'a>
     if before != Layout::Isolated5 {
         would.push("publish-5");
     }
-    Ok(Preview {
-        contract: 1,
-        dry_run: true,
-        operation: &plan.operation,
-        state: if would.is_empty() { "current" } else { "ready" },
-        before,
-        after: Layout::Isolated5,
-        would,
-        live,
-        waiting,
-        inhibited: false,
-        required: inv.required.into_keys().collect(),
+    let current = would.is_empty();
+    let publication = (!current)
+        .then(|| {
+            Stores::with_native_policy(
+                home,
+                stores,
+                FivePolicy {
+                    four_writer,
+                    legacy_writer: if enroll { legacy } else { None },
+                },
+            )
+        })
+        .transpose()?;
+    Ok(Assessment {
+        view: Preview {
+            contract: 1,
+            dry_run: true,
+            operation: &plan.operation,
+            state: if current { "current" } else { "ready" },
+            before,
+            after: Layout::Isolated5,
+            would,
+            live,
+            waiting,
+            inhibited: false,
+            required: inv.required.keys().cloned().collect(),
+        },
+        required: inv.required,
+        publication,
     })
 }
 
 pub(super) fn run(path: &Path, dry_run: bool, spec: &OutputSpec) -> Result<(), CliError> {
     store::require_linux()?;
-    if !dry_run {
-        return Err(CliError::user(
-            "upgrade_apply_unavailable",
-            "only --dry-run is supported; preview does not admit the home",
-        ));
-    }
     if spec.file.is_some() || spec.format == OutputFormat::Text {
         return Err(invalid("upgrade-home requires JSON on stdout; use --json"));
     }
@@ -767,20 +794,10 @@ pub(super) fn run(path: &Path, dry_run: bool, spec: &OutputSpec) -> Result<(), C
             "set TASKFLEET_HOME to the canonical logical home explicitly",
         ));
     }
-    let plan = read_plan(path, &home)?;
+    let (plan, digest) = read_plan(path, &home)?;
     let preview = (|| {
         canonical_home(&home, plan.uid)?;
-        let gate = admission::observe(&home)?;
-        if marker(&home)? {
-            let path = home.join(admission::INHIBIT);
-            return Err(refusal(
-                "foreign_inhibit",
-                "resume with the original gate and plan",
-                &[],
-                &[&path],
-            ));
-        }
-        classify(&plan, &home, gate.is_some())
+        publication::upgrade(&plan, &digest, dry_run)
     })()
     .map_err(|err| {
         if matches!(err.kind, crate::error::ExitKind::User) {

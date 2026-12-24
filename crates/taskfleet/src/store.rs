@@ -64,6 +64,7 @@ const FOUR_RECORDS: &str = "formats/4/records";
 const QUALIFIED_PLATFORMS: &[&str] = &["linux"];
 const CONTINUATION_FILE: &str = "continuation.json";
 const POLICY_FILE: &str = "policy.json";
+const MAX_POLICY: u64 = 8192;
 
 // A fresh home has a positive policy decision, not a missing or placeholder
 // continuation. Enrollment atomically replaces this decision only after proof.
@@ -81,9 +82,39 @@ enum HomePolicy {
 pub(crate) struct FivePolicy {
     // Explicit null means a first install with no 0.29.1 predecessor.
     #[serde(deserialize_with = "Deserialize::deserialize")]
-    four_writer: Option<Continuation>,
+    pub(crate) four_writer: Option<Continuation>,
     #[serde(deserialize_with = "Deserialize::deserialize")]
-    legacy_writer: Option<Continuation>,
+    pub(crate) legacy_writer: Option<Continuation>,
+}
+
+/// The exact policy bytes at an endpoint, including which schema-4 decision
+/// file exists. Run records aren't part of the identity: their writers keep
+/// reporting and merging during a switch.
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct PolicyIdentity {
+    four_policy: Option<String>,
+    four_continuation: Option<String>,
+    five_policy: Option<String>,
+}
+
+impl PolicyIdentity {
+    pub(crate) fn read(home: &Path) -> Result<Self, CliError> {
+        let four = home.join(FORMAT_FOUR);
+        let digest = |path: &Path| {
+            policy_bytes(path).map(|bytes| bytes.map(|b| format!("{:x}", Sha256::digest(b))))
+        };
+        Ok(Self {
+            four_policy: digest(&four.join(POLICY_FILE))?,
+            four_continuation: digest(&four.join(CONTINUATION_FILE))?,
+            five_policy: digest(&home.join(FORMAT_FIVE).join(POLICY_FILE))?,
+        })
+    }
+
+    pub(crate) fn with_five(mut self, policy: &FivePolicy) -> Result<Self, CliError> {
+        self.five_policy = Some(format!("{:x}", Sha256::digest(encode_policy(policy)?)));
+        Ok(self)
+    }
 }
 
 pub(crate) fn transition(active: Option<&Stores>) -> Transition {
@@ -279,6 +310,16 @@ fn load_four(root: &Path) -> Result<Option<Continuation>, CliError> {
 }
 
 fn read_policy<T: serde::de::DeserializeOwned>(path: &Path) -> Result<Option<T>, CliError> {
+    policy_bytes(path)?
+        .map(|bytes| {
+            serde_json::from_slice(&bytes)
+                .map_err(|e| invalid(format!("invalid policy record {}: {e}", path.display())))
+        })
+        .transpose()
+}
+
+fn policy_bytes(path: &Path) -> Result<Option<Vec<u8>>, CliError> {
+    use std::io::Read as _;
     let file = match std::fs::OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
@@ -293,13 +334,18 @@ fn read_policy<T: serde::de::DeserializeOwned>(path: &Path) -> Result<Option<T>,
         || meta.uid() != unsafe { libc::geteuid() }
         || meta.mode() & 0o7777 != 0o600
         || meta.nlink() != 1
-        || meta.len() > 8192
+        || meta.len() > MAX_POLICY
     {
         return Err(invalid(format!("invalid policy record {}", path.display())));
     }
-    serde_json::from_reader(file)
-        .map(Some)
-        .map_err(|e| invalid(format!("invalid policy record {}: {e}", path.display())))
+    let mut bytes = Vec::new();
+    file.take(MAX_POLICY + 1)
+        .read_to_end(&mut bytes)
+        .map_err(invalid)?;
+    if bytes.len() as u64 > MAX_POLICY {
+        return Err(invalid(format!("invalid policy record {}", path.display())));
+    }
+    Ok(Some(bytes))
 }
 
 pub(crate) fn validate_legacy_layout(home: &Path) -> Result<(), CliError> {
@@ -443,6 +489,17 @@ impl Stores {
         }
     }
 
+    pub(crate) fn with_native_policy(
+        home: &Path,
+        prior: Option<Self>,
+        policy: FivePolicy,
+    ) -> Result<Self, CliError> {
+        encode_policy(&policy)?;
+        let mut stores = prior.unwrap_or_else(|| Self::empty_home(home));
+        stores.policy = Some(policy);
+        Ok(stores)
+    }
+
     pub(crate) fn native_selected(&self) -> bool {
         self.policy.is_some()
     }
@@ -494,6 +551,12 @@ impl Stores {
             .mode(0o700)
             .create(&native)
             .map_err(invalid)?;
+        // mkdir inherits setgid from some logical homes. The published
+        // directories must already satisfy the router's exact mode check.
+        for dir in [temp.path(), &native] {
+            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
+                .map_err(invalid)?;
+        }
         write_policy(
             &native.join(POLICY_FILE),
             self.policy.as_ref().expect("prepared schema-5 policy"),
@@ -528,14 +591,27 @@ fn sync_dir(path: &Path) -> Result<(), CliError> {
         .map_err(invalid)
 }
 
+fn encode_policy(record: &impl Serialize) -> Result<Vec<u8>, CliError> {
+    let bytes = serde_json::to_vec(record).map_err(invalid)?;
+    if bytes.len() as u64 > MAX_POLICY {
+        return Err(invalid("writer policy exceeds maximum readable size"));
+    }
+    Ok(bytes)
+}
+
 fn write_policy(path: &Path, record: &impl Serialize) -> Result<(), CliError> {
+    use std::io::Write as _;
+    let bytes = encode_policy(record)?;
     let parent = path.parent().expect("store policy has a parent");
     let mut temp = tempfile::Builder::new()
         .prefix(".policy-pending-")
         .permissions(std::fs::Permissions::from_mode(0o600))
         .tempfile_in(parent)
         .map_err(invalid)?;
-    serde_json::to_writer(&mut temp, record).map_err(invalid)?;
+    temp.as_file()
+        .set_permissions(std::fs::Permissions::from_mode(0o600))
+        .map_err(invalid)?;
+    temp.write_all(&bytes).map_err(invalid)?;
     temp.as_file().sync_all().map_err(invalid)?;
     temp.persist(path).map_err(|e| invalid(e.error))?;
     sync_dir(parent)

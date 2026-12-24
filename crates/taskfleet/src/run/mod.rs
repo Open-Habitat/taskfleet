@@ -327,7 +327,7 @@ pub enum RunAction {
         #[arg(long, value_parser = clap::value_parser!(u64).range(0..=600), default_value_t = 10)]
         wait_secs: u64,
     },
-    /// Preview a Linux home upgrade without writing state (apply is not supported).
+    /// Preview or complete a Linux home upgrade without moving run state.
     UpgradeHome {
         /// Absolute path to the installer's authenticated upgrade plan (strict v1 JSON).
         #[arg(long)]

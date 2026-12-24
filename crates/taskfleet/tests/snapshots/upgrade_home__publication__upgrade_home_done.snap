@@ -1,0 +1,22 @@
+---
+source: crates/taskfleet/tests/upgrade_home/publication.rs
+assertion_line: 16
+expression: success(&initial)
+---
+{
+  "data": {
+    "after": "isolated-5",
+    "before": "empty",
+    "contract": 1,
+    "dry_run": false,
+    "inhibited": false,
+    "live": 0,
+    "operation": "0123456789abcdef0123456789abcdef",
+    "required": [],
+    "state": "done",
+    "waiting": 0,
+    "would": []
+  },
+  "schema_version": 1,
+  "warnings": []
+}

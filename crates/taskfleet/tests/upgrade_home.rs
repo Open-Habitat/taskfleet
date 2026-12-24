@@ -1,7 +1,9 @@
-//! Preview never mutates the selected home, including on refusal.
+//! Preview is read-only; publication is repeatable without touching runs.
 #![cfg(target_os = "linux")]
 
 mod common;
+#[path = "upgrade_home/publication.rs"]
+mod publication;
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -21,6 +23,12 @@ struct Fixture {
     root: tempfile::TempDir,
     home: PathBuf,
     plan: PathBuf,
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        common::reap_supervisors_under(&self.home);
+    }
 }
 
 impl Fixture {
@@ -51,14 +59,36 @@ impl Fixture {
         fs::write(&self.plan, serde_json::to_vec(value).unwrap()).unwrap();
     }
 
-    fn call(&self, args: &[&str]) -> Output {
-        Command::new(BIN)
+    fn command(&self, exe: impl AsRef<Path>) -> Command {
+        let mut cmd = Command::new(exe.as_ref());
+        cmd.env_clear()
+            .env("PATH", "/usr/bin:/bin")
             .current_dir(self.root.path())
             .env("HOME", self.root.path())
+            .env("TMPDIR", self.root.path())
+            .env("GIT_CONFIG_NOSYSTEM", "1")
             .env("TASKFLEET_HOME", &self.home)
-            .args(args)
-            .output()
-            .unwrap()
+            .env("TASKFLEET_LOG", "off");
+        common::configure_linux_units(&mut cmd, self.root.path());
+        cmd
+    }
+
+    fn call(&self, args: &[&str]) -> Output {
+        self.command(BIN).args(args).output().unwrap()
+    }
+
+    fn upgrade_args(&self) -> [&str; 5] {
+        [
+            "run",
+            "upgrade-home",
+            "--plan",
+            self.plan.to_str().unwrap(),
+            "--json",
+        ]
+    }
+
+    fn apply(&self) -> Output {
+        self.call(&self.upgrade_args())
     }
 
     fn preview(&self) -> Output {
@@ -180,14 +210,9 @@ fn absent_and_empty_have_the_same_preview_without_mkdir_log_or_lock() {
 }
 
 #[test]
-fn no_apply_or_file_output_in_preview_release() {
+fn upgrade_output_cannot_be_written_to_a_file() {
     let f = Fixture::new();
     let plan = f.plan.to_str().unwrap();
-    error(
-        &f.call(&["run", "upgrade-home", "--plan", plan, "--json"]),
-        1,
-        "upgrade_apply_unavailable",
-    );
     let output = f.home.join("out.json");
     error(
         &f.call(&[
@@ -244,7 +269,10 @@ fn marker_beats_unknown_layout_and_is_never_cleared() {
     common::create_private_dir_all(&f.home.join("formats/junk"));
     for raw in ["", "broken marker", "{\"init_isolated\":2}"] {
         fs::write(f.home.join(MARKER), raw).unwrap();
+        let before = tree(&f.home);
         let mut err = error(&f.preview(), 2, "foreign_inhibit");
+        assert_eq!(error(&f.apply(), 2, "foreign_inhibit"), err);
+        assert_eq!(tree(&f.home), before);
         assert_eq!(
             err["error"]["details"]["paths"],
             json!([f.home.join(MARKER)])
@@ -290,8 +318,15 @@ fn isolated_four_preview_retains_its_source_and_refuses_replaced_bytes() {
     assert_eq!(ready["data"]["before"], "isolated-4");
     assert_eq!(ready["data"]["would"], json!(["retain-4", "publish-5"]));
     assert_eq!(ready["data"]["required"], json!([old]));
+    let four_bytes = fs::read(four.join("policy.json")).unwrap();
+    let data = success(&f.apply())["data"].clone();
+    assert_eq!(data["before"], "isolated-4");
+    assert_eq!(data["required"], json!([old]));
+    assert_eq!(fs::read(four.join("policy.json")).unwrap(), four_bytes);
+    assert!(f.home.join("formats/5/policy.json").is_file());
     fs::write(&old, b"replacement bytes").unwrap();
     error(&f.preview(), 2, "continuity_missing");
+    error(&f.apply(), 2, "continuity_missing");
 }
 
 #[test]

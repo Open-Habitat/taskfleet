@@ -31,6 +31,19 @@ pub(super) const INHIBIT: &str = ".worker-admission-inhibited";
 
 pub(crate) struct Gate(File);
 
+impl Gate {
+    pub(super) fn sync(&self, root: &Path) -> Result<(), CliError> {
+        self.0.sync_all().map_err(|e| io_error(&root.join(FILE), e))
+    }
+}
+
+/// Establish the permanent inode only after the caller has surveyed an
+/// otherwise lockless home. Older writers and both installer paths use it.
+pub(super) fn establish(root: &Path) -> Result<Gate, CliError> {
+    prepare_init_home(root)?;
+    acquire(root, true, 0)
+}
+
 fn acquire(root: &Path, exclusive: bool, wait: u64) -> Result<Gate, CliError> {
     std::fs::create_dir_all(root).map_err(|e| io_error(root, e))?;
     let path = root.join(FILE);
@@ -142,6 +155,10 @@ fn ensure_not_inhibited(root: &Path) -> Result<(), CliError> {
             "upgrade_inhibited",
             "isolated initialization interrupted; repeat run init-isolated with the same home",
         )),
+        Ok(_) if super::upgrade_home::is_native_inhibit(root) => Err(CliError::system(
+            "upgrade_inhibited",
+            "native home upgrade interrupted; repeat run upgrade-home with the original immutable plan",
+        )),
         Ok(_) => Err(CliError::system("upgrade_inhibited", format!(
             "worker admission inhibited at {}; inspect activation and descendants, then use run upgrade-lock --recover --confirm-quiescent with a trusted synchronous reconciliation command", path.display()
         ))),
@@ -149,7 +166,7 @@ fn ensure_not_inhibited(root: &Path) -> Result<(), CliError> {
     }
 }
 
-fn sync_root(root: &Path) -> Result<(), CliError> {
+pub(super) fn sync_root(root: &Path) -> Result<(), CliError> {
     File::open(root)
         .and_then(|dir| dir.sync_all())
         .map_err(|e| io_error(root, e))

@@ -1,5 +1,6 @@
 ---
 source: crates/taskfleet/tests/help_json.rs
+assertion_line: 82
 expression: value
 ---
 {
@@ -309,7 +310,7 @@ expression: value
       },
       {
         "command": "taskfleet run upgrade-home",
-        "about": "Preview a Linux home upgrade without writing state (apply is not supported)",
+        "about": "Preview or complete a Linux home upgrade without moving run state",
         "aliases": [],
         "hidden": false,
         "deprecated": false,
