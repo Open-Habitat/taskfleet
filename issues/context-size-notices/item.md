@@ -25,10 +25,6 @@ The parent agent gets a notice at certain sizes and decides itself what to do. T
 - `run show` and `run list` carry the size for Pi, Claude and Codex workers alike, so that a host interface can show it too. Where a harness gives no size, it is reported as unknown.
 - The skills say what the parent can do: let a nearly finished worker finish; ask a Pi worker to commit and close; or cancel the worker and start a fresh one from its commits and notes.
 
-## Open
-
-- A running Claude worker cannot be sent a message today, so only letting it go on or replacing it is available there.
-
 ## Handoff to a follow-up worker
 
 Direction from the maintainer: no running memo during the work. The brief already says what is being done. When the parent decides to change workers, the old one gets one last task, and the new one starts from its message.
@@ -37,4 +33,4 @@ Direction from the maintainer: no running memo during the work. The brief alread
 2. **Follow-up worker.** It gets the original brief, that message, the branch, and the location of the previous worker's session, which it searches when something is unclear instead of reading it whole.
 3. **When the old worker cannot write** (allowance used up, crashed), the follow-up gets the same without the message and works out the state from the commits and the end of the session.
 
-Open: a running Claude worker cannot be sent a message. A named resident can already be interrupted and resumed in the same session with a new message; the same may serve an ordinary worker for step 1. Verify before designing.
+The last task reaches the worker as a steering message, for Claude workers too. `run message` supports only Pi there today; how to deliver it to Claude reliably, and what happens when the parent itself is handed over at the same moment, is being researched before the design is agreed.
