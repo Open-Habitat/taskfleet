@@ -17,7 +17,7 @@ unreadable record is not proof that a run never existed.
 
 | Fact | Existing JSON location |
 | --- | --- |
-| Identity, status, lifecycle, attention, creator associations, source repository/branch, created time | `data.runs[]` in list; `data` in show |
+| Identity, status, lifecycle, attention, creator associations, source repository/branch, continuation links, created time | `data.runs[]` in list; `data` in show |
 | Last run update time | show `data.manifest.updated_at` |
 | Default worker's terminal result/failure summary | show `data.report` (`summary`, `reason` when supplied) |
 | Operator's reason for cancelling the run (`run cancel --reason`) | `cancel_reason` in a list row and in show `data`; absent when none was given |
@@ -32,7 +32,13 @@ Missing fields on old records remain missing; Taskfleet does not reconstruct
 historic facts from branch names or timestamps.
 
 `status` is progress; `lifecycle` remains `autonomous` or `interactive` even
-after completion. A missing supervisor PID or tmux window is not failure.
+after completion. `handed-over` is a successful terminal handover to a
+successor, not a failure; its branch and worktree are kept and it never grades
+as an error under `run wait --fail-on-error`. On disk the run keeps schema-5
+`status: "done"` and gains only the optional `predecessor_run_id` /
+`successor_run_id` fields and a report `outcome: "handed-over"`, so an older
+reader sees a completed `done` run and ignores the new fields. A missing
+supervisor PID or tmux window is not failure.
 An interactive worker's exit alone does not complete the run: its parent must
 explicitly merge or cancel. A failed/cancelled run can retain unmerged work;
 `preserved_work` is a current filesystem/Git inventory, not a historical promise
@@ -86,7 +92,11 @@ unverifiable recovery evidence. Never substitute `worker_oid` or today's source
 tip when it is absent. A report does **not** guarantee a `merge_commit` field.
 Externally pruned Git objects can make Git detail unavailable even when the
 retained report still names their OIDs. `landed` is the supported landing verdict,
-not a historical source-tip lookup.
+not a historical source-tip lookup. When a run has a `successor_run_id` chain,
+a landed descendant decides `landed: true` with `landed_method:
+"successor-merged"` even if the predecessor's rewritten commits no longer
+verify in git; `run show` names `predecessor_run_id` and `successor_run_id`
+both ways so hosts can draw the chain.
 
 ## Three different resource lifetimes
 
@@ -105,8 +115,12 @@ not a historical source-tip lookup.
   their commits are contained. Any stash in the shared repository, or a
   private ref in the checkout, blocks automatic disposal.
   `cleanup.contained_discard_planned` records the proof
-  and `cleanup.contained_discarded` records completed removal. A different
-  checked-out branch is never deleted by this cleanup.
+  and `cleanup.contained_discarded` records completed removal. A handed-over
+  run's branch and worktree are always preserved for its successor, and a
+  different checked-out branch is never deleted by this cleanup. Once the
+  successor chain lands, `run discard` removes a predecessor's preserved copy
+  without `--force` (even if it holds dirty leftovers), recording
+  `force_required: false`.
 
 `taskfleet session maintain --json` can expire only an exact owned inert pane:
 recorded socket, server PID/start identity, session, window, pane and ownership

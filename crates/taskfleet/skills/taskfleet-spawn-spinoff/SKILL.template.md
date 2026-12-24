@@ -145,6 +145,33 @@ question before spawning is cheaper than that. Everything else, the title,
 the placement, the profile, is a routine call: make it, say what you chose,
 and continue.
 
+## Handing over to a successor
+
+When a worker's context is near its window and the whole remaining job is larger
+than the handoff (about ten turns for a worker at 500,000 tokens), it can stop
+at a safe point with a successful `node report` carrying
+`"outcome": "handed-over"` and a `"handoff_message"` (what is done, what comes
+next, what is unfinished or uncertain; no length limit). Finish the current
+piece if that is about five turns; otherwise commit it unfinished and say so. If
+the remaining job is smaller than the handoff, finish and merge normally — a
+handoff is not worth it near the end.
+
+The parent creates the successor with
+`taskfleet run create --continue-from <old-run-id>` (add `--task` or
+`--prompt-file` for its own note, `--profile` for another profile). Taskfleet
+composes the brief from the original brief, the handoff message when present,
+the old branch and commits, uncommitted leftovers in the old worktree (named,
+not copied), and the old session file with cut-line commands; it checks that
+file exists and says unknown when the harness or path is unknown. The successor
+starts from the old worker's last commit and merges into the original source
+branch. The command refuses while the old worker is alive, returns the same
+successor when repeated, and works when the old worker crashed or was cancelled
+without a message. The brief tells the new worker that facts win over the
+message. `run show` links `predecessor_run_id` and `successor_run_id` both ways;
+after the successor lands, `run show` reports the predecessor `landed` with
+`landed_method: "successor-merged"`, and its preserved copy can be discarded
+without `--force`.
+
 ## The brief
 
 `run create` prepends generated run context to every worker prompt, whether

@@ -118,7 +118,7 @@ identically from both verbs.
   "run_id": "01HZ...",
   "kind": "spinoff | research | technical-decision | fan-out",
   "lifecycle": "autonomous | interactive",
-  "status": "pending | running | done | failed | cancelled",
+  "status": "pending | running | done | handed-over | failed | cancelled",
   "title": "...",
   "created_at": "2026-06-12T10:30:00Z",
   "source_repo": "/path/recorded-at-create | null",
@@ -140,8 +140,12 @@ identically from both verbs.
 }
 ```
 
-**`status` is the only progress field.** `done`, `failed`, and `cancelled` are
-terminal and frozen; `pending` and `running` are live. `lifecycle` looks like
+**`status` is the only progress field.** `done`, `handed-over`, `failed`, and
+`cancelled` are terminal and frozen; `pending` and `running` are live.
+`handed-over` is a completed handover, not a failure: the old worker ended with
+a successful handoff report, its branch and worktree are kept for a successor,
+and old on-disk readers still see the schema-5 terminal word `done` with the
+added fields ignored. `lifecycle` looks like
 a progress field and is not. It is recorded once, at `run create`, and says
 whether the run is `autonomous` (the supervisor adjudicates the worker's exit
 and tears down) or `interactive` (created with `--interactive`; the supervisor
@@ -258,14 +262,17 @@ each has a different remedy:
 Under the flat row, `data.manifest` carries the recorded facts
 (`schema_version`, `updated_at`, `source_repo`, `source_branch`,
 `worktree_root`, `harness`, `selection`, `parent_run_id`, `parent_node_id`,
-and the same `status` as the flat row), `data.counts.nodes` the node count,
+`predecessor_run_id`, `successor_run_id`, and the same `status` as the flat
+row; the chain fields are omitted when absent), `data.counts.nodes` the node count,
 and `data.telemetry[]` per-node advisory activity that never changes status.
 The computed fields are the ones decisions turn on:
 
 - `landed` / `landed_method` — whether the worker's committed content is in
   the source branch. `git-verified` means patch-id equivalence against the
   current source tip, which survives a rebase on the caller's side;
-  `report-marker` means only the recorded merge says so; `unverified` means
+  `report-marker` means only the recorded merge says so; `successor-merged`
+  means a successor in the continuation chain landed (the predecessor's
+  commits may have been rewritten, so the link decides); `unverified` means
   neither could be established. Trust this over your own `git merge-base`
   reasoning.
 - `report` — the terminal worker report, present only for a single-node run
@@ -404,11 +411,13 @@ rather than their category, decides how much care each deserves.
   branch, which is the sanctioned way to land work; `--dry-run` shows what it
   would do first. Never finish a run with raw git in its place.
 - `run discard <run-id> --reason "..."` permanently deletes one failed,
-  cancelled, or done node's retained worktree and branch after recording who
-  authorized it and why. It is the only follow-up here that destroys work:
-  verified dirty work and a worktree with populated submodules need `--force`,
-  more than one retained node needs `--node`, and unverifiable ownership or
-  git state is refused outright. Read the `preserved_work` row, run
+  cancelled, handed-over, or done node's retained worktree and branch after
+  recording who authorized it and why. It is the only follow-up here that
+  destroys work: verified dirty work and a worktree with populated submodules
+  need `--force`, more than one retained node needs `--node`, and unverifiable
+  ownership or git state is refused outright. A predecessor whose successor
+  chain has landed is discarded without `--force` even when its worktree holds
+  uncommitted leftovers; the output reports `force_required: false`. Read the `preserved_work` row, run
   `--dry-run --output json`, and decide whether anything should be harvested
   by hand before you commit to it; on a `done` run, first confirm where the
   delivery went. Discard leaves the run's status and `landed` truth
@@ -419,6 +428,14 @@ taskfleet run discard <run-id> --reason "superseded" --dry-run
 # For a selected dirty row:
 taskfleet run discard <run-id> --node n-0002 --reason "superseded" --force
 ```
+
+When a run is `handed-over` (or failed/cancelled and a successor is wanted),
+create its successor with `taskfleet run create --continue-from <run-id>`. The
+brief is composed from the original brief, the handoff message, the old branch
+and leftovers, and the old session file; the successor starts at the old
+worker's last commit and merges into the original source branch. Repeating the
+command returns the same successor, and it refuses while the old worker is
+alive.
 
 Before spawning more work, list what is already running: a second fan-out on
 the same scope competes with the first for the same files, so resume or wait

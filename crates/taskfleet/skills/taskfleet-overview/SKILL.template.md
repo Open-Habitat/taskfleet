@@ -97,7 +97,10 @@ to satisfy a skill reference.
   precedence, then the compatible workspace default, then the harness's native
   defaults. See `taskfleet-spawn-spinoff` for the supported model forms.
 - **Report** — the structured terminal document a worker submits to end its
-  node. It is usually submitted through `run merge`, not directly.
+  node. It is usually submitted through `run merge`, not directly. A direct
+  report with `outcome: "handed-over"` and a `handoff_message` hands work to a
+  successor; `run create --continue-from <run-id>` creates that successor from
+  the old branch, leftovers, session file and brief.
 
 ## Output contract
 
@@ -164,8 +167,10 @@ fragment, but it is not authoritative and may be ambiguous.
 
 ## `status` and `lifecycle` are different fields
 
-`status` is progress: `pending` / `running` / `done` / `failed` /
-`cancelled`, with the last three terminal. Read it from `run show` (top-level
+`status` is progress: `pending` / `running` / `done` / `handed-over` /
+`failed` / `cancelled`, with the last four terminal. `handed-over` is a
+successful handover to a successor (not a failure); old on-disk readers see the
+schema-5 terminal word `done` plus optional ignored fields. Read it from `run show` (top-level
 `data.status` or `data.manifest.status`) to tell whether work is finished.
 
 `lifecycle` is the run's supervision category, fixed at creation:

@@ -223,6 +223,63 @@ workers with `taskfleet run list --repo . --creator-session current --output
 json`. Outside the repository, or for another session's run, use the full run
 id.
 
+## Handing over to a successor
+
+Only when a worker's context is near its window and the remaining job is clearly
+larger than the handoff is a handoff worth it — roughly ten turns for a worker
+at 500,000 tokens. If the whole remaining job is smaller, the worker finishes
+and merges normally and gets no successor; that is cheaper and leaves one
+builder for the same work. When the estimate is clear, the worker finishes the
+current piece if that takes about five turns; otherwise it commits that piece
+unfinished (leaving anything it could not commit in the worktree) and says so in
+its message. If the estimate turns out wrong, it stops at a safe point instead
+of pushing on.
+
+The old worker's last task ends with a direct `node report`, never `run merge`:
+`success: true`, `outcome: "handed-over"`, and a `handoff_message` saying what
+is done, what comes next, and what is unfinished or uncertain. The message has
+no length limit; write it for the next worker, not as a proof of state. For
+example:
+
+```json
+{
+  "success": true,
+  "outcome": "handed-over",
+  "summary": "half the change is committed; tests remain",
+  "handoff_message": "Done: ... Next: ... Unfinished/uncertain: ..."
+}
+```
+
+Submit it with `taskfleet node report <run-id> n-0001 --from-file <file>`. The
+run becomes `handed-over` (not a failure), its branch and worktree are kept, and
+the worker exits. A crashed or cancelled worker can hand over without this
+report; the successor then gets the state without a message.
+
+Create the successor with one command:
+
+```bash
+taskfleet run create --continue-from <old-run-id> --headless --output json
+```
+
+The parent may add its own text with `--task`/`--prompt-file` and choose another
+profile with `--profile`; kind, title, source repository and source branch are
+inherited. Taskfleet starts a new worktree branch from the old worker's last
+commit that will merge into the old run's source branch, and composes the brief
+from the original brief as it was, the handoff message when present, the old
+branch and its commits, any uncommitted leftovers in the old worktree (named,
+never copied), and the old session file with two commands that cut every line:
+one for the end of the file and one for a word search. It checks that the
+session file exists and says unknown when the harness or path is unknown.
+
+The command refuses while the old worker is alive, returns the same successor
+when repeated, and says the facts — branch, commits, tests, the successor's own
+run id — win over the handoff message. `run show` links the chain both ways
+(`predecessor_run_id` / `successor_run_id`). When the successor lands,
+`run show <old-run-id>` reports `landed: true` with `landed_method:
+"successor-merged"` because the successor may have rewritten the old commits;
+the predecessor's preserved copy can then be discarded without `--force`:
+`taskfleet run discard <old-run-id> --reason "successor landed"`.
+
 ## What is at stake
 
 **The source branch.** `run merge` rebases the worker's branch onto the run's
@@ -623,7 +680,7 @@ on the target before presenting it as delivered. Retained work is not disposable
 ## Following the run and reading the outcome
 
 To wait, use `taskfleet run wait "$run_id"` rather than a hand-rolled poll loop:
-the backoff, the terminal set (`done | failed | cancelled`), and the rule to
+the backoff, the terminal set (`done | handed-over | failed | cancelled`), and the rule to
 branch on `manifest.status` rather than `lifecycle` (which is a fixed category
 and never matches a terminal value) all live inside it. It exits `0` when the
 run settles, `2` on `--timeout`, and `3` under `--fail-on-error` when the settled
@@ -642,7 +699,7 @@ wake. A run you never waited on has no watcher. Everything persists after
 teardown, so a late `run show` still answers.
 
 Settled is not landed. `run wait` and `run show` both carry a `landed` boolean
-with a `landed_method` (`git-verified` | `report-marker` | `unverified`), and
+with a `landed_method` (`git-verified` | `report-marker` | `successor-merged` | `unverified`), and
 that flag is the landing signal. Do not verify with
 `git merge-base --is-ancestor <worker-branch> <target>`: if you rebased local
 `main` meanwhile, routine on a busy repo, the merge was replayed under a new hash
