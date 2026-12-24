@@ -2490,16 +2490,21 @@ fn reconcile_agent_retries(
             }
         };
         let node = read_node_opt(paths, &nid).ok().flatten();
+        let manifest_has_successor = match read_manifest_opt(paths) {
+            Ok(Some(manifest)) => manifest.successor_run_id.is_some(),
+            _ => true,
+        };
         let proceed = node.as_ref().is_some_and(|n| {
             !matches!(n.status, Status::Done | Status::Failed | Status::Cancelled)
                 && retry_eligible_kind(n)
                 && cleanup::node_is_empty_handed(paths, n, &git)
+                && !manifest_has_successor
         });
         if !proceed {
             info!(
                 target: "taskfleet::supervise",
                 node = %node_id,
-                "retry park no longer applies (terminal / not empty-handed); dropping"
+                "retry park no longer applies (terminal / not empty-handed / handed to successor); dropping"
             );
             retry_states.remove(&node_id);
             drop(guard);
@@ -3311,11 +3316,12 @@ fn synthesize_crash_backstop_failure(
     // verdict) falls through to the failed report below.
     // A resident (ADR 0003) is never auto-retried: a retry mints a fresh
     // worktree and session and would discard the continuity it exists for.
-    let resident = read_manifest_opt(paths)
-        .ok()
-        .flatten()
-        .is_some_and(|m| m.resident.is_some());
-    if matches!(v, watchdog::Liveness::Dead) && !resident {
+    let manifest = read_manifest_opt(paths).ok().flatten();
+    let resident = manifest.as_ref().is_some_and(|m| m.resident.is_some());
+    let handed_to_successor = manifest
+        .as_ref()
+        .is_some_and(|m| m.successor_run_id.is_some());
+    if matches!(v, watchdog::Liveness::Dead) && !resident && !handed_to_successor {
         if let Some(f) = fresh.as_ref() {
             if retry_eligible_kind(f) && cleanup::node_is_empty_handed(paths, f, git) {
                 let attempts = f.retry_attempts;

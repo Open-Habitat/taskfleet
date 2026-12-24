@@ -58,6 +58,24 @@ fn commit(repo: &Path, file: &str, body: &str) {
     );
 }
 
+fn commit_amend(repo: &Path, file: &str, body: &str) {
+    std::fs::write(repo.join(file), body).unwrap();
+    git(repo, &["add", "-A"]);
+    git(
+        repo,
+        &[
+            "-c",
+            "user.name=Fixture",
+            "-c",
+            "user.email=fixture@example.invalid",
+            "commit",
+            "--amend",
+            "-qm",
+            "rewritten by successor",
+        ],
+    );
+}
+
 fn wait_event(path: &Path, kind: &str) {
     let deadline = Instant::now() + Duration::from_secs(30);
     while Instant::now() < deadline {
@@ -237,9 +255,16 @@ fn continuation_chain_handover_refusal_race_and_discard() {
     ]));
     let outcome1 = wait_run(home.path(), &run1);
     assert_eq!(outcome1["status"], "handed-over");
+    run_ok(bin(home.path()).args(["run", "wait", &run1, "--fail-on-error", "--timeout", "10s"]));
     wait_event(&events1, "supervisor.exited");
     assert_eq!(show(home.path(), &run1)["status"], "handed-over");
     assert_eq!(list_row(home.path(), &run1)["status"], "handed-over");
+    let listed = run_ok(bin(home.path()).args(["run", "list", "--status", "handed-over"]));
+    assert!(listed["data"]["runs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|row| row["run_id"] == run1));
     let raw_manifest: Value = serde_json::from_slice(
         &std::fs::read(home.path().join("runs").join(&run1).join("manifest.json")).unwrap(),
     )
@@ -366,11 +391,13 @@ fn continuation_chain_handover_refusal_race_and_discard() {
     let brief3 =
         std::fs::read_to_string(home.path().join("runs").join(&run3).join("prompt.md")).unwrap();
     assert!(brief3.contains("ORIGINAL BRIEF FOR CHAIN"));
+    assert_eq!(brief3.matches("Successor of run").count(), 1);
     assert!(brief3.contains("dirty.txt"));
     assert!(brief3.contains("No handoff message was recorded"));
 
-    // Third worker commits and lands; the merge lands both old and new work.
-    commit(&path3, "three.txt", "from worker three\n");
+    // Third worker rewrites the predecessor's commit with its own work and
+    // lands; the merge lands both old and new content.
+    commit_amend(&path3, "three.txt", "from worker three\n");
     run_ok(bin(home.path()).args(["run", "merge", &run3, "--source", "main"]));
     let events3 = home.path().join("runs").join(&run3).join("events.jsonl");
     wait_event(&events3, "supervisor.exited");
@@ -401,10 +428,12 @@ fn continuation_chain_handover_refusal_race_and_discard() {
         run_ok(bin(home.path()).args(["run", "discard", &run1, "--reason", "successor landed"]));
     assert_eq!(discard1["data"]["discarded"], true);
     assert_eq!(discard1["data"]["force_required"], false);
+    assert_eq!(discard1["data"]["successor_run_id"], run3);
     let discard2 =
         run_ok(bin(home.path()).args(["run", "discard", &run2, "--reason", "successor landed"]));
     assert_eq!(discard2["data"]["discarded"], true);
     assert_eq!(discard2["data"]["force_required"], false);
+    assert_eq!(discard2["data"]["successor_run_id"], run3);
     assert!(!worktree1.exists());
     assert!(!path2.exists());
     assert!(!Path::new(&worktree2_actual).exists());

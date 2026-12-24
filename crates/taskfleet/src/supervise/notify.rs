@@ -95,9 +95,25 @@ pub fn maybe_fire(
     // Read the summary under its own (shared) lock BEFORE we take the exclusive
     // lock below — flock is not reentrant within a process, so nesting would
     // deadlock.
-    let summary = env_safe(&read_summary(paths).unwrap_or_default(), SUMMARY_MAX_CHARS);
+    let report = read_report(paths);
+    let summary = env_safe(
+        report
+            .as_ref()
+            .and_then(|r| r.get("summary"))
+            .and_then(Value::as_str)
+            .unwrap_or_default(),
+        SUMMARY_MAX_CHARS,
+    );
     let title = env_safe(title, TITLE_MAX_CHARS);
-    let status_str = status_kebab(status);
+    let status_str = if status == Status::Done
+        && report
+            .as_ref()
+            .is_some_and(taskfleet_core::is_handed_over_report)
+    {
+        "handed-over"
+    } else {
+        status_kebab(status)
+    };
     let key = format!("supervisor-notify:{run_id}");
 
     // One exclusive-lock critical section: scan for the marker, and only if it
@@ -506,7 +522,7 @@ fn env_safe(s: &str, max_chars: usize) -> String {
 
 /// Read the primary node's terminal `node.report` summary under the shared
 /// lock. `None` when there is no node / no report / no `summary` field.
-fn read_summary(paths: &RunPaths) -> Option<String> {
+fn read_report(paths: &RunPaths) -> Option<Value> {
     let node_id = NodeId::parse_str(DEFAULT_NODE_ID).expect("DEFAULT_NODE_ID is a valid node id");
     RunLock::with_shared_lock(&paths.lock(), || {
         Ok(read_node_opt(paths, &node_id)?.and_then(|n| n.last_report))
@@ -514,10 +530,11 @@ fn read_summary(paths: &RunPaths) -> Option<String> {
     .map_err(from_core)
     .ok()
     .flatten()
-    .as_ref()
-    .and_then(|r: &Value| r.get("summary"))
-    .and_then(Value::as_str)
-    .map(str::to_string)
+}
+
+#[cfg(test)]
+fn read_summary(paths: &RunPaths) -> Option<String> {
+    read_report(paths).and_then(|r| r.get("summary").and_then(Value::as_str).map(str::to_string))
 }
 
 /// Terminal status → the kebab wire string the hook receives in `TASKFLEET_STATUS`.

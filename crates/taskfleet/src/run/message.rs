@@ -218,6 +218,15 @@ pub(super) fn run(args: Args<'_>) -> Result<(), CliError> {
             format!("run {} not found", paths.run_id),
         ));
     };
+    if manifest.successor_run_id.is_some() {
+        return Err(CliError::user(
+            "successor_exists",
+            format!(
+                "run {} has a successor; continue or message that successor instead of reviving the old worker",
+                paths.run_id
+            ),
+        ));
+    }
     let round_model = round_model
         .map(super::resume::RoundModel::parse)
         .transpose()?;

@@ -46,6 +46,8 @@ struct Authorization {
     identity: Option<TargetIdentity>,
     #[serde(default)]
     branch_oid: Option<String>,
+    #[serde(default)]
+    successor_run_id: Option<String>,
 }
 
 // Captured while the checkout is still registered and Git-bound. Git may
@@ -92,6 +94,10 @@ struct Payload {
     unmerged_commits: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     audit_event: Option<AuditView>,
+    /// Set when a landed successor run authorized discarding this predecessor's
+    /// preserved copy without `--force`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    successor_run_id: Option<String>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     dry_run: bool,
 }
@@ -347,6 +353,7 @@ pub fn run(args: Args<'_>) -> Result<(), CliError> {
                     cleanliness: recorded.cleanliness.clone(),
                     unmerged_commits: recorded.unmerged_commits,
                     audit_event: Some(audit_view(prior.seq, recorded)),
+                    successor_run_id: recorded.successor_run_id.clone(),
                     dry_run: args.dry_run,
                 },
                 args.spec,
@@ -434,12 +441,11 @@ pub fn run(args: Args<'_>) -> Result<(), CliError> {
         }
     }
     let home_root = crate::home::logical_root()?;
-    let successor_landed = manifest.successor_run_id.is_some()
-        && crate::run::landed::successor_chain_landed(
-            &home_root,
-            &manifest,
-            &crate::supervise::cleanup::git_bin(),
-        );
+    let landed_successor = manifest
+        .successor_run_id
+        .as_ref()
+        .and_then(|_| crate::run::landed::successor_chain_landed(&home_root, &manifest));
+    let successor_landed = landed_successor.is_some();
     let force_required = populated_submodules
         || (observation.view.cleanliness == "dirty" && !successor_landed)
         || (orphan && !prior_auth.as_ref().is_some_and(|auth| auth.force));
@@ -460,6 +466,7 @@ pub fn run(args: Args<'_>) -> Result<(), CliError> {
                 cleanliness: observation.view.cleanliness.to_string(),
                 unmerged_commits: observation.view.unmerged_commits,
                 audit_event: None,
+                successor_run_id: landed_successor.as_ref().map(ToString::to_string),
                 dry_run: true,
             },
             args.spec,
@@ -485,6 +492,7 @@ pub fn run(args: Args<'_>) -> Result<(), CliError> {
             &observation,
             &manifest,
             &git,
+            landed_successor.as_ref(),
         )?
     };
     if !orphan && observation.view.worktree_present && auth.identity.is_some() {
@@ -637,6 +645,10 @@ pub fn run(args: Args<'_>) -> Result<(), CliError> {
             cleanliness: auth.cleanliness.clone(),
             unmerged_commits: auth.unmerged_commits,
             audit_event: Some(audit_view(seq, &auth)),
+            successor_run_id: auth
+                .successor_run_id
+                .clone()
+                .or_else(|| landed_successor.as_ref().map(ToString::to_string)),
             dry_run: false,
         },
         args.spec,
@@ -650,6 +662,7 @@ fn authorization(
     o: &RetainedObservation,
     manifest: &taskfleet_core::Manifest,
     git: &Git,
+    landed_successor: Option<&taskfleet_core::RunId>,
 ) -> Result<Authorization, CliError> {
     let branch_oid = o
         .view
@@ -710,6 +723,7 @@ fn authorization(
         unmerged_commits: o.view.unmerged_commits,
         identity,
         branch_oid,
+        successor_run_id: landed_successor.map(ToString::to_string),
     })
 }
 
@@ -983,6 +997,9 @@ fn emit(payload: Payload, spec: &OutputSpec, warnings: &[String]) -> Result<(), 
             println!("already-discarded:  {}", payload.already_discarded);
             println!("removed-worktree:   {}", payload.removed.worktree);
             println!("removed-branch:     {}", payload.removed.branch);
+            if let Some(successor) = &payload.successor_run_id {
+                println!("successor-run:      {successor}");
+            }
             if payload.dry_run {
                 println!("note:               --dry-run (no audit event or deletion)");
             }

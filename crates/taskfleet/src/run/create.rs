@@ -367,9 +367,13 @@ pub fn run(mut args: Args<'_>) -> Result<(), CliError> {
             }
         }
         args.no_parent |= c.old_manifest.no_parent;
-        if args.idempotency_key.is_none() {
-            args.idempotency_key = Some(format!("continue-from:{}", c.old_id));
+        if args.idempotency_key.is_some() {
+            return Err(CliError::user(
+                "invalid_arguments",
+                "--idempotency-key cannot be combined with --continue-from; the successor key is derived from the predecessor run id",
+            ));
         }
+        args.idempotency_key = Some(format!("continue-from:{}", c.old_id));
     }
     args.kind = Some(kind);
     args.title = Some(title.clone());
@@ -492,6 +496,30 @@ pub fn run(mut args: Args<'_>) -> Result<(), CliError> {
                         );
                     }
                     if let Some(c) = continuation.as_ref() {
+                        if manifest.predecessor_run_id.as_ref() != Some(&c.old_id) {
+                            return Err(CliError::user(
+                                "idempotency_key_conflict",
+                                format!(
+                                    "key belongs to run {} which is not a successor of {}",
+                                    existing.run_id, c.old_id
+                                ),
+                            ));
+                        }
+                        if manifest.node_count == 0 {
+                            if let Some(refusal) = &manifest.model_launch.refusal {
+                                return Err(super::model_resolver::replay_error(
+                                    refusal,
+                                    &existing.run_id,
+                                ));
+                            }
+                            return Err(CliError::user(
+                                "idempotency_key_conflict",
+                                format!(
+                                    "key belongs to run {} which has no worker node",
+                                    existing.run_id
+                                ),
+                            ));
+                        }
                         repair_successor_link(c, &existing_id)?;
                     }
                     let parent_run_id = manifest.parent_run_id.as_ref().map(ToString::to_string);
@@ -525,7 +553,7 @@ pub fn run(mut args: Args<'_>) -> Result<(), CliError> {
     // Resolve user-owned profiles and deterministic static fallback before any
     // mutation. With no configured profiles this deliberately returns the old
     // harness-only launcher for backward compatibility.
-    let explicit_interaction = if args.interactive {
+    let explicit_interaction = if lifecycle == Lifecycle::Interactive {
         Lifecycle::Interactive
     } else {
         Lifecycle::Autonomous
@@ -862,6 +890,30 @@ pub fn run(mut args: Args<'_>) -> Result<(), CliError> {
                         );
                     }
                     if let Some(c) = continuation.as_ref() {
+                        if manifest.predecessor_run_id.as_ref() != Some(&c.old_id) {
+                            return Err(CliError::user(
+                                "idempotency_key_conflict",
+                                format!(
+                                    "key belongs to run {} which is not a successor of {}",
+                                    existing.run_id, c.old_id
+                                ),
+                            ));
+                        }
+                        if manifest.node_count == 0 {
+                            if let Some(refusal) = &manifest.model_launch.refusal {
+                                return Err(super::model_resolver::replay_error(
+                                    refusal,
+                                    &existing.run_id,
+                                ));
+                            }
+                            return Err(CliError::user(
+                                "idempotency_key_conflict",
+                                format!(
+                                    "key belongs to run {} which has no worker node",
+                                    existing.run_id
+                                ),
+                            ));
+                        }
                         repair_successor_link(c, &existing_id)?;
                     }
                     let predecessor_run_id = manifest
@@ -1158,7 +1210,15 @@ pub fn run(mut args: Args<'_>) -> Result<(), CliError> {
             private_prompt = Some(prompt);
             None
         } else {
-            Some(write_worker_prompt(&staging_dir, &src, &preamble)?)
+            let original_brief = continuation
+                .as_ref()
+                .map_or(src.as_str(), |c| c.original_brief.as_str());
+            Some(write_worker_prompt(
+                &staging_dir,
+                &src,
+                original_brief,
+                &preamble,
+            )?)
         }
     };
 
@@ -2253,6 +2313,15 @@ struct Continuation {
 fn resolve_predecessor_paths(root: &Path, arg: &str) -> Result<RunPaths, CliError> {
     if let Some(stores) = crate::store::active() {
         let (owner, id) = stores.selector(arg, false)?;
+        if owner != crate::store::Owner::Native {
+            return Err(CliError::user(
+                "foreign_run_store",
+                format!(
+                    "run {id} lives in a retained predecessor store; continuing it with this binary would write that store through the wrong writer"
+                ),
+            )
+            .with_invalid_value(id.to_string()));
+        }
         run_paths_exact(stores.root(owner), &id)
     } else {
         super::run_paths_from_cli_arg(root, arg)
@@ -2364,7 +2433,6 @@ fn resolve_continuation(root: &Path, arg: &str) -> Result<Continuation, CliError
                 .filter(|path| Path::new(path).is_dir())
                 .and_then(|path| git.head_oid(path))
         })
-        .or_else(|| old_node.base_sha.clone())
         .or_else(|| git.ref_oid(&source_repo, &source_branch))
         .ok_or_else(|| {
             CliError::user(
@@ -2418,9 +2486,11 @@ fn resolve_continuation(root: &Path, arg: &str) -> Result<Continuation, CliError
 }
 
 fn predecessor_brief(old_paths: &RunPaths, old_node: &Node) -> Result<String, CliError> {
-    if let Ok(brief) = std::fs::read_to_string(old_paths.root.join("brief.md")) {
-        if !brief.trim().is_empty() {
-            return Ok(brief);
+    for name in ["original-brief.md", "brief.md"] {
+        if let Ok(brief) = std::fs::read_to_string(old_paths.root.join(name)) {
+            if !brief.trim().is_empty() {
+                return Ok(brief);
+            }
         }
     }
     if let Some(task) = old_node
@@ -2431,10 +2501,15 @@ fn predecessor_brief(old_paths: &RunPaths, old_node: &Node) -> Result<String, Cl
         return Ok(task.to_string());
     }
     if let Ok(prompt) = std::fs::read_to_string(old_paths.root.join("prompt.md")) {
-        let brief = prompt
-            .split_once("\n---\n")
-            .map_or(prompt.as_str(), |(_, rest)| rest)
-            .trim_start_matches('\n');
+        let after_marker = prompt
+            .split_once("The original task brief follows.")
+            .map(|(_, rest)| rest.trim_start_matches('\n'));
+        let brief = after_marker.unwrap_or_else(|| {
+            prompt
+                .split_once("\n---\n")
+                .map_or(prompt.as_str(), |(_, rest)| rest)
+                .trim_start_matches('\n')
+        });
         if !brief.trim().is_empty() {
             return Ok(brief.to_string());
         }
@@ -2442,7 +2517,7 @@ fn predecessor_brief(old_paths: &RunPaths, old_node: &Node) -> Result<String, Cl
     Err(CliError::user(
         "predecessor_brief_missing",
         format!(
-            "run {} has no readable original brief (brief.md, task or prompt.md)",
+            "run {} has no readable original brief (original-brief.md, brief.md, task or prompt.md)",
             old_paths.run_id
         ),
     ))
@@ -2551,12 +2626,14 @@ fn describe_predecessor_worktree(worktree: Option<&str>) -> String {
     }
     let Some(out) = git_command(path, &["status", "--porcelain", "--untracked-files=all"]) else {
         return format!(
-            "- Old worktree `{path}` was kept, but `git status` could not inspect its uncommitted leftovers. Inspect it yourself with `git -C '{path}' status --short`.\n"
+            "- Old worktree `{path}` was kept, but `git status` could not inspect its uncommitted leftovers. Inspect it yourself with `git -C {} status --short`.\n",
+            shell_quote(path)
         );
     };
     if !out.status.success() {
         return format!(
-            "- Old worktree `{path}` was kept, but `git status` could not inspect its uncommitted leftovers. Inspect it yourself with `git -C '{path}' status --short`.\n"
+            "- Old worktree `{path}` was kept, but `git status` could not inspect its uncommitted leftovers. Inspect it yourself with `git -C {} status --short`.\n",
+            shell_quote(path)
         );
     }
     let status = String::from_utf8_lossy(&out.stdout);
@@ -2596,12 +2673,21 @@ fn describe_predecessor_session(
             if path.is_file() {
                 return session_available("Pi archived transcript", &path);
             }
+        }
+        let live_root = old_paths.root.parent().and_then(Path::parent);
+        if let Some(live) = live_root
+            .map(|root| root.join(&evidence.live_session_path))
+            .filter(|path| path.is_file())
+        {
+            return session_available("Pi live transcript, not yet archived", &live);
+        }
+        if let Some(relative) = evidence.transcript_path.as_deref() {
             return format!(
                 "Session file: unknown (recorded Pi transcript `{}` does not exist)\n",
-                path.display()
+                old_paths.root.join(relative).display()
             );
         }
-        return "Session file: unknown (Pi evidence has no archived transcript path)\n".into();
+        return "Session file: unknown (no Pi transcript file was found at the archived or live path)\n".into();
     }
     match harness.as_deref() {
         Some("pi") => "Session file: unknown (no Pi session evidence was recorded)\n".into(),
@@ -2719,15 +2805,21 @@ fn append_successor_link_if_missing(
     successor_id: &RunId,
 ) -> Result<(), CliError> {
     let key = format!("successor-linked:{successor_id}");
-    taskfleet_core::RunLock::with_lock(predecessor, |lock| {
-        let events = taskfleet_core::read_all_events(&predecessor.events())?;
-        let already = events.iter().any(|event| {
-            event.kind == "run.successor_linked"
-                && event.data.get("successor_run_id").and_then(Value::as_str)
-                    == Some(successor_id.as_str())
-        });
-        if already {
-            return Ok(());
+    let outcome = taskfleet_core::RunLock::with_lock(predecessor, |lock| {
+        taskfleet_core::replay_unapplied_unlocked(lock, predecessor)?;
+        let manifest = taskfleet_core::read_manifest_opt(predecessor)?;
+        match manifest.and_then(|m| m.successor_run_id) {
+            Some(existing) if &existing == successor_id => return Ok(Ok(())),
+            Some(existing) => {
+                return Ok(Err(CliError::user(
+                    "successor_conflict",
+                    format!(
+                        "run {} is already linked to successor {existing}, not {successor_id}",
+                        predecessor.run_id
+                    ),
+                )))
+            }
+            None => {}
         }
         taskfleet_core::append_and_apply_unlocked(
             lock,
@@ -2737,9 +2829,10 @@ fn append_successor_link_if_missing(
             Some(&key),
             json!({"successor_run_id": successor_id.as_str()}),
         )?;
-        Ok(())
+        Ok(Ok(()))
     })
-    .map_err(from_core)
+    .map_err(from_core)?;
+    outcome
 }
 
 fn repair_successor_link(c: &Continuation, successor_id: &RunId) -> Result<(), CliError> {
@@ -2799,9 +2892,11 @@ fn resolve_prompt_source(
 fn write_worker_prompt(
     run_dir: &std::path::Path,
     brief: &str,
+    original_brief: &str,
     preamble: &str,
 ) -> Result<PathBuf, CliError> {
     spawn::write_run_file(run_dir, "brief.md", brief)?;
+    spawn::write_run_file(run_dir, "original-brief.md", original_brief)?;
     spawn::write_prompt_file(run_dir, &format!("{preamble}\n\n{brief}"))
 }
 
@@ -3379,7 +3474,13 @@ mod tests {
             "01JXRUNID000",
             crate::harness::prompt::Decider::Parent,
         );
-        let p = write_worker_prompt(dir.path(), "research WAL implementations", &preamble).unwrap();
+        let p = write_worker_prompt(
+            dir.path(),
+            "research WAL implementations",
+            "research WAL implementations",
+            &preamble,
+        )
+        .unwrap();
         let body = std::fs::read_to_string(p).unwrap();
         // Common run context leads, then the harness shim, then the brief.
         assert!(body.starts_with("# Taskfleet run context"));
@@ -3403,7 +3504,7 @@ mod tests {
         );
         let brief = resolve_prompt_source(None, caller.to_str()).unwrap();
         std::fs::rename(&caller, caller.with_extension("moved")).unwrap();
-        let p = write_worker_prompt(dir.path(), &brief, &preamble).unwrap();
+        let p = write_worker_prompt(dir.path(), &brief, &brief, &preamble).unwrap();
         assert_ne!(
             p, caller,
             "derived prompt must be a new file in the run dir"

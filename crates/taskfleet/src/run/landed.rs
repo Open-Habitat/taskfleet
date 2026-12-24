@@ -192,7 +192,7 @@ pub(crate) fn landing_signal_for_run(
     git: &str,
 ) -> LandingSignal {
     let own = landing_signal(inputs, git);
-    if successor_chain_landed(home_root, manifest, git) {
+    if !own.landed && successor_chain_landed(home_root, manifest).is_some() {
         return LandingSignal {
             landed: true,
             method: LandedMethod::SuccessorMerged,
@@ -201,14 +201,15 @@ pub(crate) fn landing_signal_for_run(
     own
 }
 
-/// True when any run reachable through the immutable successor links has its
-/// own landing confirmed (Git or report marker). Used by landing display and
-/// by predecessor discard after the chain lands.
+/// The first run reachable through the immutable successor links whose own
+/// terminal report is a confirmed `run merge`. A successor's own `git cherry`
+/// check is bounded by its fork point (the predecessor's tip), so it cannot
+/// prove the inherited commits landed; the recorded merge report is the
+/// authoritative success truth. Used by landing display and predecessor discard.
 pub(crate) fn successor_chain_landed(
     home_root: &std::path::Path,
     manifest: &Manifest,
-    git: &str,
-) -> bool {
+) -> Option<RunId> {
     let node_id = NodeId::parse_str("n-0001").expect("constant node id");
     let mut seen: HashSet<RunId> = HashSet::new();
     let mut next = manifest.successor_run_id.clone();
@@ -231,25 +232,16 @@ pub(crate) fn successor_chain_landed(
         let Some((succ_manifest, succ_node)) = loaded else {
             break;
         };
-        let succ_report = succ_node
+        if succ_node
             .as_ref()
-            .and_then(|node| node.last_report.as_ref());
-        let succ_inputs = LandingInputs {
-            source_repo: succ_manifest.source_repo.as_deref(),
-            source_branch: succ_manifest.source_branch.as_deref(),
-            worktree_path: succ_node
-                .as_ref()
-                .and_then(|node| node.worktree_path.as_deref()),
-            branch: succ_node.as_ref().and_then(|node| node.branch.as_deref()),
-            base_sha: succ_node.as_ref().and_then(|node| node.base_sha.as_deref()),
-            report: succ_report,
-        };
-        if landing_signal(&succ_inputs, git).landed {
-            return true;
+            .and_then(|node| node.last_report.as_ref())
+            .is_some_and(ReportOrigin::report_is_confirmed_merge)
+        {
+            return Some(successor_id);
         }
         next = succ_manifest.successor_run_id;
     }
-    false
+    None
 }
 
 /// True when a terminal report is a confirmed **successful** merge — the only

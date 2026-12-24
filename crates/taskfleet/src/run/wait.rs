@@ -128,7 +128,7 @@ use crate::error::CliError;
 use crate::output::{self, OutputFormat, OutputSpec};
 use crate::run::dto::SupervisorView;
 use crate::run::stalled::{stall_kind, StallKind};
-use crate::run::{from_core, run_paths_from_cli_arg, status_kebab};
+use crate::run::{from_core, run_paths_from_cli_arg};
 
 /// Reporting node whose terminal `node.report` carries the run's outcome
 /// summary. Every single-worker worktree kind has exactly one node
@@ -818,6 +818,9 @@ fn current_status(paths: &RunPaths) -> Result<Option<Status>, CliError> {
 /// verdict, and the attention verdict from disagreeing (mirrors `run show`).
 struct Settle {
     status: Status,
+    /// Effective wire status (`handed-over` for a completed handover whose
+    /// on-disk terminal status stays `done`).
+    effective_status: &'static str,
     stall: Option<StallKind>,
     /// The reporting node exited cleanly but is still non-terminal — it skipped
     /// `run merge`. A durable told fact ([`taskfleet_core::Node::worker_exit`]), not a
@@ -1032,8 +1035,13 @@ fn current_settle(
                 woke: crate::run::no_progress::wakes_wait(since, wait_started_at, now),
             });
         let controls = super::controls::view(paths, &m, node.as_ref(), now)?;
+        let effective_status = crate::run::effective_status_kebab(
+            m.status,
+            node.as_ref().and_then(|n| n.last_report.as_ref()),
+        );
         Ok(Some(Settle {
             status: m.status,
+            effective_status,
             controls,
             stall,
             attention,
@@ -1477,7 +1485,6 @@ fn any_settled_error(outcomes: &[RunOutcome], terminal_only: bool) -> bool {
 /// status change (it stays `pending`) still surfaces one line. Best-effort: a
 /// serialization failure is swallowed rather than aborting the wait.
 fn emit_progress(run_id: &str, settle: &Settle) {
-    let status = settle.status;
     let stalled = settle.stall.is_some();
     let attention_required = settle.attention;
     let awaiting_input = settle.awaiting_input.is_some();
@@ -1491,7 +1498,7 @@ fn emit_progress(run_id: &str, settle: &Settle) {
         .map(|c| (c.generation, c.state.needs_attention()));
     let mut event = serde_json::json!({
         "run_id": run_id,
-        "status": status_kebab(status),
+        "status": settle.effective_status,
         "stalled": stalled,
         "attention_required": attention_required,
         "awaiting_input": awaiting_input,
