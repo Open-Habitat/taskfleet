@@ -7463,7 +7463,7 @@ expression: value
                 "long": "idempotency-key",
                 "long_aliases": [],
                 "short_aliases": [],
-                "help": "Structured only: stable logical request key; reuse only for the same input",
+                "help": "Stable request key for structured delivery or a new resident round; reuse only for the same input",
                 "value_names": [
                   "IDEMPOTENCY_KEY"
                 ],
@@ -7600,6 +7600,39 @@ expression: value
                 ],
                 "accepts_file_paths": true,
                 "conflicts_with": [],
+                "requires": [],
+                "required_unless_present": [],
+                "arity": {
+                  "min": 1,
+                  "max": 1,
+                  "repeated": false,
+                  "multi_value": false,
+                  "require_equals": false
+                }
+              },
+              {
+                "name": "round_model",
+                "long": "round-model",
+                "long_aliases": [],
+                "short_aliases": [],
+                "help": "Pi resident only: exact provider/model for the new round, checked by the model resolver",
+                "value_names": [
+                  "PROVIDER/MODEL"
+                ],
+                "takes_value": true,
+                "multiple": false,
+                "required": false,
+                "is_global": false,
+                "hidden": false,
+                "deprecated": false,
+                "defaults": [],
+                "accepted_values": [],
+                "accepts_file_paths": false,
+                "conflicts_with": [
+                  "follow_up",
+                  "origin",
+                  "target"
+                ],
                 "requires": [],
                 "required_unless_present": [],
                 "arity": {

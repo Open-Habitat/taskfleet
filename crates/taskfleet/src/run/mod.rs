@@ -434,9 +434,12 @@ pub enum RunAction {
         /// reported its round but is still stopping.
         #[arg(long, value_parser = wait::parse_duration, default_value = "2m")]
         wait_exit: Duration,
-        /// Structured only: stable logical request key; reuse only for the same input.
+        /// Stable request key for structured delivery or a new resident round; reuse only for the same input.
         #[arg(long)]
         idempotency_key: Option<String>,
+        /// Pi resident only: exact provider/model for the new round, checked by the model resolver.
+        #[arg(long, value_name = "PROVIDER/MODEL", conflicts_with_all = ["follow_up", "target", "origin"])]
+        round_model: Option<String>,
         /// Structured only: queue after active work instead of steering it.
         #[arg(long, requires = "idempotency_key")]
         follow_up: bool,
@@ -1157,6 +1160,7 @@ pub fn dispatch(action: RunAction, spec: &OutputSpec, warnings: &[String]) -> Re
             body_file,
             wait_exit,
             idempotency_key,
+            round_model,
             follow_up,
             target,
             origin,
@@ -1167,6 +1171,7 @@ pub fn dispatch(action: RunAction, spec: &OutputSpec, warnings: &[String]) -> Re
             body_file: body_file.as_deref(),
             wait_exit,
             idempotency_key: idempotency_key.as_deref(),
+            round_model: round_model.as_deref(),
             follow_up,
             target: target.as_deref(),
             origin: origin.as_deref(),

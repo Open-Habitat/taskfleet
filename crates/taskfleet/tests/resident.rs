@@ -407,6 +407,325 @@ fn refused_resident_round_preserves_the_last_round_and_rechecks_its_native_sessi
     }
 }
 
+/// The real callback's explicit-selection branch reads argv rather than
+/// the prior transcript model, and returns both exact Pi selectors.
+struct RoundResolver {
+    path: PathBuf,
+    reply: PathBuf,
+    requests: PathBuf,
+}
+
+impl RoundResolver {
+    fn new(f: &Fixture) -> Self {
+        let path = f.ctrl.path().join("resolver");
+        let reply = f.ctrl.path().join("reply");
+        let requests = f.ctrl.path().join("requests");
+        std::fs::write(
+            &path,
+            format!(
+                "#!/bin/sh\n/bin/cat >> '{}'\nexec /bin/cat '{}'\n",
+                requests.display(),
+                reply.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        Self {
+            path,
+            reply,
+            requests,
+        }
+    }
+
+    fn reply(&self, value: Value) {
+        std::fs::write(&self.reply, value.to_string()).unwrap();
+    }
+
+    fn allow(&self, provider: &str, pair: &str) {
+        self.reply(json!({"model": pair, "args": ["--thinking", "high", "--provider", provider, "--model", pair]}));
+    }
+
+    fn calls(&self) -> Vec<Value> {
+        std::fs::read_to_string(&self.requests)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect()
+    }
+}
+
+#[test]
+fn one_round_model_respects_policy_and_restores_pinned_selection() {
+    let f = Fixture::new("pi");
+    let r = RoundResolver::new(&f);
+    // Pin the original model in the profile itself, not just as a workspace fallback.
+    let config = f.home.path().join("config.toml");
+    let pinned = std::fs::read_to_string(&config).unwrap().replace(
+        r#""],telemetry="#,
+        r#"","--provider","first","--model","first/original","--thinking","high"],telemetry="#,
+    );
+    std::fs::write(config, pinned).unwrap();
+    let id = f.create("checker", &[]);
+    let first = f.argv(0);
+    assert_eq!(flag_value(&first, "--model"), "first/original");
+    let session = flag_value(&first, "--session");
+    let message = |pair: &str| {
+        let mut cmd = f.cmd();
+        cmd.args([
+            "run",
+            "message",
+            &id,
+            "message for round two",
+            "--json",
+            "--idempotency-key",
+            "round-two",
+            "--round-model",
+            pair,
+        ]);
+        cmd
+    };
+    let running = message("second/allowed").output().unwrap();
+    assert_eq!(error_code(&running), "worker_running");
+    assert!(!kinds(&f.events(&id)).contains(&"worker.message.attempted".into()));
+
+    f.commit("ROUND", "preserve me");
+    f.report_round(&id, "first round done");
+    f.end_attempt(0, 0);
+    f.wait_exit_recorded(&id, 0);
+    let before = f.node(&id);
+    let head = git(&f.worktree, &["rev-parse", "HEAD"]);
+    f.advance_main("OTHER");
+    let session_before = std::fs::read(session).unwrap();
+    r.reply(json!({"code":"model_unavailable", "message":"Use a permitted background model."}));
+    let refused = message("second/allowed")
+        .env("TASKFLEET_MODEL_RESOLVER", &r.path)
+        .output()
+        .unwrap();
+    assert_eq!(error_code(&refused), "model_unavailable");
+    // A resolver must not substitute a different pair, or attest to the
+    // requested pair while giving Pi different argv.
+    r.allow("second", "second/replacement");
+    assert_eq!(
+        error_code(&message("second/allowed").output().unwrap()),
+        "model_resolver_failed"
+    );
+    r.reply(json!({"model": "second/allowed", "args": ["--provider", "second", "--model", "second/replacement"]}));
+    assert_eq!(
+        error_code(&message("second/allowed").output().unwrap()),
+        "model_resolver_failed"
+    );
+    assert_eq!(f.node(&id), before);
+    assert_eq!(git(&f.worktree, &["rev-parse", "HEAD"]), head);
+    assert_eq!(std::fs::read(session).unwrap(), session_before);
+    assert!(!f.ctrl.path().join("argv-1").exists());
+
+    r.allow("second", "second/allowed");
+    let started = message("second/allowed").output().unwrap();
+    assert!(
+        started.status.success(),
+        "{}",
+        String::from_utf8_lossy(&started.stderr)
+    );
+    let receipt: Value = serde_json::from_slice(&started.stdout).unwrap();
+    assert_eq!(receipt["data"]["resumed"]["round_model"], "second/allowed");
+    let second = f.argv(1);
+    assert_eq!(flag_value(&second, "--session"), session);
+    assert_eq!(flag_value(&second, "--model"), "second/allowed");
+    assert_eq!(flag_value(&second, "--provider"), "second");
+    let show = f.show(&id);
+    assert_eq!(show["manifest"]["model"], "second/allowed");
+    assert!(show["manifest"].get("model_refusal").is_none());
+    assert_eq!(show["resident"]["round_model"], "second/allowed");
+    let replayed = message("second/allowed").output().unwrap();
+    assert_eq!(
+        serde_json::from_slice::<Value>(&replayed.stdout).unwrap(),
+        receipt
+    );
+    assert_eq!(
+        error_code(&message("second/replacement").output().unwrap()),
+        "idempotency_key_conflict"
+    );
+    let changed = f.fail(&[
+        "run",
+        "message",
+        &id,
+        "message for round TWO",
+        "--json",
+        "--idempotency-key",
+        "round-two",
+        "--round-model",
+        "second/allowed",
+    ]);
+    assert_eq!(changed["error"]["code"], "idempotency_key_conflict");
+    assert_eq!(r.calls().len(), 4);
+    assert_eq!(r.calls()[0]["resume_session"], Value::Null);
+    assert_eq!(
+        r.calls()[0]["args"],
+        json!([
+            "--provider",
+            "second",
+            "--model",
+            "second/allowed",
+            "--thinking",
+            "high"
+        ])
+    );
+    assert!(!std::fs::read_to_string(f.events(&id))
+        .unwrap()
+        .contains("message for round two"));
+
+    f.report_round(&id, "second round done");
+    f.end_attempt(1, 0);
+    f.wait_exit_recorded(&id, 1);
+    r.allow("first", "first/original");
+    f.ok(&["run", "message", &id, "third round", "--json"]);
+    let third = f.argv(2);
+    assert_eq!(flag_value(&third, "--session"), session);
+    assert_eq!(flag_value(&third, "--model"), "first/original");
+    let calls = r.calls();
+    assert_eq!(calls[4]["resume_session"], Value::Null);
+    assert_eq!(
+        calls[4]["args"],
+        json!([
+            "--provider",
+            "first",
+            "--model",
+            "first/original",
+            "--thinking",
+            "high"
+        ])
+    );
+    let show = f.show(&id);
+    assert_eq!(show["manifest"]["model"], "first/original");
+    assert!(show["resident"].get("round_model").is_none());
+    assert_eq!(
+        kinds(&f.events(&id))
+            .iter()
+            .filter(|kind| *kind == "node.resumed")
+            .count(),
+        2
+    );
+}
+
+#[test]
+fn keyed_round_model_does_not_relaunch_after_acceptance_then_crash() {
+    let f = Fixture::new("pi");
+    let r = RoundResolver::new(&f);
+    let id = f.create("checker", &[]);
+    f.argv(0);
+    f.report_round(&id, "ready");
+    f.end_attempt(0, 0);
+    f.wait_exit_recorded(&id, 0);
+    r.allow("fixture", "fixture/other");
+    let args = [
+        "run",
+        "message",
+        &id,
+        "start this round",
+        "--round-model",
+        "fixture/other",
+        "--idempotency-key",
+        "crash-test",
+        "--json",
+    ];
+    use std::process::Stdio;
+    let mut child = f
+        .cmd()
+        .args(args)
+        .env("TASKFLEET_MODEL_RESOLVER", &r.path)
+        .env("NATIVE_TEST_ABORT_RESUME_GATE", f.ctrl.path())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let ready = f.ctrl.path().join("ready");
+    while !ready.exists() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    child.kill().unwrap();
+    std::fs::write(f.ctrl.path().join("abort"), "").unwrap();
+    assert!(!child.wait().unwrap().success());
+    assert!(ready.exists(), "resume never reached the pre-launch gate");
+    let events = kinds(&f.events(&id));
+    assert_eq!(
+        events
+            .iter()
+            .filter(|kind| *kind == "worker.message.attempted")
+            .count(),
+        1
+    );
+    assert!(!events.contains(&"node.resumed".into()));
+    let error = f.fail(&args);
+    assert_eq!(error["error"]["code"], "resident_resume_unknown");
+    assert_eq!(error["error"]["details"]["delivery"], "unknown");
+    assert!(!f.ctrl.path().join("argv-1").exists());
+    assert_eq!(r.calls().len(), 1);
+    assert_eq!(f.show(&id)["resident"]["last_round"]["open"], true);
+    let fresh = f.fail(&["run", "message", &id, "start with usual model", "--json"]);
+    assert_eq!(fresh["error"]["code"], "resident_resume_unknown");
+    assert_eq!(fresh["error"]["details"], error["error"]["details"]);
+}
+
+#[test]
+fn a_failed_override_still_probes_the_usual_model_on_the_next_message() {
+    let f = Fixture::new("pi");
+    let r = RoundResolver::new(&f);
+    let id = f.create("checker", &["--model-fallback", "first/original"]);
+    let first = f.argv(0);
+    let session = flag_value(&first, "--session");
+    f.report_round(&id, "ready");
+    f.end_attempt(0, 0);
+    f.wait_exit_recorded(&id, 0);
+    r.allow("second", "second/temporary");
+    std::fs::write(f.ctrl.path().join("abort"), "").unwrap();
+    let failed = f
+        .cmd()
+        .env("TASKFLEET_MODEL_RESOLVER", &r.path)
+        .env("NATIVE_TEST_ABORT_RESUME_GATE", f.ctrl.path())
+        .args([
+            "run",
+            "message",
+            &id,
+            "try another",
+            "--round-model",
+            "second/temporary",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(error_code(&failed), "resume_launch_failed");
+    // A launch failure can happen after Pi starts and writes this record.
+    // Simulate that fact without racing the production launcher handshake.
+    use std::io::Write as _;
+    writeln!(
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(session)
+            .unwrap(),
+        "{}",
+        json!({"type":"model_change", "provider":"second", "modelId":"temporary"})
+    )
+    .unwrap();
+    r.allow("first", "first/original");
+    f.ok(&["run", "message", &id, "use usual model", "--json"]);
+    assert_eq!(r.calls()[1]["resume_session"], Value::Null);
+    assert_eq!(r.calls()[1]["args"], json!(["--model", "first/original"]));
+    assert_eq!(flag_value(&f.argv(1), "--model"), "first/original");
+}
+
+fn error_code(output: &std::process::Output) -> String {
+    assert!(
+        !output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    serde_json::from_slice::<Value>(&output.stderr).unwrap()["error"]["code"]
+        .as_str()
+        .unwrap()
+        .to_owned()
+}
+
 fn flag_value<'a>(argv: &'a [String], flag: &str) -> &'a str {
     let at = argv
         .iter()
@@ -723,6 +1042,17 @@ fn failed_one_shot_pi_run_leaves_no_message_adapter() {
         .join(format!("message-{id}.ts"))
         .exists());
     break_evidence_and_bind_socket(&f, &id, 0);
+    let changed = f.fail(&[
+        "run",
+        "message",
+        &id,
+        "one-shot worker",
+        "--round-model",
+        "fixture/other",
+        "--json",
+    ]);
+    assert_eq!(changed["error"]["code"], "round_model_unsupported");
+    assert!(!kinds(&f.events(&id)).contains(&"worker.message.attempted".into()));
     f.end_attempt(0, 3);
     wait_event_count(&f.events(&id), "worker.evidence.failed", 1);
     assert_eq!(f.show(&id)["status"], "failed");
@@ -751,6 +1081,17 @@ fn claude_resident_resumes_by_session_id_and_refuses_mid_round_messages() {
     f.wait_exit_recorded(&id, 0);
     std::thread::sleep(Duration::from_millis(1500));
     assert_eq!(f.show(&id)["status"], "pending");
+    let changed = f.fail(&[
+        "run",
+        "message",
+        &id,
+        "change model",
+        "--round-model",
+        "anthropic/other",
+        "--json",
+    ]);
+    assert_eq!(changed["error"]["code"], "round_model_unsupported");
+    assert!(!f.ctrl.path().join("argv-1").exists());
 
     let msg = f.ok(&["run", "message", &id, "check the fix", "--json"]);
     assert_eq!(msg["data"]["resumed"]["rebase"]["state"], "up-to-date");

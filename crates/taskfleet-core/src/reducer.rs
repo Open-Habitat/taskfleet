@@ -727,13 +727,30 @@ fn fold_resolved_model(paths: &RunPaths, ev: &Event, manifest: &mut Manifest) ->
 
 fn resolved_model_ops(paths: &RunPaths, ev: &Event, node: Node) -> Result<Vec<ProjectionOp>> {
     let mut ops = Vec::new();
-    if ev.data.get("resolved_model").is_some_and(|v| !v.is_null()) {
-        if let Some(mut manifest) = read_manifest_opt(paths)? {
+    let round_model: Option<String> = if ev.kind == "node.resumed" {
+        optional_value(&paths.events(), ev, &ev.data, "round_model")?
+    } else {
+        None
+    };
+    let projects_model =
+        round_model.is_some() || ev.data.get("resolved_model").is_some_and(|v| !v.is_null());
+    if let Some(mut manifest) = projects_model
+        .then(|| read_manifest_opt(paths))
+        .transpose()?
+        .flatten()
+    {
+        if let Some(model) = round_model {
+            // The one-round selection is launch evidence, never the default
+            // candidate for another resume. Leave agent_selection intact.
+            manifest.model_launch.model = Some(model);
+            manifest.model_launch.refusal = None;
+            manifest.updated_at = ev.ts;
+        } else {
             fold_resolved_model(paths, ev, &mut manifest)?;
-            // Commit the manifest first: the node's new attempt can already
-            // have been projected when this event is replayed.
-            ops.push(ProjectionOp::Manifest(manifest));
         }
+        // Commit the manifest first: the new attempt can already have been
+        // projected when this event is replayed.
+        ops.push(ProjectionOp::Manifest(manifest));
     }
     ops.push(ProjectionOp::Node(node));
     Ok(ops)

@@ -110,6 +110,7 @@ pub(super) struct Args<'a> {
     pub body_file: Option<&'a Path>,
     pub wait_exit: Duration,
     pub idempotency_key: Option<&'a str>,
+    pub round_model: Option<&'a str>,
     pub follow_up: bool,
     pub target: Option<&'a str>,
     pub origin: Option<&'a str>,
@@ -125,6 +126,7 @@ pub(super) fn run(args: Args<'_>) -> Result<(), CliError> {
         body_file,
         wait_exit,
         idempotency_key,
+        round_model,
         follow_up,
         target,
         origin,
@@ -153,6 +155,15 @@ pub(super) fn run(args: Args<'_>) -> Result<(), CliError> {
             format!("run {} not found", paths.run_id),
         ));
     };
+    let round_model = round_model
+        .map(super::resume::RoundModel::parse)
+        .transpose()?;
+    if round_model.is_some() && (manifest.resident.is_none() || !manifest.transport.is_terminal()) {
+        return Err(CliError::user(
+            "round_model_unsupported",
+            "--round-model is only supported when starting a new round of a named Pi resident (no message sent)",
+        ));
+    }
     if manifest.conversation.is_some() {
         return Err(CliError::user("conversation_target_required", "conversation messages require --target from run show, --origin person and a private --body-file"));
     }
@@ -203,10 +214,10 @@ pub(super) fn run(args: Args<'_>) -> Result<(), CliError> {
         );
     }
     crate::run::require_terminal_transport(&manifest)?;
-    if idempotency_key.is_some() || follow_up {
+    if follow_up || (idempotency_key.is_some() && manifest.resident.is_none()) {
         return Err(CliError::user(
             "structured_controls_unsupported",
-            "--idempotency-key and --follow-up require structured transport",
+            "--follow-up requires structured transport; --idempotency-key requires structured transport or a new resident round",
         ));
     }
     // A resident between rounds (ADR 0003) is resumed from its native session;
@@ -225,9 +236,21 @@ pub(super) fn run(args: Args<'_>) -> Result<(), CliError> {
             .agent_selection
             .as_ref()
             .is_some_and(|a| a.selected.harness == "pi");
-        if between_rounds || node_data.status.is_terminal() || manifest.status.is_terminal() {
-            let (id, seq, resumed) =
-                crate::run::resume::resume(&root, &paths, &node_id, &text, wait_exit)?;
+        if round_model.is_some()
+            || idempotency_key.is_some()
+            || between_rounds
+            || node_data.status.is_terminal()
+            || manifest.status.is_terminal()
+        {
+            let (id, seq, resumed) = super::resume::resume(
+                &root,
+                &paths,
+                &node_id,
+                &text,
+                wait_exit,
+                idempotency_key,
+                round_model,
+            )?;
             let payload = Receipt {
                 run_id: paths.run_id.as_str(),
                 node,

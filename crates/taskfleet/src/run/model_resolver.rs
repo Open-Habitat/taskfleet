@@ -104,6 +104,65 @@ fn model_args(harness: &str, args: &[String]) -> Vec<String> {
     model_args
 }
 
+/// Replace only Pi model selectors; the executable and other profile options
+/// remain the resident's. Explicit provider constrains Pi's model search.
+pub(super) fn pin_pi_model(selection: &mut AgentSelection, provider: &str, pair: &str) {
+    let command = &mut selection.selected.command;
+    let mut args = command.split_off(1).into_iter().peekable();
+    // Put these first so a preceding option cannot consume a model flag as
+    // its value. Keep the approved non-model arguments in their own order.
+    command.extend([
+        "--provider".into(),
+        provider.into(),
+        "--model".into(),
+        pair.into(),
+    ]);
+    while let Some(arg) = args.next() {
+        if arg == "--" {
+            command.push(arg);
+            command.extend(args);
+            break;
+        }
+        let (flag, inline) = arg
+            .split_once('=')
+            .map_or((arg.as_str(), false), |(key, _)| (key, true));
+        if matches!(flag, "--model" | "--provider" | "--models") {
+            if !inline && args.peek().is_some_and(|next| !next.starts_with('-')) {
+                args.next();
+            }
+        } else {
+            command.push(arg);
+        }
+    }
+}
+
+/// The v1 callback checks explicit argv when no transcript is supplied. This
+/// is a model-policy probe, not the launcher: the caller still reopens the
+/// original session. Never accept a substitution or a reply that unpins Pi.
+pub(super) fn resolve_exact_pi(
+    resolver: &str,
+    selection: &mut AgentSelection,
+    cwd: &Path,
+    provider: &str,
+    pair: &str,
+) -> Result<Approved, Rejected> {
+    let approved = resolve(resolver, selection, cwd, None)?;
+    let args = model_args("pi", &selection.selected.command[1..]);
+    if approved.model != pair
+        || selection.selected.command[1..]
+            .iter()
+            .any(|arg| arg == "--")
+        || (args != ["--provider", provider, "--model", pair]
+            && args != ["--model", pair, "--provider", provider])
+    {
+        return Err(Rejected::Unavailable(
+            "model resolver: reply did not pin the requested --round-model as an exact Pi provider/model".into(),
+        ));
+    }
+    pin_pi_model(selection, provider, pair);
+    Ok(approved)
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Selection {

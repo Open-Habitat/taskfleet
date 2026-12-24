@@ -7,13 +7,12 @@
 //! 1. recreates the worktree at its recorded path from the source branch when
 //!    idle expiry left the resident dormant (Claude resumes only in the same
 //!    directory, and the Pi transcript names it too);
-//! 2. rebases the worker branch onto the source branch tip so the worker sees
-//!    decisions and other landings. A conflicted rebase is left in progress and
-//!    named in the message preamble as the round's first task; a dirty tree or
-//!    a checkout off its branch skips the rebase and says so;
-//! 3. generates the next attempt's launcher from the recorded selection with
-//!    the recorded native session (Pi `--session`, Claude `--resume`) and
-//!    starts it in the worker's recorded pane or a new window of its session;
+//! 2. checks the model before rebasing, so a refusal leaves the last round
+//!    landable. A conflicted rebase is left in progress and named as the round's
+//!    first task; a dirty checkout or a checkout off its branch skips the rebase;
+//! 3. generates the next launcher with the recorded native session (Pi
+//!    `--session`, Claude `--resume`), journals the intent, and starts the
+//!    worker in its recorded pane or a new window of its tmux session;
 //! 4. appends `node.resumed` under the run lock after re-checking that the
 //!    node is still exactly the exited attempt it read, which closes the open
 //!    round with the message id.
@@ -25,12 +24,14 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use jiff::Timestamp;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 use taskfleet_core::schema::ModelRefusalLaunch;
 use taskfleet_core::{
     append_and_apply_unlocked, read_node_opt, Manifest, Node, NodeId, RunLock, RunPaths,
 };
+
+mod journal;
 
 use crate::error::CliError;
 use crate::run::resident::{self, ResidentLock};
@@ -38,7 +39,7 @@ use crate::run::spawn::{self, LaunchOptions, ResumeSession};
 use crate::run::{from_core, reattach};
 
 /// What the pre-resume rebase did, reported to the caller and the worker.
-#[derive(Serialize, Debug, Clone, PartialEq, Eq)]
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
 #[serde(tag = "state", rename_all = "kebab-case")]
 pub enum RebaseOutcome {
     /// The branch already contains the source tip.
@@ -48,7 +49,7 @@ pub enum RebaseOutcome {
     /// The rebase stopped on conflicts; it is left in progress for the worker.
     Conflicts { files: Vec<String> },
     /// The rebase was not attempted.
-    Skipped { reason: &'static str },
+    Skipped { reason: String },
 }
 
 impl RebaseOutcome {
@@ -84,7 +85,7 @@ impl RebaseOutcome {
 }
 
 /// The result of a resume, folded into the `run message` receipt.
-#[derive(Serialize, Debug, Clone)]
+#[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct Resumed {
     pub attempt: u32,
     pub round: u32,
@@ -92,6 +93,22 @@ pub struct Resumed {
     pub worktree_recreated: bool,
     pub agent_pid: i64,
     pub started_at: Timestamp,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub round_model: Option<String>,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct RoundModel<'a> {
+    pair: &'a str,
+    provider: &'a str,
+}
+
+impl<'a> RoundModel<'a> {
+    pub(super) fn parse(raw: &'a str) -> Result<Self, CliError> {
+        let (pair, provider, _) =
+            super::create::parse_model_pair(raw, "--round-model", "invalid_round_model")?;
+        Ok(Self { pair, provider })
+    }
 }
 
 fn git_err(code: &'static str) -> impl Fn(String) -> CliError {
@@ -179,14 +196,14 @@ pub(super) fn rebase_onto_source(
     if resident::git(worktree, &["symbolic-ref", "--short", "-q", "HEAD"]).as_deref() != Ok(branch)
     {
         return Ok(RebaseOutcome::Skipped {
-            reason: "the worktree is not checked out on its branch",
+            reason: "the worktree is not checked out on its branch".into(),
         });
     }
     let dirty = resident::git(worktree, &["status", "--porcelain", "--untracked-files=no"])
         .map_err(git_err("git_status_failed"))?;
     if !dirty.is_empty() {
         return Ok(RebaseOutcome::Skipped {
-            reason: "uncommitted changes in the worktree",
+            reason: "uncommitted changes in the worktree".into(),
         });
     }
     let source_oid = resident::git(
@@ -279,16 +296,70 @@ fn recorded_session(
     }
 }
 
+type ResumeReceipt = (String, u64, Resumed);
+
+/// Display the latest launched round's override, not a pending launch intent.
+/// `run show` calls this under the same shared lock as its projection reads.
+pub(super) fn latest_round_model(
+    paths: &RunPaths,
+    node: &Node,
+) -> taskfleet_core::Result<Option<String>> {
+    Ok(taskfleet_core::read_all_events(&paths.events())?
+        .into_iter()
+        .rev()
+        .find(|ev| {
+            ev.kind == "node.resumed"
+                && ev.node_id.as_ref() == Some(&node.node_id)
+                && ev.data["attempt"].as_u64() == Some(u64::from(node.retry_attempts))
+        })
+        .and_then(|ev| ev.data["round_model"].as_str().map(str::to_owned)))
+}
+
 /// Resume the exited resident worker of `node_id` with `text` as its first
 /// input. Returns the message id and what happened.
-pub(crate) fn resume(
+pub(super) fn resume(
     root: &Path,
     paths: &RunPaths,
     node_id: &NodeId,
     text: &str,
     wait_exit: Duration,
-) -> Result<(String, u64, Resumed), CliError> {
-    resident::await_worker_exit(paths, node_id, wait_exit)?;
+    key: Option<&str>,
+    choice: Option<RoundModel<'_>>,
+) -> Result<ResumeReceipt, CliError> {
+    let key = key
+        .map(|key| {
+            if key.trim().is_empty() || key.len() > 256 || key.chars().any(char::is_control) {
+                return Err(CliError::user(
+                    "invalid_idempotency_key",
+                    "--idempotency-key must be nonblank, at most 256 bytes, and contain no control characters",
+                ));
+            }
+            // Live adapter messages use UUIDs as audit keys. Keep caller keys
+            // in a separate namespace in the same journal.
+            Ok(format!("resident-message:{key}"))
+        })
+        .transpose()?;
+    let replay = |events: &[taskfleet_core::Event]| {
+        key.as_deref().map_or(Ok(None), |key| {
+            journal::replay(paths, events, node_id, key, choice, text)
+        })
+    };
+    let prior = || {
+        if key.is_some() {
+            replay(&journal::read(paths)?)
+        } else {
+            Ok(None)
+        }
+    };
+    // Check again under the resident lock: a concurrent caller can accept
+    // this key between the fast replay check and acquiring the lock.
+    if let Some(receipt) = prior()? {
+        return Ok(receipt);
+    }
+    let exit = resident::await_worker_exit(paths, node_id, wait_exit);
+    if let Err(error) = exit {
+        return prior()?.ok_or(error);
+    }
     // A resume starts a worker attempt like `run create` does, so it is a
     // participating admission: held shared from here until the attempt is
     // recorded, it keeps a resume out of a fleet activation's window. That is
@@ -298,8 +369,14 @@ pub(crate) fn resume(
     // hold an upgrade off.
     let _admission = crate::run::admission::admit(root)?;
     let _lock = ResidentLock::acquire(paths, Duration::from_secs(30))?;
+    let events = journal::read(paths)?;
+    if let Some(receipt) = replay(&events)? {
+        return Ok(receipt);
+    }
     let (manifest, node) = resident::await_worker_exit(paths, node_id, Duration::ZERO)?;
     crate::run::require_writer_fence(&manifest)?;
+    let restore_selection = journal::restore_selection(&events, node_id)?;
+    drop(events);
     let reported = node
         .resident
         .as_deref()
@@ -324,6 +401,15 @@ pub(crate) fn resume(
     let state_root = root;
     let mut selection = recorded_selection(&manifest);
     let harness = selection.selected.harness.clone();
+    if let Some(choice) = choice {
+        if harness != "pi" {
+            return Err(CliError::user(
+                "round_model_unsupported",
+                format!("--round-model requires Pi; changing models while resuming a {harness} session is not supported (no message sent)"),
+            ));
+        }
+        super::model_resolver::pin_pi_model(&mut selection, choice.provider, choice.pair);
+    }
     let session = recorded_session(&harness, state_root, &node)?;
 
     let repo = PathBuf::from(manifest.source_repo.clone().ok_or_else(|| {
@@ -366,12 +452,37 @@ pub(crate) fn resume(
         .map_or(0, |s| s.rounds_reported)
         .saturating_add(1);
     let resolver = super::model_resolver::for_existing(paths, &manifest)?;
+    // Pi logs the launch model in the native transcript. Immediately after
+    // an override, use the usual recorded candidate rather than asking the
+    // callback to infer a model from that now overridden transcript.
+    if (choice.is_some() || restore_selection) && resolver.is_none() {
+        return Err(CliError::user(
+            "round_model_resolver_required",
+            "a one-round model choice requires a pre-launch model resolver (TASKFLEET_MODEL_RESOLVER); no message sent",
+        ));
+    }
     let worktree_recreated = !worktree.exists();
     if worktree_recreated {
         recreate_worktree(&repo, &worktree, &branch, &source)?;
     }
     let (resolved_model, route) = if let Some(resolver) = &resolver {
-        match super::model_resolver::resolve(resolver, &mut selection, &worktree, Some(&session)) {
+        let resolved = if let Some(choice) = choice {
+            super::model_resolver::resolve_exact_pi(
+                resolver,
+                &mut selection,
+                &worktree,
+                choice.provider,
+                choice.pair,
+            )
+        } else {
+            super::model_resolver::resolve(
+                resolver,
+                &mut selection,
+                &worktree,
+                (!restore_selection).then_some(&session),
+            )
+        };
+        match resolved {
             Ok(approved) => (Some(approved.model), Some(approved.route)),
             Err(refusal) => {
                 if worktree_recreated {
@@ -436,21 +547,37 @@ pub(crate) fn resume(
     )?;
 
     let message_id = uuid::Uuid::new_v4().to_string();
+    let body_tag = key
+        .as_ref()
+        .map(|key| journal::body_tag(paths, key, text, true))
+        .transpose()?;
     let attempt_seq = {
         let guard = RunLock::acquire_existing(&paths.lock()).map_err(from_core)?;
+        taskfleet_core::replay_unapplied_unlocked(&guard.witness(), paths).map_err(from_core)?;
+        if !read_node_opt(paths, node_id)
+            .map_err(from_core)?
+            .is_some_and(|n| !n.status.is_terminal() && n.retry_attempts == node.retry_attempts)
+        {
+            return Err(CliError::user(
+                "worker_not_active",
+                format!("node {node_id} changed while preparing the resident round"),
+            ));
+        }
         append_and_apply_unlocked(
             &guard.witness(),
             paths,
             "worker.message.attempted",
             Some(node_id),
-            Some(&message_id),
+            Some(key.as_deref().unwrap_or(&message_id)),
             json!({
                 "message_id": message_id,
                 "sender": std::env::var("USER").unwrap_or_else(|_| "unknown".into()),
                 "sender_uid": unsafe { libc::geteuid() },
-                "adapter": "resident-resume-v1",
+                "adapter": if key.is_some() || choice.is_some() { "resident-resume-v2" } else { "resident-resume-v1" },
                 "bytes": text.len(),
                 "attempt": attempt,
+                "round_model": choice.map(|m| m.pair),
+                "body_tag": body_tag,
             }),
         )
         .map_err(from_core)?
@@ -496,13 +623,24 @@ pub(crate) fn resume(
         }
     };
 
-    let started_at = Timestamp::now();
+    let resumed = Resumed {
+        attempt,
+        round,
+        rebase,
+        worktree_recreated,
+        agent_pid: outcome.agent_pid_hint,
+        started_at: Timestamp::now(),
+        round_model: choice.map(|m| m.pair.to_owned()),
+    };
     let mut data = json!({
         "attempt": attempt,
+        "round": round,
+        "started_at": resumed.started_at,
+        "round_model": resumed.round_model,
         "message_id": message_id,
         "base_sha": base_sha,
         "worktree_recreated": worktree_recreated,
-        "rebase": rebase,
+        "rebase": resumed.rebase,
         "tmux_window": outcome.tmux_window,
         "tmux_socket": outcome.tmux_socket,
         "tmux_session": outcome.tmux_session,
@@ -532,9 +670,12 @@ pub(crate) fn resume(
         .ok(),
         "agent_pid_start_identity": outcome.agent_start_identity,
     });
-    super::model_resolver::add_selection(&mut data, resolved_model.as_deref(), &selection);
+    if choice.is_none() {
+        super::model_resolver::add_selection(&mut data, resolved_model.as_deref(), &selection);
+    }
     let appended = (|| -> Result<(), CliError> {
         let guard = RunLock::acquire_existing(&paths.lock()).map_err(from_core)?;
+        taskfleet_core::replay_unapplied_unlocked(&guard.witness(), paths).map_err(from_core)?;
         // The resident lock excludes other resumes; re-check that nothing else
         // (a cancel or a merge) settled the node while the worker started.
         let current = read_node_opt(paths, node_id).map_err(from_core)?;
@@ -579,18 +720,7 @@ pub(crate) fn resume(
         ));
     }
     ensure_supervisor(paths);
-    Ok((
-        message_id,
-        attempt_seq,
-        Resumed {
-            attempt,
-            round,
-            rebase,
-            worktree_recreated,
-            agent_pid: outcome.agent_pid_hint,
-            started_at,
-        },
-    ))
+    Ok((message_id, attempt_seq, resumed))
 }
 
 /// The recorded launch selection, or the historical built-in for old runs.

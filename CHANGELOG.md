@@ -9,6 +9,8 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- Resume a named Pi resident with `run message --round-model provider/model` when its usual model is refused. The alternative must pass the pre-launch resolver, uses the same session, and applies to one round only. A resident message can now carry an `--idempotency-key` to prevent duplicate launches on retry.
+
 ### Changed
 
 ### Fixed

@@ -85,6 +85,14 @@ case "$1" in
   rename-window) exit 97 ;; # workmux, not Taskfleet, owns display naming
   kill-window|kill-session) /bin/rm -f "$NATIVE_TEST_TMUX_STATE"; exit 0 ;;
   respawn-pane|new-window)
+    if [ -n "${NATIVE_TEST_ABORT_RESUME_GATE:-}" ]; then
+      : > "$NATIVE_TEST_ABORT_RESUME_GATE/ready"
+      i=0
+      while [ ! -f "$NATIVE_TEST_ABORT_RESUME_GATE/abort" ] && [ "$i" -lt 200 ]; do
+        /bin/sleep 0.05; i=$((i + 1))
+      done
+      exit 98
+    fi
     # Resident resume (ADR 0003): run the trailing `<launcher> <message>` in
     # the requested directory, like a pane process with TMUX_PANE set.
     shift; dir=.

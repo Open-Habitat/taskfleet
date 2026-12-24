@@ -155,7 +155,7 @@ exception to "one unit, then merge": its worker ends each round with
 session stay, and `run message <run-id>` resumes the same session after rebasing
 onto the source. `run land <run-id>` merges a round without ending the run;
 `run interrupt <run-id>` stops the current round and keeps the worker.
-`run show <name> --json` resolves the full ID and exposes `resident.round_state` (`working`, `waiting`, `dormant`).
+`run show <name> --json` resolves the full ID and exposes `resident.round_state` (`working`, `waiting`, `dormant`, `refused`). If the resolver refuses a Pi resident's usual model, the caller can send the same message with `--round-model provider/model` for just the next round. This is not a live steering option and does not apply to Claude. `taskfleet-run-overview` covers refusal and retry.
 `worktree-spinoff` covers when to use one ("Named support workers").
 
 Inside a worker's worktree, `run show --current` resolves the exact owning run

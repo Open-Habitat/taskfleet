@@ -235,7 +235,11 @@ struct SpawnResult {
     agent_pid: i32,
 }
 
-fn parse_model_fallback(raw: &str) -> Result<(&str, &str, &str), CliError> {
+pub(super) fn parse_model_pair<'a>(
+    raw: &'a str,
+    flag: &str,
+    error_code: &'static str,
+) -> Result<(&'a str, &'a str, &'a str), CliError> {
     if let Some((provider, model)) = raw.split_once('/').filter(|(provider, model)| {
         raw.len() <= 4096
             && !raw.chars().any(|c| c.is_whitespace() || c.is_control())
@@ -246,10 +250,8 @@ fn parse_model_fallback(raw: &str) -> Result<(&str, &str, &str), CliError> {
         return Ok((raw, provider, model));
     }
     Err(CliError::user(
-        "invalid_model_fallback",
-        format!(
-            "--model-fallback must be in provider/model form (at most 4096 bytes); got {raw:?}"
-        ),
+        error_code,
+        format!("{flag} must be in provider/model form (at most 4096 bytes); got {raw:?}"),
     ))
 }
 
@@ -281,7 +283,7 @@ pub fn run(mut args: Args<'_>) -> Result<(), CliError> {
     let model_fallback = args
         .model_fallback
         .as_deref()
-        .map(parse_model_fallback)
+        .map(|raw| parse_model_pair(raw, "--model-fallback", "invalid_model_fallback"))
         .transpose()?;
     let title = require_nonempty(&args.title, "title")?;
     // Admission precedes all idempotency paths, including replay repair and

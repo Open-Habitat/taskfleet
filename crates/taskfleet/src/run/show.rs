@@ -268,6 +268,14 @@ pub fn run(run_id: &str, spec: &OutputSpec, warnings: &[String]) -> Result<(), C
                 now,
             )
         });
+        let mut resident = super::resident::view(&manifest, node.as_ref());
+        if let (Some(view), Some(node)) = (
+            &mut resident,
+            node.as_ref()
+                .filter(|n| manifest.transport.is_terminal() && n.retry_attempts > 0),
+        ) {
+            view.round_model = super::resume::latest_round_model(&paths, node)?;
+        }
         let landing = LandingFields {
             source_repo: manifest.source_repo.clone(),
             source_branch: manifest.source_branch.clone(),
@@ -303,6 +311,7 @@ pub fn run(run_id: &str, spec: &OutputSpec, warnings: &[String]) -> Result<(), C
             nodes,
             transcripts,
             controls,
+            resident,
         )))
     })
     .map_err(from_core)?;
@@ -324,6 +333,7 @@ pub fn run(run_id: &str, spec: &OutputSpec, warnings: &[String]) -> Result<(), C
         nodes,
         transcripts,
         controls,
+        resident,
     ) = match scanned {
         Some(v) => v,
         None => {
@@ -403,10 +413,7 @@ pub fn run(run_id: &str, spec: &OutputSpec, warnings: &[String]) -> Result<(), C
         .with_startup_blocked(startup_blocked)
         .with_turn_error(turn_error)
         .with_no_progress(no_progress)
-        .with_resident(crate::run::resident::view(
-            &manifest,
-            nodes.iter().find(|n| n.node_id.as_str() == "n-0001"),
-        ))
+        .with_resident(resident)
         .with_telemetry_counts(
             crate::run::telemetry::counts(&telemetry),
             telemetry_warning.is_none(),
@@ -645,6 +652,12 @@ pub fn run(run_id: &str, spec: &OutputSpec, warnings: &[String]) -> Result<(), C
                     resident.round_state.wire(),
                     resident.rounds_reported
                 );
+                if let Some(model) = &resident.round_model {
+                    println!(
+                        "round-model:   {} (chosen for this round)",
+                        output::escape_one_line(model)
+                    );
+                }
             }
             println!(
                 "landed:        {} ({})",

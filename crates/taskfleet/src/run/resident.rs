@@ -439,6 +439,9 @@ pub struct ResidentView {
     pub name: String,
     pub round_state: RoundState,
     pub rounds_reported: u32,
+    /// Model explicitly selected for the latest launched round, if any.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub round_model: Option<String>,
     /// Whether the current worker attempt has no recorded exit yet.
     pub worker_running: bool,
     pub idle_expiry_secs: u64,
@@ -492,6 +495,7 @@ pub fn view(manifest: &Manifest, node: Option<&Node>) -> Option<ResidentView> {
             round_state(state)
         },
         rounds_reported: state.map_or(0, |s| s.rounds_reported),
+        round_model: None,
         worker_running: node.is_some_and(|n| !round_worker_gone(n) && !n.status.is_terminal()),
         idle_expiry_secs: policy.idle_expiry_secs,
         idle_expires_at: node.and_then(|n| idle_deadline(policy, n)),

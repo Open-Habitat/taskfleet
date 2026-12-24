@@ -359,6 +359,16 @@ worker did not finish it, so send the next message before landing. A settled run
 is the wait telling you it needs a hand, not a defect. `--any` returns on the
 first settled run; `--all` (the default) waits for every one.
 
+If the pre-launch model resolver refuses a Pi resident's next round, the
+prior report and work are still available. Once the caller chooses an allowed
+pair, resend the message with `--round-model provider/model --idempotency-key <key>`.
+A policy refusal does not consume the key. Once accepted for launch, the same
+key never launches again; `resident_resume_unknown` means no resume was recorded,
+not that nothing was sent. Inspect the run and its launch evidence instead of
+trying another key blindly. `run show --json` exposes the explicit choice for
+the latest started round at `data.resident.round_model`. The next round without
+that flag uses the usual selection again.
+
 If you have already received the attention signal and need the eventual
 terminal result, use `--terminal`: it ignores non-terminal attention (including
 an already-escalated open decision and worker questions) for settling, but still shows current hints
