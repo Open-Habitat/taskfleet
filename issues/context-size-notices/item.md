@@ -29,7 +29,7 @@ The parent agent gets a notice at certain sizes and decides itself what to do. T
 
 Direction from the maintainer: no running memo during the work. The brief already says what is being done. When the parent decides to change workers, the old one gets one last task, and the new one starts from its message.
 
-1. **Handoff task.** The parent asks the worker to stop taking on new work, bring the current piece to a safe point, commit, and write a message to its follow-up: what is done, what comes next, what is unfinished or uncertain.
+1. **Handoff task.** The parent asks the worker to stop taking on new work, bring the current piece to a safe point, commit, and write a message to its follow-up: what is done, what comes next, what is unfinished or uncertain. The message has no length limit.
 2. **Follow-up worker.** It gets the original brief, that message, the branch, and the location of the previous worker's session, which it searches when something is unclear instead of reading it whole.
 3. **When the old worker cannot write** (allowance used up, crashed), the follow-up gets the same without the message and works out the state from the commits and the end of the session.
 
