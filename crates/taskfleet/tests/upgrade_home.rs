@@ -93,16 +93,22 @@ impl Fixture {
 
     fn preview(&self) -> Output {
         let before = tree(&self.home);
-        let out = self.call(&[
+        let out = self.preview_live();
+        assert_eq!(tree(&self.home), before);
+        out
+    }
+
+    /// Old supervisors keep writing their own files, so only a home without
+    /// running processes can be compared byte for byte.
+    fn preview_live(&self) -> Output {
+        self.call(&[
             "run",
             "upgrade-home",
             "--plan",
             self.plan.to_str().unwrap(),
             "--dry-run",
             "--json",
-        ]);
-        assert_eq!(tree(&self.home), before);
-        out
+        ])
     }
 
     fn seed_native(&self) -> (String, PathBuf) {

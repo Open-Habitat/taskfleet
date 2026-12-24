@@ -372,6 +372,8 @@ fn live_release(
         )
     };
     let key = caller(old, "replayed");
+    let key_history = f.home.join(run_dir).join(id(&key)).join("events.jsonl");
+    wait_event(&key_history, "supervisor.started", 1);
     let baseline = histories(&f.home);
     assert_eq!(baseline.len(), 2);
     let before = match source {
@@ -379,7 +381,7 @@ fn live_release(
         "0.29.1" => "isolated-4",
         _ => "isolated-5",
     };
-    let surveyed = retry_busy(|| f.preview());
+    let surveyed = retry_busy(|| f.preview_live());
     assert_eq!(surveyed["data"]["before"], before);
     assert_eq!(
         surveyed["data"][if resident { "waiting" } else { "live" }],
