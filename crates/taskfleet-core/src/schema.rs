@@ -942,6 +942,14 @@ pub struct Manifest {
     pub parent_run_id: Option<RunId>,
     /// Node in the parent run that spawned this run, if any.
     pub parent_node_id: Option<NodeId>,
+    /// The worker run this run succeeds in a continuation chain. Absent on
+    /// ordinary runs and on manifests written before continuations existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub predecessor_run_id: Option<RunId>,
+    /// The one successor run created to continue this run. Absent until a
+    /// successor is linked; immutable once set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub successor_run_id: Option<RunId>,
     /// Named resident policy (`run create --resident --name`, ADR 0003). A
     /// told create-time fact, never transitioned; absent for ordinary runs.
     #[serde(default, skip_serializing_if = "Option::is_none")]

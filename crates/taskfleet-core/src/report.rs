@@ -47,6 +47,38 @@ pub const REPORT_ORIGIN_KEY: &str = "origin";
 /// the crate root (`taskfleet_core::VIA_EXPLICIT_MERGE`) for the CLI writers.
 pub const VIA_EXPLICIT_MERGE: &str = "explicit-merge";
 
+/// The report `outcome` value for a worker that hands its remaining work to a
+/// successor instead of merging or failing.
+pub const OUTCOME_HANDED_OVER: &str = "handed-over";
+
+/// The report field carrying the old worker's message to its successor. The
+/// message is help, not proof, and has no schema length limit.
+pub const REPORT_HANDOFF_MESSAGE_KEY: &str = "handoff_message";
+
+/// True when a terminal report records a completed handover: `success: true`,
+/// not cancelled, not a merge, and `outcome: "handed-over"`.
+#[must_use]
+pub fn is_handed_over_report(report: &Value) -> bool {
+    let success = matches!(report.get("success"), Some(Value::Bool(true)));
+    let not_cancelled = matches!(
+        report.get("cancelled"),
+        None | Some(Value::Null | Value::Bool(false))
+    );
+    !ReportOrigin::report_is_confirmed_merge(report)
+        && success
+        && not_cancelled
+        && report.get("outcome").and_then(Value::as_str) == Some(OUTCOME_HANDED_OVER)
+}
+
+/// The old worker's handoff message, when a report carries a non-empty one.
+#[must_use]
+pub fn report_handoff_message(report: &Value) -> Option<&str> {
+    report
+        .get(REPORT_HANDOFF_MESSAGE_KEY)
+        .and_then(Value::as_str)
+        .filter(|message| !message.trim().is_empty())
+}
+
 /// The typed provenance of a `node.report` — WHO authored it (issue
 /// `typed-report-origin`).
 ///
@@ -215,6 +247,18 @@ pub enum ReportValidationError {
     #[error("field `summary` must be a string")]
     SummaryNotString,
 
+    /// `outcome` was present but not a string (or null).
+    #[error("field `outcome` must be a string")]
+    OutcomeNotString,
+
+    /// `handoff_message` was present but not a string (or null).
+    #[error("field `handoff_message` must be a string")]
+    HandoffMessageNotString,
+
+    /// `outcome: "handed-over"` requires a successful, non-cancelled report.
+    #[error("`outcome: \"handed-over\"` requires `success: true` and not `cancelled`")]
+    HandedOverRequiresSuccess,
+
     /// `cancelled` was present but not a boolean.
     #[error("field `cancelled` must be a boolean")]
     CancelledNotBoolean,
@@ -369,6 +413,24 @@ pub fn validate_report_payload(data: &Value) -> Result<(), ReportValidationError
     if let Some(v) = obj.get("summary") {
         if !v.is_string() && !v.is_null() {
             return Err(ReportValidationError::SummaryNotString);
+        }
+    }
+
+    if let Some(v) = obj.get("outcome") {
+        if !v.is_string() && !v.is_null() {
+            return Err(ReportValidationError::OutcomeNotString);
+        }
+        if v.as_str() == Some(OUTCOME_HANDED_OVER) {
+            let success = obj.get("success").and_then(Value::as_bool) == Some(true);
+            let cancelled = obj.get("cancelled").and_then(Value::as_bool) == Some(true);
+            if !success || cancelled {
+                return Err(ReportValidationError::HandedOverRequiresSuccess);
+            }
+        }
+    }
+    if let Some(v) = obj.get(REPORT_HANDOFF_MESSAGE_KEY) {
+        if !v.is_string() && !v.is_null() {
+            return Err(ReportValidationError::HandoffMessageNotString);
         }
     }
 

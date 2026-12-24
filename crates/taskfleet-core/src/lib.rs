@@ -57,8 +57,9 @@ pub use paths::{
 pub use projections::{read_manifest, read_manifest_opt, read_node, read_node_opt, write_node};
 pub use reducer::{plan_projections, validate_event, KIND_MERGE_ABORTED, KIND_MERGE_STARTED};
 pub use report::{
-    sanitize_report_advisory, validate_report_payload, AdvisoryWarning, ReportOrigin,
-    ReportValidationError, SanitizedReport, REPORT_ORIGIN_KEY, VIA_EXPLICIT_MERGE,
+    is_handed_over_report, report_handoff_message, sanitize_report_advisory,
+    validate_report_payload, AdvisoryWarning, ReportOrigin, ReportValidationError, SanitizedReport,
+    OUTCOME_HANDED_OVER, REPORT_HANDOFF_MESSAGE_KEY, REPORT_ORIGIN_KEY, VIA_EXPLICIT_MERGE,
 };
 pub use schema::aggregate_terminal_status;
 pub use schema::{

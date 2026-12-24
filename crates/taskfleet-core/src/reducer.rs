@@ -309,6 +309,7 @@ pub(crate) fn reduce_event_to_ops(paths: &RunPaths, ev: &Event) -> Result<Vec<Pr
     #[allow(clippy::match_same_arms)]
     match ev.kind.as_str() {
         "run.created" => reduce_run_created(paths, ev),
+        "run.successor_linked" => reduce_run_successor_linked(paths, ev),
         "run.status" => reduce_run_status(paths, ev),
         "node.created" => reduce_node_created(paths, ev),
         "run.model_refused" => reduce_model_refused(paths, ev),
@@ -646,6 +647,8 @@ fn reduce_run_created(paths: &RunPaths, ev: &Event) -> Result<Vec<ProjectionOp>>
         })?,
         parent_run_id: opt_run_id(&events_path, ev, d, "parent_run_id")?,
         parent_node_id: opt_node_id(&events_path, ev, d, "parent_node_id")?,
+        predecessor_run_id: opt_run_id(&events_path, ev, d, "predecessor_run_id")?,
+        successor_run_id: opt_run_id(&events_path, ev, d, "successor_run_id")?,
         resident: resident_policy_from_data(&events_path, ev, d)?,
         no_parent: d.get("no_parent").and_then(Value::as_bool).unwrap_or(false),
         cancel_reason: None,
@@ -662,6 +665,45 @@ fn reduce_run_created(paths: &RunPaths, ev: &Event) -> Result<Vec<ProjectionOp>>
         return Err(corrupt(&events_path, ev, "structured transport requires a Taskfleet-owned autonomous worker without terminal placement"));
     }
     Ok(vec![ProjectionOp::Manifest(m)])
+}
+
+/// Link a run to its one successor (`run.successor_linked`). The link is
+/// immutable: repeating the same successor is a no-op, a different successor
+/// is a corrupt log.
+fn reduce_run_successor_linked(paths: &RunPaths, ev: &Event) -> Result<Vec<ProjectionOp>> {
+    let events_path = paths.events();
+    let successor =
+        opt_run_id(&events_path, ev, &ev.data, "successor_run_id")?.ok_or_else(|| {
+            corrupt(
+                &events_path,
+                ev,
+                "run.successor_linked missing `successor_run_id`",
+            )
+        })?;
+    if successor == paths.run_id {
+        return Err(corrupt(
+            &events_path,
+            ev,
+            "run.successor_linked cannot name the run itself",
+        ));
+    }
+    let Some(mut manifest) = read_manifest_opt(paths)? else {
+        return Ok(vec![]);
+    };
+    match manifest.successor_run_id.as_ref() {
+        Some(existing) if existing == &successor => return Ok(vec![]),
+        Some(existing) => {
+            return Err(corrupt(
+                &events_path,
+                ev,
+                &format!("run.successor_linked conflicts with existing successor {existing}"),
+            ))
+        }
+        None => {}
+    }
+    manifest.successor_run_id = Some(successor);
+    manifest.updated_at = ev.ts;
+    Ok(vec![ProjectionOp::Manifest(manifest)])
 }
 
 fn reduce_model_configured(paths: &RunPaths, ev: &Event) -> Result<Vec<ProjectionOp>> {
