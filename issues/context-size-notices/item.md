@@ -29,13 +29,12 @@ The parent agent gets a notice at certain sizes and decides itself what to do. T
 
 - A running Claude worker cannot be sent a message today, so only letting it go on or replacing it is available there.
 
-## Proposal: a short handoff the worker keeps as it goes
+## Handoff to a follow-up worker
 
-A fresh worker continues from commits, but commits do not say what is unfinished. A running Claude worker cannot be asked for a summary when it is replaced, and one stopped by a usage limit cannot write one, so the note has to exist already.
+Direction from the maintainer: no running memo during the work. The brief already says what is being done. When the parent decides to change workers, the old one gets one last task, and the new one starts from its message.
 
-- Each worker keeps one short handoff in its run, outside the repository, and rewrites it at every commit and before a long wait. Five parts: the goal and what is done (with commits); what remains, next step first; which checks passed on which commit and which did not finish; what was tried and rejected, and why; open review findings and questions.
-- Decisions and proof stay in the issue's `result.md`; the handoff only points to them.
-- `run create` can start a worker from an earlier run: it gets the original brief, the handoff and the branch, so the parent writes only what has changed.
-- The size notice says how old the handoff is.
+1. **Handoff task.** The parent asks the worker to stop taking on new work, bring the current piece to a safe point, commit, and write a message to its follow-up: what is done, what comes next, what is unfinished or uncertain.
+2. **Follow-up worker.** It gets the original brief, that message, the branch, and the location of the previous worker's session, which it searches when something is unclear instead of reading it whole.
+3. **When the old worker cannot write** (allowance used up, crashed), the follow-up gets the same without the message and works out the state from the commits and the end of the session.
 
-To be agreed before implementation.
+Open: a running Claude worker cannot be sent a message. A named resident can already be interrupted and resumed in the same session with a new message; the same may serve an ordinary worker for step 1. Verify before designing.
