@@ -158,14 +158,14 @@ fn require_pi_pin(
     exact_choice: bool,
 ) -> Result<(), Rejected> {
     let argv = &selection.selected.command[1..];
-    let args = if exact_choice {
+    let flags = if exact_choice {
         model_args("pi", argv)
     } else {
         selected_flags(argv, PI_EXACT_SELECTORS)
     };
     if argv.iter().any(|arg| arg == "--")
-        || (args != ["--provider", provider, "--model", pair]
-            && args != ["--model", pair, "--provider", provider])
+        || (flags != ["--provider", provider, "--model", pair]
+            && flags != ["--model", pair, "--provider", provider])
     {
         return Err(Rejected::Unavailable(
             "model resolver: reply did not pin the approved Pi provider/model".into(),
