@@ -32,6 +32,17 @@ pub(crate) fn claude_delivery_text(id: &str, text: &str) -> String {
     format!("{PARENT_MESSAGE_HEADER_PREFIX}{id}]\n\n{text}")
 }
 
+/// Keyed tag of a delivered Claude prompt. Trailing whitespace is normalized
+/// so a client that trims a body-file newline still matches the recorded tag.
+pub(crate) fn claude_body_tag(
+    paths: &taskfleet_core::RunPaths,
+    id: &str,
+    delivered: &str,
+    create: bool,
+) -> Result<String, CliError> {
+    super::message_journal::body_tag(paths, id, delivered.trim_end(), create)
+}
+
 /// Parse a steering message id from a prompt's first header line. This is only
 /// a candidate: the hook authorizes it against the recorded attempted event.
 pub(crate) fn steering_message_id(prompt: &str) -> Option<&str> {
@@ -302,6 +313,20 @@ pub(super) fn run(args: Args<'_>) -> Result<(), CliError> {
                 .and_then(taskfleet_core::ResidentState::open_round)
                 .is_some_and(|r| r.attempt == node_data.retry_attempts);
         let pi = manifest_harness == Some("pi");
+        if !pi {
+            if let Some(key) = idempotency_key {
+                let namespaced = validate_claude_key(key)?;
+                if let Some((id, seq)) = claude_replay_shared(
+                    &paths,
+                    &node_id,
+                    node_data.retry_attempts,
+                    &namespaced,
+                    &text,
+                )? {
+                    return emit_replayed(&paths, &node, &id, seq, spec, warnings);
+                }
+            }
+        }
         let resident_replay = if pi {
             idempotency_key.is_some()
         } else if let Some(key) = idempotency_key {
@@ -389,6 +414,19 @@ pub(super) fn run(args: Args<'_>) -> Result<(), CliError> {
                 format!("node {node} is neither pending nor running"),
             ));
         }
+        if manifest.resident.is_some()
+            && (node_data.worker_exit.is_some()
+                || node_data
+                    .resident
+                    .as_deref()
+                    .and_then(taskfleet_core::ResidentState::open_round)
+                    .is_some_and(|r| r.attempt == node_data.retry_attempts))
+        {
+            return Err(CliError::user(
+                "worker_between_rounds",
+                "resident worker reported its round or exited; repeat `run message` to resume the next round (no message sent)",
+            ));
+        }
         if harness == Some("pi") {
             let evidence = node_data.evidence.as_ref().ok_or_else(|| {
                 CliError::user(
@@ -436,7 +474,9 @@ pub(super) fn run(args: Args<'_>) -> Result<(), CliError> {
             let namespaced_key = idempotency_key.map(validate_claude_key).transpose()?;
             let events = read_all_events(&paths.events()).map_err(from_core)?;
             if let Some(key) = namespaced_key.as_deref() {
-                if let Some((id, seq)) = claude_replay(&paths, &events, &node_id, key, &text)? {
+                if let Some((id, seq)) =
+                    claude_replay(&paths, &events, &node_id, attempt, key, &text)?
+                {
                     Prepared {
                         kind: PreparedKind::Claude,
                         id,
@@ -450,7 +490,7 @@ pub(super) fn run(args: Args<'_>) -> Result<(), CliError> {
                     let socket = claude_inbox_socket(&node_data, attempt, &session)?;
                     let id = uuid::Uuid::new_v4().to_string();
                     let delivered = claude_delivery_text(&id, &text);
-                    let body_tag = super::message_journal::body_tag(&paths, &id, &delivered, true)?;
+                    let body_tag = claude_body_tag(&paths, &id, &delivered, true)?;
                     let seq = append_and_apply_unlocked(
                         &witness,
                         &paths,
@@ -482,7 +522,7 @@ pub(super) fn run(args: Args<'_>) -> Result<(), CliError> {
                 let socket = claude_inbox_socket(&node_data, attempt, &session)?;
                 let id = uuid::Uuid::new_v4().to_string();
                 let delivered = claude_delivery_text(&id, &text);
-                let body_tag = super::message_journal::body_tag(&paths, &id, &delivered, true)?;
+                let body_tag = claude_body_tag(&paths, &id, &delivered, true)?;
                 let seq = append_and_apply_unlocked(
                     &witness,
                     &paths,
@@ -513,26 +553,7 @@ pub(super) fn run(args: Args<'_>) -> Result<(), CliError> {
         }
     };
     if prepared.replayed {
-        let payload = Receipt {
-            run_id: paths.run_id.as_str(),
-            node,
-            message_id: &prepared.id,
-            delivery: "accepted",
-            read_or_acted: "unconfirmed",
-            attempt_seq: prepared.seq,
-            resumed: None,
-        };
-        return match spec.format {
-            OutputFormat::Text => {
-                println!(
-                    "message {}: already accepted by Claude inbox socket (read/acted unconfirmed)",
-                    prepared.id
-                );
-                output::emit_text_warnings(warnings);
-                Ok(())
-            }
-            _ => output::emit_envelope(&payload, spec, warnings),
-        };
+        return emit_replayed(&paths, &node, &prepared.id, prepared.seq, spec, warnings);
     }
     let id = prepared.id;
     let seq = prepared.seq;
@@ -668,10 +689,52 @@ fn has_resident_resume_intent(
     .map_err(from_core)
 }
 
+fn emit_replayed(
+    paths: &taskfleet_core::RunPaths,
+    node: &str,
+    id: &str,
+    seq: u64,
+    spec: &OutputSpec,
+    warnings: &[String],
+) -> Result<(), CliError> {
+    let payload = Receipt {
+        run_id: paths.run_id.as_str(),
+        node,
+        message_id: id,
+        delivery: "accepted",
+        read_or_acted: "unconfirmed",
+        attempt_seq: seq,
+        resumed: None,
+    };
+    match spec.format {
+        OutputFormat::Text => {
+            println!(
+                "message {id}: already accepted by Claude inbox socket (read/acted unconfirmed)"
+            );
+            output::emit_text_warnings(warnings);
+            Ok(())
+        }
+        _ => output::emit_envelope(&payload, spec, warnings),
+    }
+}
+
+fn claude_replay_shared(
+    paths: &taskfleet_core::RunPaths,
+    node_id: &NodeId,
+    attempt: u32,
+    key: &str,
+    text: &str,
+) -> Result<Option<(String, u64)>, CliError> {
+    let events = RunLock::with_shared_lock(&paths.lock(), || read_all_events(&paths.events()))
+        .map_err(from_core)?;
+    claude_replay(paths, &events, node_id, attempt, key, text)
+}
+
 fn claude_replay(
     paths: &taskfleet_core::RunPaths,
     events: &[taskfleet_core::Event],
     node_id: &NodeId,
+    attempt: u32,
     key: &str,
     text: &str,
 ) -> Result<Option<(String, u64)>, CliError> {
@@ -690,12 +753,29 @@ fn claude_replay(
         )
     })?;
     let delivered = claude_delivery_text(id, text);
-    let tag = super::message_journal::body_tag(paths, id, &delivered, false)?;
+    let tag = claude_body_tag(paths, id, &delivered, false)?;
     if intent.data["body_tag"].as_str() != Some(tag.as_str()) {
         return Err(CliError::user(
             "idempotency_key_conflict",
             "this key already accepted a different Claude message (no message sent)",
         ));
+    }
+    let received = events.iter().any(|ev| {
+        ev.kind == "worker.message.receipt"
+            && ev.node_id.as_ref() == Some(node_id)
+            && ev.data["message_id"].as_str() == Some(id)
+            && ev.data["attempt"].as_u64() == Some(u64::from(attempt))
+    });
+    if intent.data["attempt"].as_u64() != Some(u64::from(attempt)) {
+        let delivery = if received { "accepted" } else { "unknown" };
+        return Err(CliError::user(
+            "message_attempt_changed",
+            "this key was already used for a message in an earlier worker attempt; it is not delivered again (no message sent on this call)",
+        )
+        .with_details(json!({"message_id": id, "attempt_seq": intent.seq, "delivery": delivery})));
+    }
+    if received {
+        return Ok(Some((id.to_string(), intent.seq)));
     }
     if let Some(result) = events.iter().find(|ev| {
         ev.kind == "worker.message.result"

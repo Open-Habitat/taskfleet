@@ -326,6 +326,7 @@ pub(super) fn resume(
     key: Option<&str>,
     choice: Option<RoundModel<'_>>,
 ) -> Result<ResumeReceipt, CliError> {
+    let claude_live_key = key.map(|key| format!("claude-message:{key}"));
     let key = key
         .map(|key| {
             if key.trim().is_empty() || key.len() > 256 || key.chars().any(char::is_control) {
@@ -370,6 +371,23 @@ pub(super) fn resume(
     let _admission = crate::run::admission::admit(root)?;
     let _lock = ResidentLock::acquire(paths, Duration::from_secs(30))?;
     let events = journal::read(paths)?;
+    if let Some(live_key) = claude_live_key.as_deref() {
+        if let Some(intent) = events.iter().find(|ev| {
+            ev.kind == "worker.message.attempted"
+                && ev.node_id.as_ref() == Some(node_id)
+                && ev.idempotency_key.as_deref() == Some(live_key)
+                && ev.data["adapter"] == "claude-inbox-v1"
+        }) {
+            return Err(CliError::user(
+                "message_already_live",
+                "this key already started a live Claude message; it is not resumed as a new round and no message was sent on this call",
+            )
+            .with_details(json!({
+                "message_id": intent.data["message_id"],
+                "attempt_seq": intent.seq,
+            })));
+        }
+    }
     if let Some(receipt) = replay(&events)? {
         return Ok(receipt);
     }

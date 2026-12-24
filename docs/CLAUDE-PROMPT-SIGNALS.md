@@ -87,9 +87,15 @@ does not edit them.
 
 A hook that receives `CLAUDE_CODE_MESSAGING_SOCKET` records that exact path into
 the node's optional `claude_inbox` field (`worker.claude_inbox`) with the attempt
-and launcher-assigned session. The path is used instead of assuming the
+and launcher-assigned session, only when the hook command carries the new
+launcher's `--inbox-accept` flag. A pre-change launcher's hooks therefore do not
+record an inbox after an upgrade, because that session's settings lack the
+accept value. The path is used instead of assuming the
 default `/run/user/<uid>/cc-socks` directory, because Claude Code can fall back
-to `/tmp/cc-socks-<uid>`. Taskfleet sends one JSON line to that unix socket:
+to `/tmp/cc-socks-<uid>`. The launcher also unsets inherited
+`CLAUDE_CODE_MESSAGING_SOCKET` and `CLAUDE_CODE_MESSAGING_TOKEN` before exec so a
+worker without its own inbox cannot report its creator's. Taskfleet sends one
+JSON line to that unix socket:
 
 ```json
 {"type":"user","message":{"role":"user","content":"..."},"from":"uds:taskfleet-parent","msg_id":"<uuid>"}
@@ -103,14 +109,20 @@ accepted` and `read_or_acted: unconfirmed`, never that the model received it.
 
 The `UserPromptSubmit` hook carries the delivered prompt. When the prompt's
 header id matches a recorded `worker.message.attempted` event for this node and
-attempt and its full text matches the recorded keyed tag, the hook appends
-`worker.message.receipt` with `received_by_model: true` and leaves any pending
-permission `awaiting_input` untouched. An unrecorded or mismatched marker is not
-authorized steering and stays an ordinary prompt turn boundary (which clears a
-solely hook-owned permission notice). Claude's own duplicate suppression is not
-relied on: `run message --idempotency-key` consumes the key before delivery, so
-repeating the same request, including after an unknown or failed delivery
-result, never sends a second copy. A different key is a new message.
+attempt and its full text matches the recorded keyed tag (comparing the text
+with trailing whitespace trimmed, so a body-file newline is harmless), the hook
+appends `worker.message.receipt` with `received_by_model: true` and leaves any
+pending permission `awaiting_input` untouched. An unrecorded or mismatched
+marker is not authorized steering and stays an ordinary prompt turn boundary
+(which clears a solely hook-owned permission notice). Claude's own duplicate
+suppression is not relied on: `run message --idempotency-key` consumes the key
+before delivery, so repeating the same request, including after an unknown or
+failed delivery result, never sends a second copy, and a receipt resolves the
+same key as delivered. A key that belongs to an earlier attempt is refused as
+`message_attempt_changed`, not delivered to the new attempt, and a Claude
+resident with an accepted keyed live message stays on that receipt across a
+round boundary instead of resuming another round. A different key is a new
+message.
 
 ## Parent check-ins
 

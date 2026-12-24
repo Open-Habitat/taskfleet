@@ -45,6 +45,11 @@ pub struct HookArgs {
     pub attempt: u32,
     #[arg(long)]
     pub session_id: String,
+    /// Set only by launchers that also pass crossSessionInbound accept in their
+    /// invocation-local settings. Pre-change launcher hooks lack it, so an
+    /// upgraded binary does not record an inbox the client would hold and drop.
+    #[arg(long)]
+    pub inbox_accept: bool,
 }
 
 /// Inline settings avoid both staging-directory rename races and writes to
@@ -70,6 +75,7 @@ pub fn settings(
         attempt.to_string(),
         "--session-id".into(),
         session.into(),
+        "--inbox-accept".into(),
     ]
     .iter()
     .map(|s| crate::run::spawn::shell_literal(s))
@@ -198,8 +204,10 @@ fn ingest(args: &HookArgs, mut signal: Signal, socket: Option<&str>) -> Result<(
     {
         return Ok(());
     }
-    if let Some(socket) = socket {
-        record_inbox(&lock, &paths, &node, args, socket)?;
+    if args.inbox_accept {
+        if let Some(socket) = socket {
+            record_inbox(&lock, &paths, &node, args, socket)?;
+        }
     }
     if matches!(&signal, Signal::SessionStart) {
         return Ok(());
@@ -333,7 +341,7 @@ fn try_receipt(
     }) else {
         return Ok(false);
     };
-    let tag = match crate::run::message_journal::body_tag(paths, message_id, prompt, false) {
+    let tag = match crate::run::message::claude_body_tag(paths, message_id, prompt, false) {
         Ok(tag) => tag,
         Err(_) => return Ok(false),
     };

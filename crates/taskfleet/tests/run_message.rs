@@ -18,29 +18,34 @@ struct Fixture {
 
 impl Fixture {
     fn new(owner: &str, harness: &str) -> Self {
+        Self::new_with_resident(owner, harness, false)
+    }
+
+    fn new_resident(owner: &str, harness: &str) -> Self {
+        Self::new_with_resident(owner, harness, true)
+    }
+
+    fn new_with_resident(owner: &str, harness: &str, resident: bool) -> Self {
         let home = TempDir::new().unwrap();
         ensure_root(home.path()).unwrap();
         let id = new_run_id();
         let paths = RunPaths::new(home.path().join("runs").join(&id), &id).unwrap();
         std::fs::create_dir_all(&paths.root).unwrap();
-        append_and_apply_event(
-            &paths,
-            "run.created",
-            None,
-            None,
-            json!({
-                "kind":"spinoff", "lifecycle":"autonomous", "title":"message fixture",
-                "agent_owner":owner,
-                "agent_selection": {
-                    "schema_version":1, "profile":"fixture", "selection_source":"cli",
-                    "interaction":"autonomous", "capability":"capable", "residency":"local",
-                    "selected":{"candidate_index":0,"harness":harness,"command":[harness],
-                        "telemetry": if harness == "pi" { Some("worker-v1") } else { None }},
-                    "fallback":[]
-                }
-            }),
-        )
-        .unwrap();
+        let mut created_run = json!({
+            "kind":"spinoff", "lifecycle":"autonomous", "title":"message fixture",
+            "agent_owner":owner,
+            "agent_selection": {
+                "schema_version":1, "profile":"fixture", "selection_source":"cli",
+                "interaction":"autonomous", "capability":"capable", "residency":"local",
+                "selected":{"candidate_index":0,"harness":harness,"command":[harness],
+                    "telemetry": if harness == "pi" { Some("worker-v1") } else { None }},
+                "fallback":[]
+            }
+        });
+        if resident {
+            created_run["resident"] = json!({"name":"fixture-resident","idle_expiry_secs":3600});
+        }
+        append_and_apply_event(&paths, "run.created", None, None, created_run).unwrap();
         let node = NodeId::parse_str("n-0001").unwrap();
         let mut created = json!({
             "kind":"spinoff",
@@ -122,6 +127,25 @@ impl Fixture {
             .unwrap()
     }
 
+    fn message_body_with_key(&self, key: &str, path: &std::path::Path) -> Output {
+        Command::new(env!("CARGO_BIN_EXE_taskfleet"))
+            .env("HOME", self.home.path())
+            .env("TASKFLEET_HOME", self.home.path())
+            .args([
+                "--output",
+                "json",
+                "run",
+                "message",
+                self.paths.run_id.as_str(),
+                "--idempotency-key",
+                key,
+                "--body-file",
+                path.to_str().unwrap(),
+            ])
+            .output()
+            .unwrap()
+    }
+
     fn refused(&self, code: &str, reason: &str) {
         let out = self.message();
         assert!(!out.status.success());
@@ -138,6 +162,16 @@ impl Fixture {
     }
 
     fn hook(&self, event: &str, socket: Option<&std::path::Path>, prompt: Option<&str>) -> Output {
+        self.hook_with_accept(event, socket, prompt, true)
+    }
+
+    fn hook_with_accept(
+        &self,
+        event: &str,
+        socket: Option<&std::path::Path>,
+        prompt: Option<&str>,
+        inbox_accept: bool,
+    ) -> Output {
         let mut payload = json!({"session_id":SESSION,"hook_event_name":event});
         if let Some(prompt) = prompt {
             payload["prompt"] = json!(prompt);
@@ -158,8 +192,11 @@ impl Fixture {
                 "0",
                 "--session-id",
                 SESSION,
-            ])
-            .stdin(Stdio::piped())
+            ]);
+        if inbox_accept {
+            cmd.arg("--inbox-accept");
+        }
+        cmd.stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         if let Some(socket) = socket {
@@ -372,6 +409,23 @@ fn claude_repeat_after_unknown_result_refuses_without_sending() {
     let events = std::fs::read_to_string(f.paths.events()).unwrap();
     assert_eq!(events.matches("worker.message.attempted").count(), 1);
     assert!(!events.contains("worker.message.result"));
+    // A model receipt resolves the same key as delivered, still without sending.
+    f.event(
+        "worker.message.receipt",
+        json!({"message_id": id, "attempt_seq": 2, "attempt": 0, "received_by_model": true, "source": "fixture"}),
+    );
+    let replay = f.message_with(&["--idempotency-key", "unknown-key"], "private steering");
+    assert!(
+        replay.status.success(),
+        "{}",
+        String::from_utf8_lossy(&replay.stderr)
+    );
+    let replay: Value = serde_json::from_slice(&replay.stdout).unwrap();
+    assert_eq!(replay["data"]["message_id"], id);
+    assert_eq!(replay["data"]["delivery"], "accepted");
+    let events = std::fs::read_to_string(f.paths.events()).unwrap();
+    assert_eq!(events.matches("worker.message.attempted").count(), 1);
+    assert!(!events.contains("worker.message.result"));
 }
 
 #[test]
@@ -518,4 +572,108 @@ fn claude_hook_rejects_unrecorded_or_forged_steering_marker() {
     assert!(out.status.success());
     let events = std::fs::read_to_string(f.paths.events()).unwrap();
     assert!(!events.contains("worker.message.receipt"));
+}
+
+#[test]
+fn claude_old_launcher_hook_without_inbox_accept_does_not_record_inbox() {
+    let f = Fixture::new("taskfleet", "claude");
+    let socket = f.home.path().join("inbox.sock");
+    let _listener = UnixListener::bind(&socket).unwrap();
+    let old = f.hook_with_accept("SessionStart", Some(&socket), None, false);
+    assert!(
+        old.status.success(),
+        "{}",
+        String::from_utf8_lossy(&old.stderr)
+    );
+    assert!(f.node()["claude_inbox"].is_null());
+    let new = f.hook_with_accept("SessionStart", Some(&socket), None, true);
+    assert!(
+        new.status.success(),
+        "{}",
+        String::from_utf8_lossy(&new.stderr)
+    );
+    assert!(f.node()["claude_inbox"].is_object());
+}
+
+#[test]
+fn claude_body_file_trailing_newline_receipt_and_altered_marker_is_rejected() {
+    let f = Fixture::new("taskfleet", "claude");
+    let socket = f.home.path().join("inbox.sock");
+    let listener = UnixListener::bind(&socket).unwrap();
+    f.hook("SessionStart", Some(&socket), None);
+    let body = f.home.path().join("body.txt");
+    std::fs::write(&body, "first line\nsecond line\n").unwrap();
+    let worker = accepted_listener_from(listener);
+    let out = f.message_body_with_key("body-1", &body);
+    let frame = worker.join().unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let receipt: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let id = receipt["data"]["message_id"].as_str().unwrap();
+    let prompt = frame["message"]["content"].as_str().unwrap();
+    assert!(prompt.ends_with("first line\nsecond line\n"));
+    // A prompt with the recorded id but altered text is not authorized.
+    let altered = prompt.replace("second line", "changed line");
+    let forged = f.hook("UserPromptSubmit", Some(&socket), Some(&altered));
+    assert!(forged.status.success());
+    let events = std::fs::read_to_string(f.paths.events()).unwrap();
+    assert!(!events.contains("worker.message.receipt"));
+    // Trailing whitespace normalization still matches a trimmed delivery.
+    let trimmed = prompt.trim_end();
+    let ok = f.hook("UserPromptSubmit", Some(&socket), Some(trimmed));
+    assert!(
+        ok.status.success(),
+        "{}",
+        String::from_utf8_lossy(&ok.stderr)
+    );
+    let events = std::fs::read_to_string(f.paths.events()).unwrap();
+    let receipt_event: Value = events
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .find(|ev| ev["kind"] == "worker.message.receipt")
+        .unwrap();
+    assert_eq!(receipt_event["data"]["message_id"], id);
+}
+
+#[test]
+fn claude_resident_keyed_live_message_is_not_replayed_as_a_new_round() {
+    let f = Fixture::new_resident("taskfleet", "claude");
+    let socket = f.home.path().join("inbox.sock");
+    f.claude_inbox(0, &socket);
+    let worker = accepted_listener(socket);
+    let first = f.message_with(&["--idempotency-key", "handoff-1"], "private steering");
+    let _frame = worker.join().unwrap();
+    assert!(
+        first.status.success(),
+        "{}",
+        String::from_utf8_lossy(&first.stderr)
+    );
+    let first: Value = serde_json::from_slice(&first.stdout).unwrap();
+    let id = first["data"]["message_id"].as_str().unwrap().to_string();
+    f.event(
+        "node.round_reported",
+        json!({"attempt": 0, "summary": "round one done"}),
+    );
+    let repeat = f.message_with(&["--idempotency-key", "handoff-1"], "private steering");
+    assert!(
+        repeat.status.success(),
+        "{}",
+        String::from_utf8_lossy(&repeat.stderr)
+    );
+    let repeat: Value = serde_json::from_slice(&repeat.stdout).unwrap();
+    assert_eq!(repeat["data"]["message_id"], id);
+    assert_eq!(repeat["data"]["delivery"], "accepted");
+    let events = std::fs::read_to_string(f.paths.events()).unwrap();
+    assert_eq!(events.matches("worker.message.attempted").count(), 1);
+    assert!(!events.contains("node.resumed"));
+    let conflict = f.message_with(&["--idempotency-key", "handoff-1"], "different text");
+    assert!(!conflict.status.success());
+    let error: Value = serde_json::from_slice(&conflict.stderr).unwrap();
+    assert_eq!(error["error"]["code"], "idempotency_key_conflict");
+    assert!(!std::fs::read_to_string(f.paths.events())
+        .unwrap()
+        .contains("node.resumed"));
 }

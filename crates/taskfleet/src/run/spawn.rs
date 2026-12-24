@@ -406,7 +406,7 @@ pub fn write_agent_launcher_with(
         node.as_str()
     ));
     let mut inner_body =
-        b"#!/bin/sh\nset -eu\nunset TASKFLEET_CREATOR_SESSION\nunset TASKFLEET_PI_TRUST_DEFAULT\n"
+        b"#!/bin/sh\nset -eu\nunset TASKFLEET_CREATOR_SESSION\nunset TASKFLEET_PI_TRUST_DEFAULT\nunset CLAUDE_CODE_MESSAGING_SOCKET CLAUDE_CODE_MESSAGING_TOKEN\n"
             .to_vec();
     if crate::store::isolated(&state_root) {
         let bin = bound_cli_dir(&state_root, &self_exe)?;
@@ -2501,6 +2501,7 @@ pub(crate) mod tests {
         assert!(inner.contains(" --print \"$@\""));
         assert!(!inner.contains("--pi-session"));
         assert!(inner.starts_with("#!/bin/sh\nset -eu\nunset TASKFLEET_CREATOR_SESSION\n"));
+        assert!(inner.contains("unset CLAUDE_CODE_MESSAGING_SOCKET CLAUDE_CODE_MESSAGING_TOKEN\n"));
         assert!(outer.contains("TASKFLEET_ATTEMPT TASKFLEET_CREATOR_SESSION\n"));
         assert!(!outer.contains("export TASKFLEET_RUN_ID="));
         assert!(outer.contains("run-worker"));
