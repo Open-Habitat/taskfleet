@@ -28,3 +28,14 @@ The parent agent gets a notice at certain sizes and decides itself what to do. T
 ## Open
 
 - A running Claude worker cannot be sent a message today, so only letting it go on or replacing it is available there.
+
+## Proposal: a short handoff the worker keeps as it goes
+
+A fresh worker continues from commits, but commits do not say what is unfinished. A running Claude worker cannot be asked for a summary when it is replaced, and one stopped by a usage limit cannot write one, so the note has to exist already.
+
+- Each worker keeps one short handoff in its run, outside the repository, and rewrites it at every commit and before a long wait. Five parts: the goal and what is done (with commits); what remains, next step first; which checks passed on which commit and which did not finish; what was tried and rejected, and why; open review findings and questions.
+- Decisions and proof stay in the issue's `result.md`; the handoff only points to them.
+- `run create` can start a worker from an earlier run: it gets the original brief, the handoff and the branch, so the parent writes only what has changed.
+- The size notice says how old the handoff is.
+
+To be agreed before implementation.
