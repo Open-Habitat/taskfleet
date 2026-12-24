@@ -49,7 +49,12 @@ lock and in `resume`); hooks only record an inbox when the new launcher passes
 `--inbox-accept`; the launcher unsets inherited messaging variables; receipt
 tags normalize trailing whitespace; keyed replay reads the receipt and rejects
 a changed attempt; and the worker context confines the header rule to session
-input. The repository gate command in `AGENTS.md` was run before landing.
+input. A Claude verifier then found two remaining replay details, also fixed:
+replays report the intent's recorded delivery and receipt state
+(`received_by_model`) when an attempt changed, and a between-rounds repeat whose
+worker ended before the model receipt is refused as `message_not_received`
+instead of claiming success. The repository gate command in `AGENTS.md` was
+run before landing.
 
 ## Decisions for later review
 

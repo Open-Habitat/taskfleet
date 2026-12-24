@@ -33,7 +33,9 @@ Claude the message starts with `[taskfleet-parent-message <uuid>]` and a socket
 write is not proof the model received it until the hook records a receipt.
 Acceptance does not prove the worker read or acted on it. Repeat a Claude
 message with the same `--idempotency-key`, never a new key after an uncertain
-result. A named resident worker between rounds (`run create --resident`) is
+result; if a repeat reports `message_not_received` because the round ended
+before the model receipt, a new key starts the next round. A named resident
+worker between rounds (`run create --resident`) is
 resumed by any message, Pi or Claude. When the round structure itself is the
 plan (prototype rounds, analysis then fix, a reviewer checking a fix), use one;
 `/worktree-spinoff` describes when and how under "Named support workers". The

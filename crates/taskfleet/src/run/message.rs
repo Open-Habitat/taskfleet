@@ -90,6 +90,9 @@ struct Receipt<'a> {
     /// Resident resume details (ADR 0003); absent for adapter delivery.
     #[serde(skip_serializing_if = "Option::is_none")]
     resumed: Option<&'a crate::run::resume::Resumed>,
+    /// Whether a model receipt was recorded; absent for Pi/resumed receipts.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    received_by_model: Option<bool>,
 }
 
 fn check_text(text: &str) -> Result<(), CliError> {
@@ -316,14 +319,34 @@ pub(super) fn run(args: Args<'_>) -> Result<(), CliError> {
         if !pi {
             if let Some(key) = idempotency_key {
                 let namespaced = validate_claude_key(key)?;
-                if let Some((id, seq)) = claude_replay_shared(
+                if let Some(prior) = claude_replay_shared(
                     &paths,
                     &node_id,
                     node_data.retry_attempts,
                     &namespaced,
                     &text,
                 )? {
-                    return emit_replayed(&paths, &node, &id, seq, spec, warnings);
+                    if between_rounds && !prior.received {
+                        return Err(CliError::user(
+                            "message_not_received",
+                            "the worker reported its round before the model received this message; use a new key to start the next round (no message sent on this call)",
+                        )
+                        .with_details(json!({
+                            "message_id": prior.id,
+                            "attempt_seq": prior.seq,
+                            "delivery": "accepted",
+                            "received_by_model": false,
+                        })));
+                    }
+                    return emit_replayed(
+                        &paths,
+                        &node,
+                        &prior.id,
+                        prior.seq,
+                        Some(prior.received),
+                        spec,
+                        warnings,
+                    );
                 }
             }
         }
@@ -357,6 +380,7 @@ pub(super) fn run(args: Args<'_>) -> Result<(), CliError> {
                 read_or_acted: "unconfirmed",
                 attempt_seq: seq,
                 resumed: Some(&resumed),
+                received_by_model: None,
             };
             return match spec.format {
                 OutputFormat::Text => {
@@ -462,6 +486,7 @@ pub(super) fn run(args: Args<'_>) -> Result<(), CliError> {
                 session: evidence.session_id.clone(),
                 body: text.clone(),
                 replayed: false,
+                received_by_model: None,
             }
         } else {
             let attempt = node_data.retry_attempts;
@@ -474,17 +499,17 @@ pub(super) fn run(args: Args<'_>) -> Result<(), CliError> {
             let namespaced_key = idempotency_key.map(validate_claude_key).transpose()?;
             let events = read_all_events(&paths.events()).map_err(from_core)?;
             if let Some(key) = namespaced_key.as_deref() {
-                if let Some((id, seq)) =
-                    claude_replay(&paths, &events, &node_id, attempt, key, &text)?
+                if let Some(prior) = claude_replay(&paths, &events, &node_id, attempt, key, &text)?
                 {
                     Prepared {
                         kind: PreparedKind::Claude,
-                        id,
-                        seq,
+                        id: prior.id,
+                        seq: prior.seq,
                         socket: std::path::PathBuf::new(),
                         session,
                         body: String::new(),
                         replayed: true,
+                        received_by_model: Some(prior.received),
                     }
                 } else {
                     let socket = claude_inbox_socket(&node_data, attempt, &session)?;
@@ -516,6 +541,7 @@ pub(super) fn run(args: Args<'_>) -> Result<(), CliError> {
                         session,
                         body: delivered,
                         replayed: false,
+                        received_by_model: Some(false),
                     }
                 }
             } else {
@@ -548,12 +574,21 @@ pub(super) fn run(args: Args<'_>) -> Result<(), CliError> {
                     session,
                     body: delivered,
                     replayed: false,
+                    received_by_model: Some(false),
                 }
             }
         }
     };
     if prepared.replayed {
-        return emit_replayed(&paths, &node, &prepared.id, prepared.seq, spec, warnings);
+        return emit_replayed(
+            &paths,
+            &node,
+            &prepared.id,
+            prepared.seq,
+            prepared.received_by_model,
+            spec,
+            warnings,
+        );
     }
     let id = prepared.id;
     let seq = prepared.seq;
@@ -603,6 +638,7 @@ pub(super) fn run(args: Args<'_>) -> Result<(), CliError> {
         read_or_acted: "unconfirmed",
         attempt_seq: seq,
         resumed: None,
+        received_by_model: (prepared.kind == PreparedKind::Claude).then_some(false),
     };
     if let Err(error) = result {
         return Err(
@@ -645,6 +681,7 @@ struct Prepared {
     session: String,
     body: String,
     replayed: bool,
+    received_by_model: Option<bool>,
 }
 
 fn claude_inbox_socket(
@@ -694,6 +731,7 @@ fn emit_replayed(
     node: &str,
     id: &str,
     seq: u64,
+    received_by_model: Option<bool>,
     spec: &OutputSpec,
     warnings: &[String],
 ) -> Result<(), CliError> {
@@ -705,11 +743,17 @@ fn emit_replayed(
         read_or_acted: "unconfirmed",
         attempt_seq: seq,
         resumed: None,
+        received_by_model,
     };
     match spec.format {
         OutputFormat::Text => {
             println!(
-                "message {id}: already accepted by Claude inbox socket (read/acted unconfirmed)"
+                "message {id}: already accepted by Claude inbox socket (model receipt {}; read/acted unconfirmed)",
+                if received_by_model == Some(true) {
+                    "recorded"
+                } else {
+                    "not recorded"
+                }
             );
             output::emit_text_warnings(warnings);
             Ok(())
@@ -724,10 +768,17 @@ fn claude_replay_shared(
     attempt: u32,
     key: &str,
     text: &str,
-) -> Result<Option<(String, u64)>, CliError> {
+) -> Result<Option<ClaudePrior>, CliError> {
     let events = RunLock::with_shared_lock(&paths.lock(), || read_all_events(&paths.events()))
         .map_err(from_core)?;
     claude_replay(paths, &events, node_id, attempt, key, text)
+}
+
+#[derive(Clone, Debug)]
+struct ClaudePrior {
+    id: String,
+    seq: u64,
+    received: bool,
 }
 
 fn claude_replay(
@@ -737,7 +788,7 @@ fn claude_replay(
     attempt: u32,
     key: &str,
     text: &str,
-) -> Result<Option<(String, u64)>, CliError> {
+) -> Result<Option<ClaudePrior>, CliError> {
     let Some(intent) = events.iter().find(|ev| {
         ev.kind == "worker.message.attempted"
             && ev.node_id.as_ref() == Some(node_id)
@@ -760,22 +811,47 @@ fn claude_replay(
             "this key already accepted a different Claude message (no message sent)",
         ));
     }
+    let intent_attempt = intent.data["attempt"].as_u64();
     let received = events.iter().any(|ev| {
         ev.kind == "worker.message.receipt"
             && ev.node_id.as_ref() == Some(node_id)
             && ev.data["message_id"].as_str() == Some(id)
-            && ev.data["attempt"].as_u64() == Some(u64::from(attempt))
+            && ev.data["attempt"].as_u64() == intent_attempt
     });
-    if intent.data["attempt"].as_u64() != Some(u64::from(attempt)) {
-        let delivery = if received { "accepted" } else { "unknown" };
+    if intent_attempt != Some(u64::from(attempt)) {
+        let recorded = events
+            .iter()
+            .find(|ev| {
+                ev.kind == "worker.message.result"
+                    && ev.node_id.as_ref() == Some(node_id)
+                    && ev.data["message_id"].as_str() == Some(id)
+                    && ev.data["attempt_seq"].as_u64() == Some(intent.seq)
+            })
+            .and_then(|ev| ev.data["delivery"].as_str())
+            .map(str::to_string);
+        let delivery = if received {
+            "accepted".to_string()
+        } else {
+            recorded.unwrap_or_else(|| "unknown".to_string())
+        };
         return Err(CliError::user(
             "message_attempt_changed",
             "this key was already used for a message in an earlier worker attempt; it is not delivered again (no message sent on this call)",
         )
-        .with_details(json!({"message_id": id, "attempt_seq": intent.seq, "delivery": delivery})));
+        .with_details(json!({
+            "message_id": id,
+            "attempt_seq": intent.seq,
+            "delivery": delivery,
+            "received_by_model": received,
+            "attempt": intent_attempt,
+        })));
     }
     if received {
-        return Ok(Some((id.to_string(), intent.seq)));
+        return Ok(Some(ClaudePrior {
+            id: id.to_string(),
+            seq: intent.seq,
+            received: true,
+        }));
     }
     if let Some(result) = events.iter().find(|ev| {
         ev.kind == "worker.message.result"
@@ -785,7 +861,11 @@ fn claude_replay(
     }) {
         let delivery = result.data["delivery"].as_str().unwrap_or("unknown");
         if delivery == "accepted" {
-            return Ok(Some((id.to_string(), intent.seq)));
+            return Ok(Some(ClaudePrior {
+                id: id.to_string(),
+                seq: intent.seq,
+                received: false,
+            }));
         }
         let code = if delivery == "failed" {
             "message_not_delivered"
@@ -796,13 +876,23 @@ fn claude_replay(
             code,
             "a Claude message with this key was already attempted without a confirmed socket delivery; inspect the run (no message sent on this call)",
         )
-        .with_details(json!({"message_id": id, "attempt_seq": intent.seq, "delivery": delivery})));
+        .with_details(json!({
+            "message_id": id,
+            "attempt_seq": intent.seq,
+            "delivery": delivery,
+            "received_by_model": received,
+        })));
     }
     Err(CliError::user(
         "message_outcome_unknown",
         "a Claude message with this key was already attempted and its delivery is unknown; inspect the run (no message sent on this call)",
     )
-    .with_details(json!({"message_id": id, "attempt_seq": intent.seq, "delivery": "unknown"})))
+    .with_details(json!({
+        "message_id": id,
+        "attempt_seq": intent.seq,
+        "delivery": "unknown",
+        "received_by_model": received,
+    })))
 }
 
 fn deliver_claude(socket: &Path, id: &str, content: &str) -> Result<(), CliError> {

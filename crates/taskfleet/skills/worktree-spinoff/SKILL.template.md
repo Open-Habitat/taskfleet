@@ -492,7 +492,9 @@ delivered text starts with `[taskfleet-parent-message <uuid>]` and the socket
 write is not a receipt: the run records a receipt only when the `UserPromptSubmit`
 hook sees that exact text. Pass `--idempotency-key <stable-key>` and reuse it
 when repeating a Claude message, including after an uncertain result; a new key
-is another message. On structured transport, send with
+is another message, and a repeat that reports `message_not_received` because the
+round ended before the model receipt needs a new key for the next round. On
+structured transport, send with
 `run message --idempotency-key <stable-key>` and inspect uncertain or delayed
 delivery with `run receipt <run-id> <request-id>`; do not repost under a new key
 just because an acknowledgement was lost. An accepted message is not proof it

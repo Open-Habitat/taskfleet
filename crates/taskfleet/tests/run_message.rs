@@ -283,6 +283,7 @@ fn pending_and_running_workers_reach_matching_acknowledged_adapter() {
         let receipt: Value = serde_json::from_slice(&out.stdout).unwrap();
         assert_eq!(receipt["data"]["delivery"], "accepted");
         assert_eq!(receipt["data"]["read_or_acted"], "unconfirmed");
+        assert!(receipt["data"].get("received_by_model").is_none());
         let events = std::fs::read_to_string(f.paths.events()).unwrap();
         assert!(events.contains("worker.message.attempted"));
         assert!(events.contains("worker.message.result"));
@@ -310,6 +311,7 @@ fn claude_pending_and_running_workers_reach_recorded_inbox_socket() {
         let receipt: Value = serde_json::from_slice(&out.stdout).unwrap();
         assert_eq!(receipt["data"]["delivery"], "accepted");
         assert_eq!(receipt["data"]["read_or_acted"], "unconfirmed");
+        assert_eq!(receipt["data"]["received_by_model"], false);
         let id = receipt["data"]["message_id"].as_str().unwrap();
         assert_eq!(frame["type"], "user");
         assert_eq!(frame["message"]["role"], "user");
@@ -658,6 +660,21 @@ fn claude_resident_keyed_live_message_is_not_replayed_as_a_new_round() {
         json!({"attempt": 0, "summary": "round one done"}),
     );
     let repeat = f.message_with(&["--idempotency-key", "handoff-1"], "private steering");
+    assert!(!repeat.status.success());
+    let error: Value = serde_json::from_slice(&repeat.stderr).unwrap();
+    assert_eq!(error["error"]["code"], "message_not_received", "{error}");
+    assert_eq!(error["error"]["details"]["message_id"], id);
+    assert_eq!(error["error"]["details"]["received_by_model"], false);
+    let events = std::fs::read_to_string(f.paths.events()).unwrap();
+    assert_eq!(events.matches("worker.message.attempted").count(), 1);
+    assert!(!events.contains("node.resumed"));
+
+    // Once the model receipt exists, the between-rounds repeat returns it.
+    f.event(
+        "worker.message.receipt",
+        json!({"message_id": id, "attempt_seq": 2, "attempt": 0, "received_by_model": true, "source": "fixture"}),
+    );
+    let repeat = f.message_with(&["--idempotency-key", "handoff-1"], "private steering");
     assert!(
         repeat.status.success(),
         "{}",
@@ -666,14 +683,23 @@ fn claude_resident_keyed_live_message_is_not_replayed_as_a_new_round() {
     let repeat: Value = serde_json::from_slice(&repeat.stdout).unwrap();
     assert_eq!(repeat["data"]["message_id"], id);
     assert_eq!(repeat["data"]["delivery"], "accepted");
-    let events = std::fs::read_to_string(f.paths.events()).unwrap();
-    assert_eq!(events.matches("worker.message.attempted").count(), 1);
-    assert!(!events.contains("node.resumed"));
+    assert_eq!(repeat["data"]["received_by_model"], true);
     let conflict = f.message_with(&["--idempotency-key", "handoff-1"], "different text");
     assert!(!conflict.status.success());
     let error: Value = serde_json::from_slice(&conflict.stderr).unwrap();
     assert_eq!(error["error"]["code"], "idempotency_key_conflict");
-    assert!(!std::fs::read_to_string(f.paths.events())
-        .unwrap()
-        .contains("node.resumed"));
+
+    // A new round attempt does not claim delivery to the new session.
+    f.event(
+        "node.resumed",
+        json!({"attempt": 1, "message_id": "round-two", "claude_session_id": SESSION}),
+    );
+    let changed = f.message_with(&["--idempotency-key", "handoff-1"], "private steering");
+    assert!(!changed.status.success());
+    let error: Value = serde_json::from_slice(&changed.stderr).unwrap();
+    assert_eq!(error["error"]["code"], "message_attempt_changed", "{error}");
+    assert_eq!(error["error"]["details"]["delivery"], "accepted");
+    assert_eq!(error["error"]["details"]["received_by_model"], true);
+    let events = std::fs::read_to_string(f.paths.events()).unwrap();
+    assert_eq!(events.matches("worker.message.attempted").count(), 1);
 }
