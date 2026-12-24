@@ -1,10 +1,13 @@
 ---
 created: 2026-12-24
-updated: 2026-12-24
+updated: 2026-12-25
 type: feature
 reporter: jari
 status: open
 priority: normal
+lane: worker-handoff
+lane_seq: 30
+preparation: ready
 ---
 
 # Tell the parent agent when a worker's context passes a size threshold
