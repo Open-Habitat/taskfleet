@@ -2,12 +2,14 @@
 created: 2026-12-24
 updated: 2026-12-24
 type: feature
-status: untriaged
+status: done
 priority: normal
 provenance: chat
 source_ref: taskfleet:01makd1y1epmnnqf7q0q0ammqt/technical-decision:home-upgrade
 originating_run: 01makd1y1epmnnqf7q0q0ammqt
 originating_run_kind: technical-decision
+closed: 2026-12-24
+closed_by: worker
 ---
 
 # Preview and complete a home upgrade with the target router
@@ -29,3 +31,17 @@ Estimates exclude installer adoption. That client must separately prove retentio
 ### 2026-12-24T08:02:43Z · @worker
 
 Run 01makg4jb3fs6qm0k5tvcrxm55 delivers slice 1 only: read-only preview; apply is explicitly refused. Use the existing activation and recovery gates. Preview takes a nonblocking exclusive flock on the existing admission inode (shared would race creators), reads projections under existing shared run locks, and refuses unqualified archives/fixtures rather than attempting to settle them. Slices 2 and 3 remain open: implement durable same-operation publication and retry, then qualify populated direct legacy admission with all requested released versions on native amd64 and emulated arm64, including interruption, concurrent installers, worker completion, resident resume, and replay checks. Archive verification and native marker recovery are not part of this preview.
+
+## Resolution
+
+### 2026-12-24T11:07:46Z · @worker
+
+Slices 2 and 3 are complete. `run upgrade-home` applies and resumes for empty, isolated-4 and isolated-5 homes, and publishes 5 directly over a populated unpartitioned 3 with 0.28.1 enrolled and no schema-4 store.
+
+Proved with the published 0.28.1, 0.29.1, 0.33.0 and 0.34.0 binaries, on amd64 natively and on arm64 under full-system emulation (QEMU TCG, real arm64 kernel, ext4). SIGKILL at 30 (empty), 22 (legacy-3), 24 (isolated-4), 17 (late 3 on 5) and 2 (healthy repeat) distinct points, each followed by the same command until `done`. Live workers merged and waiting residents resumed, also across an apply killed before and after publication. Run counts and event-history prefixes were unchanged, and keys used before the upgrade returned their original run.
+
+Changes made while testing: archives from `--abandon-stale-creations` and keys of killed creators no longer block a home for good. The fence is released for every survey blocker at the unchanged source. Every earlier schema-5 release is accepted, because the projection fields have not changed since 0.30.0.
+
+**Release qualification, native arm64 only:** run the ignored `upgrade_home` tests on real arm64 hardware (`docs/UPGRADE-ADMISSION.md` has the command). Emulation cannot show that machine's memory ordering, its disk's durability across power loss, or a real systemd user manager, tmux and agent harness on arm64. The amd64 tests also use stand-ins for those last three.
+
+Known limit, by ADR 0008: if a machine dies between publication and the reply and leaves a run that cannot be verified, the home stays fenced until an operator restores that evidence. No ordinary sequence reached this in the tests or the two readings.
