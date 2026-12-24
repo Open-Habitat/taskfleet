@@ -36,3 +36,16 @@ Direction from the maintainer: no running memo during the work. The brief alread
 The last task reaches the worker as a steering message, for Claude workers too. `run message` supports only Pi there today; how to deliver it to Claude reliably, and what happens when the parent itself is handed over at the same moment, is being researched before the design is agreed.
 
 First use by hand, on 24 December: a Claude worker at about 500,000 tokens got its last task as the answer to its own question. In about eight minutes it finished the open piece, wrote a 60-line message and ended. The successor's brief needed only the path to that message, what had changed, and the rule that facts win over the message.
+
+## Decisions
+
+### 2026-12-24T20:33:43Z · @conductor
+
+Agreed with the maintainer on 24 December. This settles the handoff's design; each step below becomes its own issue before implementation.
+
+- **When to change workers.** The worker estimates the rest itself. If the whole remaining job is smaller than the handoff, it finishes and merges normally and gets no successor. Calculated, not measured: about ten turns for a worker of 500,000 tokens. Otherwise it finishes the current piece if that takes about five turns, and if not, commits it unfinished and says so in the message. If the estimate turns out wrong, it stops at a safe point instead of going on.
+- **Outcome.** A completed handoff is reported as `handed over`, not as a failure.
+- **Chain.** Host interfaces can show the old worker and its successors as one piece of work, with which worker is active now.
+- **Claude workers accept steering messages while they work.** Only workers that Taskfleet starts, and those workers are kept from sending messages to other sessions. The setting does not tell senders apart: any program of the same user could steer such a worker.
+
+Order: the ready-made task texts, messages to Claude workers with a receipt and a guard against repeats, creating a successor with one command, then the size notice.
