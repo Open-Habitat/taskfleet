@@ -9,12 +9,22 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
-- Resume a named Pi resident with `run message --round-model provider/model` when its usual model is refused. The alternative must pass the pre-launch resolver, uses the same session, and applies to one round only. A resident message can now carry an `--idempotency-key` to prevent duplicate launches on retry.
-
 ### Changed
 
 ### Fixed
 <!-- oss-changelog:unreleased-end -->
+
+## [0.35.0] - 2026-12-24
+
+### Added
+
+- Resume a named Pi resident with `run message --round-model provider/model` when its usual model is refused. The alternative must pass the pre-launch resolver, uses the same session, and applies to one round only. A resident message can now carry an `--idempotency-key` to prevent duplicate launches on retry.
+- Choose a Pi resident model for one round (`resident-one-round-model`).
+
+### Fixed
+
+- run create fails with 'tmux is not running' right after the last headless run is merged (`create-after-last-headless-merge`).
+- run create sometimes fails with worker_handshake_timeout on the first try (`first-create-handshake-timeout`).
 
 ## [0.34.0] - 2026-12-22
 
