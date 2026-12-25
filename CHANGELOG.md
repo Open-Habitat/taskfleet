@@ -9,18 +9,34 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+### Changed
+
+### Fixed
+<!-- oss-changelog:unreleased-end -->
+
+## [0.36.0] - 2026-12-25
+
+### Added
+
 - Cancel a run together with every live run it started, at any depth: `run cancel <id> --with-children` closes each run to new starts, stops its worker (escalating to SIGKILL), and reports every run in the tree by title and outcome (`stopped`, `already_ended`, or `not_stopped`). It exits non-zero until none is left and repeating converges; plain `run cancel` names live child runs without stopping them, and `--dry-run` previews the tree without changing it. A cancelled run now refuses new child creates with `run_closed`, cancel refuses with `merge_in_progress` while a merge transaction is pending (repeat after the merge resolves or its dead driver is recovered), and an all-Done run is refused as already Done rather than marked cancelled.
 - Tell a parent when a worker's context passes a size: `run wait` returns `outcome: "context-size"`, exit `5`, with a notice carrying `kind` (`size` or `window-end`), size, window when known, model, growth, turns, compaction state and last commit time. Defaults 300,000/500,000/700,000 tokens (configurable under `[context]`), each notice once per worker, with one last notice at 85% of any known window; when several are pending one wait reports the highest and counts lower ones given. `run show` and `run list` carry `context_size` for Pi and Claude workers and explicit `known: false` when unknown; the worker is never stopped or limited.
 - `taskfleet run upgrade-home --plan FILE --json` applies or resumes a Linux home upgrade without moving run state. Add `--dry-run` to check the plan and list retained executable paths without changing the home.
 - Steer a live Taskfleet-launched Claude worker with `run message`. Its invocation-local settings accept peer messages and deny sending to other sessions; the worker context names the `[taskfleet-parent-message <uuid>]` header, a hook records the receipt when the model gets the text, and `--idempotency-key` prevents duplicate delivery on repeat.
 - Hand a worker's unfinished job to a successor with one command: `run create --continue-from <run-id>` starts a new worktree branch at the predecessor's last commit, merges into the predecessor's source branch, and composes the brief from the original brief, the old worker's `handoff_message`, the branch and uncommitted leftovers, and the old session file with cut-line search commands. The old worker ends with a `success: true`, `outcome: "handed-over"` report; `run show`, `run list` and `run wait` report `handed-over` (not a failure), keep its branch and worktree, and link `predecessor_run_id`/`successor_run_id` both ways. Repeating the command returns the same successor and it refuses while the old worker is alive. Once the successor lands, the predecessor reports `landed_method: "successor-merged"` and its preserved copy discards without `--force`. State schema 5 gains only optional fields; older readers see the on-disk status `done`.
+- Create a worker's successor with one command (`continue-run-with-successor`).
+- Preview and complete a home upgrade with the target router (`home-upgrade`).
+- Steer a working Claude worker with run message (`steer-claude-workers`).
+- Tell the parent agent when a worker's context passes a size threshold (`context-size-notices`).
 
 ### Changed
+
+- Cancelling a run leaves the runs its worker started (`cancel-with-children`).
 
 ### Fixed
 
 - `run create` now retries once by itself when Workmux's pane shell drops the launch command before the launcher is entered. It fences and verifies cleanup within 5 seconds (or the handshake timeout when smaller), starts a new launch under the same request, run id and idempotency key, and records a successful self-repair as `worker.launch_retried` in the run's event log. If cleanup is unverified or the second launch fails too, the existing `worker_handshake_timeout` error reports how many attempts were made.
-<!-- oss-changelog:unreleased-end -->
+- A lost launch command costs 90 seconds and a manual retry (`retry-lost-launch-once`).
+- A worker near the end of a large window gives no last notice (`context-last-notice-large-window`).
 
 ## [0.35.0] - 2026-12-24
 

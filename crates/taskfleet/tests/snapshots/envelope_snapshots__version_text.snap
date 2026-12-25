@@ -2,7 +2,7 @@
 source: crates/taskfleet/tests/envelope_snapshots.rs
 expression: value
 ---
-taskfleet 0.35.0
+taskfleet 0.36.0
 commit:                  [COMMIT]
 envelope schema:         1
 supported envelopes:     1
