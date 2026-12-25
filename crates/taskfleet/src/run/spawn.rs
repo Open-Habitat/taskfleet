@@ -80,6 +80,14 @@ impl SpawnOutcome {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LostLaunchRetry {
+    /// `run create` may fence, clean up and retry one unentered launch.
+    Once,
+    /// Direct launch and supervisor re-spawn keep their own failure contracts.
+    Preserve,
+}
+
 pub struct SpawnRequest<'a> {
     // Retained for the unit-only legacy materializer fixture, which still
     // receives the run kind as `--type`; production workmux naming does not.
@@ -102,9 +110,8 @@ pub struct SpawnRequest<'a> {
     /// Persistent retention requires a reboot-safe tmux server identity.
     pub require_server_identity: bool,
     pub direct_attempt: Option<u32>,
-    /// `run create` may fence and retry one lost launcher entry under the same
-    /// request. Supervisor re-spawn keeps its own attempt retry loop.
-    pub retry_lost_launch_once: bool,
+    /// Whether an unentered launcher may be fenced, cleaned up and retried once.
+    pub lost_launch_retry: LostLaunchRetry,
 }
 
 #[derive(Debug, Clone)]
@@ -1062,7 +1069,7 @@ pub fn materialize_native(
                 return Ok((outcome, launcher, model));
             }
             Err(mut error) => {
-                let retry_candidate = req.retry_lost_launch_once
+                let retry_candidate = req.lost_launch_retry == LostLaunchRetry::Once
                     && launch_generation == 0
                     && matches!(&error, LaunchFailure::Launch(e) if e.code == "worker_handshake_timeout");
                 if let Some(launcher) = launch.take() {
@@ -2512,7 +2519,7 @@ pub(crate) mod tests {
             cwd: Some(&repo),
             require_server_identity: false,
             direct_attempt: None,
-            retry_lost_launch_once: false,
+            lost_launch_retry: LostLaunchRetry::Preserve,
         };
         let mut selection = builtin_agent_selection("pi", true);
         let error = materialize_native(&req, tmp.path(), None, &mut selection, |_, _, _| {
