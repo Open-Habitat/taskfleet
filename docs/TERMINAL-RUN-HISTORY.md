@@ -24,6 +24,7 @@ unreadable record is not proof that a run never existed.
 | Landing verdict and verification method | show `data.landed`, `data.landed_method` |
 | Currently preserved Git resources | show `data.preserved_work[]` |
 | Per-node transcript discovery | list row/show `node_transcripts[]` |
+| Default worker context size | show `data.context_size`; list `data.runs[].context_size` (unknown is `known: false`, never zero) |
 | Any node's report and node timestamps | `taskfleet node show <run-id> <node-id> --json`, `data.report` (also `last_report`), `started_at`, `updated_at` |
 
 List is an inventory, not a copy of show's detailed report/landing/preserved-work

@@ -1,0 +1,111 @@
+# Context-size notices for workers
+
+`run show` and `run list` carry the default worker's last observed model
+context at `data.context_size` (or `data.runs[].context_size`), and `run wait`
+returns a notice of its own when a live worker first passes an unreported token
+threshold. The worker is never stopped, compacted, limited or told anything.
+
+## Read surface
+
+`context_size` is always an object. Unknown is explicit, never zero:
+
+```json
+{
+  "known": true,
+  "tokens": 345000,
+  "window": 1000000,
+  "model": "provider/model",
+  "turns": 12,
+  "observed_at": "2026-12-24T12:00:00Z",
+  "compacted": false,
+  "compacted_from": null
+}
+```
+
+`tokens` is the last model call's input, cache read, cache write and output
+together, not a sum over calls. `window` is the window reported by the session
+or configured for the model; it is null when unknown. `compacted` is true while
+the current size remains below the earlier peak named by `compacted_from`.
+For a run with no recorded observation, `known` is `false` and the other fields
+are null/false.
+
+Pi reads the bounded tail of the run-bound Pi transcript Taskfleet already owns
+for the current attempt (`Node::evidence`). Claude reads the bounded tail of the
+native transcript path Claude Code reports to Taskfleet's own hook payload
+(`transcript_path`), recorded as the optional `claude_transcript` node field.
+Reading is bounded to the last 1 MiB of the session, so a 149 MB file or a
+multi-kilobyte line stays cheap. Each observation rides existing flows: the
+supervisor's existing tick reads only a changed session file, and Claude hooks
+record the exact path. No new poller process or telemetry contract change is
+introduced; worker telemetry v1 remains activity-only and telemetry never
+changes run truth.
+
+Terminal Codex workers are not admitted by current profile selection, and
+structured Codex's available token notice is cumulative thread usage rather
+than a last-call context measurement. A Codex worker therefore reports
+`context_size.known: false` unless a `worker.context` observation is recorded
+for it. Older records likewise remain unknown rather than being reconstructed
+from a session file.
+
+## Threshold notices and `run wait`
+
+Defaults are 300,000, 500,000 and 700,000 tokens, configurable in
+`<TASKFLEET_HOME>/config.toml`:
+
+```toml
+[context]
+thresholds = [300000, 500000, 700000]
+
+[context.windows]
+"provider/model" = 1000000
+```
+
+Thresholds are token counts, not window shares. When the window is smaller than
+the largest configured threshold, the effective thresholds are the configured
+ones below 85% of the window plus one last notice at 85% of the window. Invalid
+thresholds or windows fail with `invalid_config`.
+
+A live worker that first passes an unreported threshold ends a default `run
+wait` with `data.outcome: "context-size"` and exit code `5`. The per-run
+`context_size_notice` carries:
+
+- `threshold`, `tokens`, `window`, `model`, `turns`, `observed_at`;
+- `growth_tokens`, `growth_secs`, `growth_tokens_per_minute` over at most the
+  last 15 minutes of observations (null when there is no earlier observation);
+- `last_commit_at` from the last commit in the recorded worktree, or null;
+- `compacted` and `compacted_from`;
+- a one-line `hint`.
+
+Each threshold is reported once per worker attempt, across a new wait, a
+concurrent waiter, or a restarted supervisor. The notice is claimed durably in
+the node projection (`node.context_notice`) when delivered. A notice nobody
+waited for remains pending and is delivered to the next wait. After a
+compaction the size drops and the delivered thresholds are not reset, so growing
+back past an old threshold does not report it twice.
+
+`--terminal` ignores context-size notices like other non-terminal attention,
+and `--fail-on-error` does not grade a notice as an error. The outcome is not
+completion; the worker is still pending/running and the normal settle conditions
+keep their meanings.
+
+### What an older caller sees
+
+The notice is additive and optional in `run wait`; older callers see exit code
+`5`, which is neither `0` completion, `2` timeout, `3` settled failure nor `4`
+check-in, and `data.outcome: "context-size"` instead of a known outcome. An old
+caller must therefore treat it as non-completion and inspect `data.runs[]` or
+`run show`. `context_size` is an additive field on `run show`/`run list`; old
+callers ignore it. State schema 5 gains only optional node fields (`context`,
+`claude_transcript`); an older writer that drops them falls back to reporting
+the size as unknown and could re-report a threshold, never changing lifecycle
+or teardown authority.
+
+## What a parent weighs
+
+Let a nearly finished worker finish; ask a Pi or Claude worker to commit and
+close with `run message` and the handoff contract; or replace it with a
+successor from its commits and notes (`run create --continue-from`). Two facts
+from use matter more than the raw size: token prices differ by up to a
+hundredfold between models, so a large context on a cheap worker is no reason by
+itself to replace it; and what matters most is the room left in the window when
+much work remains.

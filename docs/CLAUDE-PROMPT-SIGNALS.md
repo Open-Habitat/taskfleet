@@ -43,6 +43,11 @@ known open generation without repeatedly returning attention, use
 The bounded hook reader accepts up to 16 MiB (progress events contain tool
 inputs/results); oversize input is ignored without a blocking decision. Input
 contents are never used as executable commands or copied into attention details.
+A hook payload's `transcript_path` is recorded (attempt, assigned session,
+absolute `.jsonl` path) as the optional `claude_transcript` node field, so the
+supervisor's existing context-size observation can read a bounded tail of
+Claude's own session record without guessing its storage layout. See
+[Context-size notices](CONTEXT-SIZE-NOTICES.md).
 
 ## Coverage and unknowns
 
