@@ -1516,7 +1516,7 @@ pub fn run(mut args: Args<'_>) -> Result<(), CliError> {
         }
     }
     let prompt_path = prompt_path.expect("non-skip path resolves prompt source");
-    let build_launcher = |selection: &taskfleet_core::AgentSelection, route| {
+    let build_launcher = |selection: &taskfleet_core::AgentSelection, route, launch_generation| {
         spawn::write_agent_launcher_with(
             &staging_dir,
             &root,
@@ -1530,9 +1530,10 @@ pub fn run(mut args: Args<'_>) -> Result<(), CliError> {
                     .then(|| super::resident::round_marker_path(&root, &run_id, 0)),
                 trust_source: materialization_repo.as_deref().map(PathBuf::from),
                 pi_trust_default: args.pi_trust_default,
-                pi_trust_agent_dir,
+                pi_trust_agent_dir: pi_trust_agent_dir.clone(),
                 model_resolver: resolver.clone(),
                 route,
+                launch_generation,
             },
         )
     };

@@ -300,6 +300,7 @@ fn is_account_home(home: &OsStr) -> bool {
 
 /// The supported route inputs, not a copy of the caller's environment. A
 /// tmux pane can inherit a different environment from the resolver process.
+#[derive(Clone)]
 pub(crate) struct RouteEnvironment {
     claude: [Option<OsString>; 2],
     pi_default_dir: Option<OsString>,

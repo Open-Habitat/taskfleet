@@ -241,15 +241,28 @@ fn create_checks_worktree_and_child_inherits_resolver_without_a_child_edge_on_re
     let f = Fixture::new();
     f.reply(&allowed("fixture/allowed"));
     let url = "https://approved.example.invalid/quote'\n$(exit 99)";
+    let skipped = f.home.path().join("first-dispatch-skipped");
     let created = data(
         f.create(&f.tools, &f.worktree)
+            .args(["--agent-startup-timeout", "3"])
             .env("TASKFLEET_MODEL_RESOLVER", f.resolver())
             .env("NATIVE_TEST_STALE_ROUTE", "1")
+            .env("NATIVE_TEST_SKIP_FIRST_DISPATCH", &skipped)
             .env("ANTHROPIC_BASE_URL", url)
             .output()
             .unwrap(),
     );
+    assert!(skipped.is_file());
     let id = created["run_id"].as_str().unwrap();
+    let events =
+        std::fs::read_to_string(f.home.path().join("runs").join(id).join("events.jsonl")).unwrap();
+    assert_eq!(
+        events
+            .lines()
+            .filter(|line| line.contains("\"worker.launch_retried\""))
+            .count(),
+        1
+    );
     f.assert_argv("worker", "fixture/allowed", Some(&f.resolver()));
     f.assert_route("worker", 0, url, "<unset>");
     assert!(!f.show(id).to_string().contains("approved.example.invalid"));

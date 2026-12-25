@@ -2920,7 +2920,7 @@ fn respawn_agent(
         })?;
     let mut selection = crate::run::resume::recorded_selection(manifest);
     let resolver = model_resolver::for_existing(paths, manifest)?;
-    let build_launcher = |selection: &taskfleet_core::AgentSelection, route| {
+    let build_launcher = |selection: &taskfleet_core::AgentSelection, route, launch_generation| {
         spawn::write_agent_launcher_with(
             &paths.root,
             state_root,
@@ -2934,6 +2934,7 @@ fn respawn_agent(
                 pi_trust_agent_dir: manifest.pi_trust_agent_dir.clone(),
                 model_resolver: resolver.clone(),
                 route,
+                launch_generation,
                 ..Default::default()
             },
         )

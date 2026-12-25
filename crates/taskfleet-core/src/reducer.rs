@@ -409,6 +409,10 @@ pub(crate) fn reduce_event_to_ops(paths: &RunPaths, ev: &Event) -> Result<Vec<Pr
         // explicitly so the append path's transactional gate runs the same
         // no-op plan and the intent is documented here.
         "supervisor.child_id_quarantined" => Ok(vec![]),
+        // Successful self-repair of a lost Workmux launch command: the first
+        // attempt was fenced and cleaned up, and the second launch entered.
+        // Audit record only; it mutates no projection.
+        "worker.launch_retried" => Ok(vec![]),
         // Model-receipt audit records from a Claude UserPromptSubmit hook mutate
         // no projection; the event log is their only home. Listed explicitly so
         // the append path validates them as clean no-ops.

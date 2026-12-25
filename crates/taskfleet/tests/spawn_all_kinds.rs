@@ -132,7 +132,19 @@ fn missed_dispatch_reports_verified_rollback_and_same_key_retry_succeeds() {
     assert_eq!(details["staging"]["state"], "absent");
     assert_eq!(details["worktree"]["state"], "absent");
     assert_eq!(details["branch"]["state"], "absent");
+    assert_eq!(details["launch_attempts"], 2);
+    assert_eq!(
+        details["first_attempt"]["launch_phase"],
+        "launcher_entry_unobserved"
+    );
     assert_eq!(details["retry_safe"], true);
+    assert!(
+        error["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("Two launch attempts were made."),
+        "{error}"
+    );
     assert!(!worktree.exists());
     assert!(std::fs::read_dir(home.path().join("runs"))
         .unwrap()
@@ -182,6 +194,164 @@ fn started_launcher_preserves_checkout_even_when_the_pane_is_gone() {
 }
 
 #[test]
+fn lost_first_dispatch_self_repairs_once_and_records_the_retry() {
+    let home = TestHome::new();
+    let scratch = TempDir::new().unwrap();
+    let tools = NativeSpawnTools::new();
+    profile(&home, &scratch);
+    let worktree = tools.worktree("worktree");
+    let skipped = home.path().join("first-dispatch-skipped");
+    let created = run_ok(
+        command(&home, &tools, &worktree, "headless")
+            .env("NATIVE_TEST_SKIP_FIRST_DISPATCH", &skipped)
+            .args([
+                "--output",
+                "json",
+                "run",
+                "create",
+                "--kind",
+                "spinoff",
+                "--headless",
+                "--title",
+                "lost first dispatch",
+                "--task",
+                "work",
+                "--agent-startup-timeout",
+                "1",
+                "--idempotency-key",
+                "lost-first-dispatch",
+            ]),
+    );
+    assert!(skipped.is_file());
+    let data = &created["data"];
+    let id = data["run_id"].as_str().unwrap();
+    let dir = std::path::Path::new(data["dir"].as_str().unwrap());
+    assert!(dir.join("agent-launch-n-0001-attempt-0.sh").is_file());
+    assert!(dir
+        .join("agent-launch-n-0001-attempt-0-launch-1.sh")
+        .is_file());
+    let events = std::fs::read_to_string(dir.join("events.jsonl")).unwrap();
+    let mut retries = Vec::new();
+    let mut created_nodes = 0;
+    for line in events.lines() {
+        let event: Value = serde_json::from_str(line).unwrap();
+        match event["kind"].as_str() {
+            Some("worker.launch_retried") => retries.push(event),
+            Some("node.created") => created_nodes += 1,
+            _ => {}
+        }
+    }
+    assert_eq!(retries.len(), 1, "{events}");
+    assert_eq!(retries[0]["data"]["launch_attempts"], 2);
+    assert_eq!(retries[0]["data"]["node_id"], "n-0001");
+    assert_eq!(
+        retries[0]["data"]["first_attempt"]["launch_phase"],
+        "launcher_entry_unobserved"
+    );
+    assert_eq!(created_nodes, 1);
+    let listed = run_ok(
+        command(&home, &tools, &worktree, "headless").args(["--output", "json", "run", "list"]),
+    );
+    assert_eq!(
+        listed["data"]["runs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|row| row["run_id"] == id)
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn late_first_launcher_wakes_around_the_fence_and_starts_no_second_worker() {
+    let home = TestHome::new();
+    let scratch = TempDir::new().unwrap();
+    let tools = NativeSpawnTools::new();
+    let worktree = tools.worktree("worktree");
+    let worker_log = scratch.path().join("worker.log");
+    let worker = scratch.path().join("once-worker.sh");
+    std::fs::write(
+        &worker,
+        "#!/bin/sh\nprintf '%s\\n' \"$$\" >> \"$WORKER_LOG\"\nexec /bin/sleep 5\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&worker, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::write(
+        home.path().join("config.toml"),
+        format!(
+            r#"[profiles.test]
+description="native test"
+capability="fast"
+residency="local"
+agents=[{{harness="pi",command=["{}"],telemetry="worker-v1"}}]
+[profile]
+default="test"
+"#,
+            worker.display()
+        ),
+    )
+    .unwrap();
+    let delayed = scratch.path().join("delayed-first-dispatch");
+    let close_started = scratch.path().join("first-close-started");
+    let created = run_ok(
+        command(&home, &tools, &worktree, "headless")
+            .env("WORKER_LOG", &worker_log)
+            .env("NATIVE_TEST_DELAY_FIRST_DISPATCH", &delayed)
+            .env("NATIVE_TEST_CLOSE_STARTED", &close_started)
+            .args([
+                "--output",
+                "json",
+                "run",
+                "create",
+                "--kind",
+                "spinoff",
+                "--headless",
+                "--title",
+                "late fence",
+                "--task",
+                "work",
+                "--agent-startup-timeout",
+                "1",
+                "--idempotency-key",
+                "late-fence",
+            ]),
+    );
+    assert!(delayed.is_file());
+    assert!(close_started.is_file());
+    let dir = std::path::Path::new(created["data"]["dir"].as_str().unwrap());
+    // The first pane command wakes while its rollback is still closing the
+    // pane, before the retry. Its entry receipt is already fenced.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    while !worker_log.exists() && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    let starts = std::fs::read_to_string(&worker_log)
+        .unwrap()
+        .lines()
+        .count();
+    assert_eq!(starts, 1, "only the retry may start a worker");
+    let events = std::fs::read_to_string(dir.join("events.jsonl")).unwrap();
+    assert_eq!(
+        events
+            .lines()
+            .filter(|line| line.contains("\"worker.launch_retried\""))
+            .count(),
+        1
+    );
+    let old_receipts = std::fs::read_dir(dir)
+        .unwrap()
+        .filter_map(Result::ok)
+        .filter(|entry| entry.file_name().to_string_lossy().ends_with(".entered"))
+        .count();
+    assert_eq!(
+        old_receipts, 2,
+        "both launch generations have entry receipts"
+    );
+}
+
+#[test]
 fn timeout_does_not_discard_workmux_hook_output() {
     let home = TestHome::new();
     let scratch = TempDir::new().unwrap();
@@ -201,7 +371,13 @@ fn timeout_does_not_discard_workmux_hook_output() {
     assert_eq!(details["checkout_panes"], "absent");
     assert_eq!(details["worktree"]["state"], "present");
     assert_eq!(details["branch"]["state"], "present");
+    assert_eq!(details["launch_attempts"], 1);
+    assert!(details.get("first_attempt").is_none());
     assert_eq!(details["retry_safe"], false);
+    assert!(!error["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("Two launch attempts were made."));
     assert_eq!(
         std::fs::read_to_string(worktree.join("hook-output")).unwrap(),
         "hook output\n"

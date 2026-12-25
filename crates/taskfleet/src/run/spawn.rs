@@ -265,6 +265,10 @@ pub struct LaunchOptions {
     /// Explicit propagation across tmux servers with stale environments.
     pub model_resolver: Option<String>,
     pub(crate) route: Option<super::model_resolver::RouteEnvironment>,
+    /// Internal launch generation within one node attempt. A lost-dispatch
+    /// retry uses the next generation so its launcher and entry-fence paths are
+    /// fresh without changing the public attempt number or handshake binding.
+    pub launch_generation: u32,
 }
 
 /// The resolver may replace candidate args, but it does not own native
@@ -340,6 +344,11 @@ pub fn write_agent_launcher_with(
     })?;
     let state_root = absolute_path(state_root).map_err(|e| io_error("resolve", state_root, e))?;
     let token = ulid::Ulid::new().to_string();
+    let suffix = if options.launch_generation == 0 {
+        format!("attempt-{attempt}")
+    } else {
+        format!("attempt-{attempt}-launch-{}", options.launch_generation)
+    };
     let handshake_path = run_dir.join(format!(
         "worker-handshake-{}-attempt-{attempt}.json",
         node.as_str()
@@ -408,14 +417,8 @@ pub fn write_agent_launcher_with(
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => return Err(io_error("stat", &handshake_path, e)),
     }
-    let inner = run_dir.join(format!(
-        "candidate-launch-{}-attempt-{attempt}.sh",
-        node.as_str()
-    ));
-    let outer = run_dir.join(format!(
-        "agent-launch-{}-attempt-{attempt}.sh",
-        node.as_str()
-    ));
+    let inner = run_dir.join(format!("candidate-launch-{}-{suffix}.sh", node.as_str()));
+    let outer = run_dir.join(format!("agent-launch-{}-{suffix}.sh", node.as_str()));
     let mut inner_body =
         b"#!/bin/sh\nset -eu\nunset TASKFLEET_CREATOR_SESSION\nunset TASKFLEET_PI_TRUST_DEFAULT\nunset CLAUDE_CODE_MESSAGING_SOCKET CLAUDE_CODE_MESSAGING_TOKEN\n"
             .to_vec();
@@ -851,6 +854,39 @@ fn decode_handshake(launcher: &AgentLauncher, bytes: &[u8]) -> Result<WorkerHand
     Ok(h)
 }
 
+/// A loaded host can take seconds to let Workmux's pane shell start the
+/// launcher, but the handshake budget exists for the candidate after entry.
+/// Real Workmux 0.1.290 and tmux 3.4 on a 16-core Linux host gave launcher
+/// entry within 423 ms idle and 526 ms with 16 CPU-bound background loops,
+/// measured from process start through worktree creation to the entry receipt.
+/// The 5 s window is about nine times that loaded maximum; when the handshake
+/// timeout is smaller, that timeout bounds the entry wait. Once this window
+/// expires without the launcher's exclusive entry receipt, rollback fences the
+/// queued command and `run create` retries once.
+const LAUNCHER_ENTRY_TIMEOUT_SECS: u64 = 5;
+
+fn launcher_entry_timeout(handshake_timeout: Duration) -> Duration {
+    handshake_timeout.min(Duration::from_secs(LAUNCHER_ENTRY_TIMEOUT_SECS))
+}
+
+/// `Ok(true)` once the launcher claimed its entry receipt, `Ok(false)` when
+/// the short entry window elapsed first. An I/O error grants no inference.
+fn await_launcher_entry(launcher: &AgentLauncher, timeout: Duration) -> Result<bool, CliError> {
+    let receipt = launcher.entry_receipt();
+    let deadline = Instant::now() + timeout;
+    loop {
+        match std::fs::symlink_metadata(&receipt) {
+            Ok(_) => return Ok(true),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(io_error("stat", &receipt, e)),
+        }
+        if Instant::now() >= deadline {
+            return Ok(false);
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
 pub(super) fn await_handshake(
     launcher: &AgentLauncher,
     timeout: Duration,
@@ -911,15 +947,18 @@ impl From<CliError> for LaunchFailure {
 
 /// Native materialization. The launcher handshake supplies the stable pane ID
 /// from inside the live pane. With a resolver, build the launcher only after it
-/// approves a concrete selection in the actual worktree.
+/// approves a concrete selection in the actual worktree. A launcher-entry
+/// timeout whose rollback is fully verified is retried once under the same
+/// request, run and attempt, using a fresh launcher generation.
 pub fn materialize_native(
     req: &SpawnRequest<'_>,
     run_dir: &Path,
     resolver: Option<&str>,
     selection: &mut taskfleet_core::AgentSelection,
-    build: impl FnOnce(
+    mut build: impl FnMut(
         &taskfleet_core::AgentSelection,
         Option<super::model_resolver::RouteEnvironment>,
+        u32,
     ) -> Result<AgentLauncher, CliError>,
 ) -> Result<(SpawnOutcome, AgentLauncher, Option<String>), LaunchFailure> {
     if let Some(attempt) = req.direct_attempt {
@@ -936,7 +975,16 @@ pub fn materialize_native(
             .into());
         }
         validate_request(req)?;
-        return super::direct::materialize(req, run_dir, attempt, resolver, selection, build);
+        let direct_build =
+            |selection: &taskfleet_core::AgentSelection, route| build(selection, route, 0);
+        return super::direct::materialize(
+            req,
+            run_dir,
+            attempt,
+            resolver,
+            selection,
+            direct_build,
+        );
     }
     // Reject a reused branch before writing attempt-bound launch files. A
     // supervisor retry of the same attempt must not replace a retained
@@ -945,51 +993,164 @@ pub fn materialize_native(
     if !cfg!(test) || resolver.is_some() || std::env::var_os("TASKFLEET_CREATE_SH").is_none() {
         validate_request(req)?;
     }
-    let mut launch = None;
     let mut model = None;
-    let result = if let Some(resolver) = resolver {
-        let gate = LaunchGate::new(run_dir)?;
-        let agent = os_string(&gate.waiting)?;
-        materialize(req, &agent, |cwd| {
-            let approved = super::model_resolver::resolve(resolver, selection, cwd, None)
-                .map_err(LaunchFailure::Model)?;
-            model = Some(approved.model);
-            let launcher = build(selection, Some(approved.route))?;
-            launch = Some(launcher.clone());
-            gate.open(cwd, &launcher)?;
-            Ok(launcher)
-        })
-    } else {
-        let launcher = build(selection, None)?;
-        let agent = os_string(launcher.path())?;
-        launch = Some(launcher.clone());
-        #[cfg(test)]
-        let fixture = test_script_materialize(req, &agent);
-        #[cfg(not(test))]
-        let fixture: Option<Result<SpawnOutcome, CliError>> = None;
-        fixture.map_or_else(
-            || materialize(req, &agent, |_| Ok(launcher)),
-            |r| r.map_err(Into::into),
-        )
-    };
-    match result {
-        Ok(outcome) => Ok((
-            outcome,
-            launch.expect("successful spawn built a launcher"),
-            model,
-        )),
-        Err(mut error) => {
-            if let Some(launcher) = launch {
-                match &mut error {
-                    LaunchFailure::Launch(e) if e.code == "worker_handshake_timeout" => {
-                        describe_private_timeout_cleanup(launcher, e);
-                    }
-                    _ => launcher.cleanup_private_session(),
+    let mut approved_route: Option<super::model_resolver::RouteEnvironment> = None;
+    let mut first_attempt = None;
+    let mut launch_generation = 0u32;
+    loop {
+        let mut launch: Option<AgentLauncher> = None;
+        let result: Result<SpawnOutcome, LaunchFailure> = (|| {
+            if let Some(resolver) = resolver {
+                let gate = LaunchGate::new(run_dir)?;
+                let agent = os_string(&gate.waiting)?;
+                let mut resolved_model = None;
+                let result = materialize(req, &agent, |cwd| {
+                    let route = if let Some(route) = approved_route.clone() {
+                        route
+                    } else {
+                        let approved =
+                            super::model_resolver::resolve(resolver, selection, cwd, None)
+                                .map_err(LaunchFailure::Model)?;
+                        resolved_model = Some(approved.model);
+                        approved_route = Some(approved.route.clone());
+                        approved.route
+                    };
+                    let launcher = build(selection, Some(route), launch_generation)?;
+                    launch = Some(launcher.clone());
+                    gate.open(cwd, &launcher)?;
+                    Ok(launcher)
+                });
+                if let Some(resolved) = resolved_model {
+                    model = Some(resolved);
                 }
+                result
+            } else {
+                let launcher = build(selection, None, launch_generation)?;
+                let agent = os_string(launcher.path())?;
+                launch = Some(launcher.clone());
+                #[cfg(test)]
+                let fixture = test_script_materialize(req, &agent);
+                #[cfg(not(test))]
+                let fixture: Option<Result<SpawnOutcome, CliError>> = None;
+                fixture.map_or_else(
+                    || materialize(req, &agent, |_| Ok(launcher)),
+                    |r| r.map_err(Into::into),
+                )
             }
-            Err(error)
+        })();
+        match result {
+            Ok(outcome) => {
+                let launcher = launch.expect("successful spawn built a launcher");
+                if launch_generation > 0 {
+                    if let Err(error) =
+                        record_launch_retry(run_dir, &launcher, first_attempt.take())
+                    {
+                        launcher.cleanup_private_session();
+                        drop(outcome);
+                        return Err(error.into());
+                    }
+                }
+                return Ok((outcome, launcher, model));
+            }
+            Err(mut error) => {
+                let retry_candidate = launch_generation == 0
+                    && matches!(&error, LaunchFailure::Launch(e) if e.code == "worker_handshake_timeout");
+                if let Some(launcher) = launch.take() {
+                    match &mut error {
+                        LaunchFailure::Launch(e) if e.code == "worker_handshake_timeout" => {
+                            describe_private_timeout_cleanup(launcher, e);
+                        }
+                        _ => launcher.cleanup_private_session(),
+                    }
+                }
+                if retry_candidate {
+                    if let LaunchFailure::Launch(e) = &error {
+                        if lost_launch_cleanup_verified(e) {
+                            first_attempt = Some(launch_first_attempt_summary(e));
+                            launch_generation = 1;
+                            continue;
+                        }
+                    }
+                }
+                if let LaunchFailure::Launch(e) = &mut error {
+                    let attempts = launch_generation + 1;
+                    let mut details = match e.details.take() {
+                        Some(values) if values.is_object() => *values,
+                        _ => serde_json::json!({}),
+                    };
+                    if let Some(map) = details.as_object_mut() {
+                        map.insert("launch_attempts".into(), serde_json::json!(attempts));
+                        if let Some(first) = first_attempt.take() {
+                            map.insert("first_attempt".into(), first);
+                        }
+                    }
+                    e.details = Some(Box::new(details));
+                    if attempts > 1 {
+                        e.message = format!("{} Two launch attempts were made.", e.message);
+                    }
+                }
+                return Err(error);
+            }
         }
     }
+}
+
+fn lost_launch_cleanup_verified(error: &CliError) -> bool {
+    let Some(details) = error.details.as_deref() else {
+        return false;
+    };
+    details["launch_phase"] == "launcher_entry_unobserved"
+        && details["launcher_fenced"] == true
+        && details["workmux_close_accepted"] == true
+        && details["checkout_panes"] == "absent"
+        && details["late_handshake"] == "absent"
+        && details["worktree"]["state"] == "absent"
+        && details["branch"]["state"] == "absent"
+        && details["private_launcher_remaining"]
+            .as_array()
+            .is_some_and(Vec::is_empty)
+}
+
+fn launch_first_attempt_summary(error: &CliError) -> serde_json::Value {
+    let details = error.details.as_deref().unwrap_or(&serde_json::Value::Null);
+    serde_json::json!({
+        "launch_phase": details["launch_phase"],
+        "launcher_fenced": details["launcher_fenced"],
+        "workmux_close_accepted": details["workmux_close_accepted"],
+        "checkout_panes": details["checkout_panes"],
+        "late_handshake": details["late_handshake"],
+        "worktree": details["worktree"],
+        "branch": details["branch"],
+        "launcher_entry_timeout_ms": details["launcher_entry_timeout_ms"],
+        "handshake_timeout_secs": details["handshake_timeout_secs"],
+    })
+}
+
+/// The successful second launch is visible in the run's event log. The first
+/// attempt's launcher and entry receipt stay in the run directory as evidence.
+fn record_launch_retry(
+    run_dir: &Path,
+    launcher: &AgentLauncher,
+    first_attempt: Option<serde_json::Value>,
+) -> Result<(), CliError> {
+    let id = taskfleet_core::RunId::parse_str(&launcher.run_id)
+        .map_err(|e| CliError::system("recorded_run_id_invalid", e.to_string()))?;
+    let paths = taskfleet_core::RunPaths::from_validated(run_dir, id).map_err(super::from_core)?;
+    taskfleet_core::append_and_apply_event(
+        &paths,
+        "worker.launch_retried",
+        None,
+        None,
+        serde_json::json!({
+            "node_id": launcher.node_id,
+            "attempt": launcher.attempt,
+            "launch_generation": 1,
+            "launch_attempts": 2,
+            "first_attempt": first_attempt.unwrap_or(serde_json::Value::Null),
+        }),
+    )
+    .map_err(super::from_core)?;
+    Ok(())
 }
 
 fn describe_private_timeout_cleanup(launcher: AgentLauncher, error: &mut CliError) {
@@ -1232,10 +1393,40 @@ fn materialize(
     rollback.worktree_path = Some(worktree.clone());
     let launcher = launcher_for(Path::new(&worktree))?;
 
-    let handshake = match await_handshake(
-        &launcher,
-        Duration::from_secs(u64::from(req.agent_startup_timeout)),
-    ) {
+    let handshake_timeout = Duration::from_secs(u64::from(req.agent_startup_timeout));
+    let entry_timeout = launcher_entry_timeout(handshake_timeout);
+    let entered = match await_launcher_entry(&launcher, entry_timeout) {
+        Ok(entered) => entered,
+        Err(error) => {
+            let error = CliError::system(
+                "worker_handshake_timeout",
+                format!("could not observe launcher entry: {}", error.message),
+            )
+            .with_details(serde_json::json!({
+                "launcher_entry_timeout_ms": entry_timeout.as_millis(),
+                "handshake_timeout_secs": req.agent_startup_timeout,
+            }));
+            return Err(rollback
+                .after_handshake_timeout(error, &launcher, &worktree)
+                .into());
+        }
+    };
+    if !entered {
+        let error = CliError::system(
+            "worker_handshake_timeout",
+            format!(
+                "worker did not enter the launcher within {entry_timeout:?} (PID handshake timeout {handshake_timeout:?})"
+            ),
+        )
+        .with_details(serde_json::json!({
+            "launcher_entry_timeout_ms": entry_timeout.as_millis(),
+            "handshake_timeout_secs": req.agent_startup_timeout,
+        }));
+        return Err(rollback
+            .after_handshake_timeout(error, &launcher, &worktree)
+            .into());
+    }
+    let handshake = match await_handshake(&launcher, handshake_timeout) {
         Err(error) if error.code == "worker_handshake_timeout" => {
             return Err(rollback
                 .after_handshake_timeout(error, &launcher, &worktree)
@@ -1947,16 +2138,41 @@ impl Rollback {
         };
         let branch_state = repo.and_then(|repo| git.branch_exists(repo, &self.branch));
         error.message = format!("{}. {diagnosis}", error.message);
-        error.with_details(serde_json::json!({
-            "launch_phase": phase,
-            "launcher_fenced": launch_fence == Some(true),
-            "workmux_close_accepted": closed,
-            "checkout_panes": presence_label(panes),
-            "late_handshake": presence_label(late_handshake),
-            "observed_worker": handshake_evidence,
-            "worktree": {"state": presence_label(worktree_state), "path": worktree},
-            "branch": {"state": presence_label(branch_state), "name": self.branch},
-        }))
+        let mut details = match error.details.take() {
+            Some(values) if values.is_object() => *values,
+            _ => serde_json::json!({}),
+        };
+        if let Some(map) = details.as_object_mut() {
+            map.extend([
+                ("launch_phase".into(), serde_json::json!(phase)),
+                (
+                    "launcher_fenced".into(),
+                    serde_json::json!(launch_fence == Some(true)),
+                ),
+                ("workmux_close_accepted".into(), serde_json::json!(closed)),
+                (
+                    "checkout_panes".into(),
+                    serde_json::json!(presence_label(panes)),
+                ),
+                (
+                    "late_handshake".into(),
+                    serde_json::json!(presence_label(late_handshake)),
+                ),
+                (
+                    "observed_worker".into(),
+                    serde_json::json!(handshake_evidence),
+                ),
+                (
+                    "worktree".into(),
+                    serde_json::json!({"state": presence_label(worktree_state), "path": worktree}),
+                ),
+                (
+                    "branch".into(),
+                    serde_json::json!({"state": presence_label(branch_state), "name": self.branch}),
+                ),
+            ]);
+        }
+        error.with_details(details)
     }
 }
 
@@ -2287,7 +2503,7 @@ pub(crate) mod tests {
             direct_attempt: None,
         };
         let mut selection = builtin_agent_selection("pi", true);
-        let error = materialize_native(&req, tmp.path(), None, &mut selection, |_, _| {
+        let error = materialize_native(&req, tmp.path(), None, &mut selection, |_, _, _| {
             Err(CliError::system(
                 "test_launcher_rebuilt",
                 "must not rebuild",

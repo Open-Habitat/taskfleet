@@ -17,6 +17,8 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ### Changed
 
 ### Fixed
+
+- `run create` now retries once by itself when Workmux's pane shell drops the launch command before the launcher is entered. It fences and verifies cleanup within 5 seconds (or the handshake timeout when smaller), starts a new launch under the same request, run id and idempotency key, and records a successful self-repair as `worker.launch_retried` in the run's event log. If cleanup is unverified or the second launch fails too, the existing `worker_handshake_timeout` error reports how many attempts were made.
 <!-- oss-changelog:unreleased-end -->
 
 ## [0.35.0] - 2026-12-24

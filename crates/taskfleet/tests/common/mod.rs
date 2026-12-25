@@ -180,6 +180,22 @@ case "$1" in
       if [ "${NATIVE_TEST_DIRTY_HOOK:-}" = 1 ]; then printf 'hook output\n' > hook-output; fi
       exit 0
     fi
+    if [ -n "${NATIVE_TEST_SKIP_FIRST_DISPATCH:-}" ] && [ ! -e "$NATIVE_TEST_SKIP_FIRST_DISPATCH" ]; then
+      : > "$NATIVE_TEST_SKIP_FIRST_DISPATCH"
+      exit 0
+    fi
+    if [ -n "${NATIVE_TEST_DELAY_FIRST_DISPATCH:-}" ] && [ ! -e "$NATIVE_TEST_DELAY_FIRST_DISPATCH" ]; then
+      : > "$NATIVE_TEST_DELAY_FIRST_DISPATCH"
+      (
+        i=0
+        while [ ! -e "${NATIVE_TEST_CLOSE_STARTED:-/nonexistent}" ] && [ "$i" -lt 500 ]; do
+          /bin/sleep 0.01; i=$((i + 1))
+        done
+        /bin/sleep 0.05
+        TMUX_PANE="${NATIVE_TEST_LAUNCH_PANE:-%77}" "$agent" -- "$text" </dev/null >>"$NATIVE_TEST_AGENT_STDOUT" 2>>"$NATIVE_TEST_AGENT_STDERR"
+      ) </dev/null >>"$NATIVE_TEST_AGENT_STDOUT" 2>>"$NATIVE_TEST_AGENT_STDERR" &
+      exit 0
+    fi
     TMUX_PANE="${NATIVE_TEST_LAUNCH_PANE:-%77}" "$agent" -- "$text" </dev/null >"$NATIVE_TEST_AGENT_STDOUT" 2>"$NATIVE_TEST_AGENT_STDERR" &
     pid=$!
     echo "$pid" > "$NATIVE_TEST_AGENT_PID"
@@ -187,6 +203,10 @@ case "$1" in
     exit 0 ;;
   path) printf '%s\n' "$NATIVE_TEST_WORKTREE"; exit 0 ;;
   close)
+    if [ -n "${NATIVE_TEST_CLOSE_STARTED:-}" ]; then
+      : > "$NATIVE_TEST_CLOSE_STARTED"
+      /bin/sleep 0.4
+    fi
     if [ "${NATIVE_TEST_CLOSE_LEAVES_PANE:-}" = 1 ]; then exit 0; fi
     if [ -f "$NATIVE_TEST_AGENT_PID" ]; then kill "$(/bin/cat "$NATIVE_TEST_AGENT_PID")" 2>/dev/null || true; fi
     /bin/rm -f "$NATIVE_TEST_TMUX_STATE"

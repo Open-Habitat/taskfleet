@@ -551,6 +551,7 @@ pub(super) fn resume(
             pi_trust_agent_dir: manifest.pi_trust_agent_dir.clone(),
             model_resolver: resolver,
             route,
+            ..Default::default()
         },
     )?;
 
