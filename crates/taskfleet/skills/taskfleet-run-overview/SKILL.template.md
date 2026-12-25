@@ -454,8 +454,14 @@ rather than their category, decides how much care each deserves.
   branch, while the run stays live until every sibling settles.
   Re-cancelling a `cancelled` run, or a node that is already terminal, is a
   no-op success; a `done` or `failed` run is refused with
-  `run_already_terminal`. Cancelling costs nothing but the worker's remaining
-  time.
+  `run_already_terminal`. Plain cancel also names live child runs in its reply
+  without stopping them. Add `--with-children` to stop every live run started
+  from it by `created_by_run_id` or `parent_run_id` at any depth: each run is
+  closed to new starts before its worker is stopped, and the reply lists each
+  run with its title and outcome (`stopped`, `already_ended`, or `not_stopped`).
+  It exits non-zero while any run is not stopped, repeating converges, and
+  `--dry-run` shows the tree without changing it. Cancelling costs nothing but
+  the worker's remaining time.
 - `run reattach` only restarts a supervisor. `run salvage` changes the source
   branch, which is the sanctioned way to land work; `--dry-run` shows what it
   would do first. Never finish a run with raw git in its place.

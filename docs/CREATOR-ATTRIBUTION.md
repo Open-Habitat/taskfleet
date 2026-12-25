@@ -44,7 +44,10 @@ attributed to the precise `created_by_run_id`, not its ancestor's browser sessio
 
 Neither association grants authority, proves identity, transfers ownership, or
 joins the fan-out DAG. `parent_run_id` / `parent_node_id` alone retain their
-existing child-supervision meaning. A same-user process can explicitly supply a
+existing child-supervision meaning. Both relations are the tree links used by
+`run cancel --with-children`, and a terminal (including cancelled) creator or
+parent is closed to new runs: creation from its worktree or with it as parent is
+refused with `run_closed`. A same-user process can explicitly supply a
 misleading session claim; the only supported use is grouping display rows. There
 is no host registry, browser control endpoint, or session-based access check.
 
