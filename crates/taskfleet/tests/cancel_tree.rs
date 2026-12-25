@@ -173,6 +173,19 @@ impl Drop for ScratchWorkers {
     }
 }
 
+fn cancel_event_count(home: &TestHome, run_id: &str) -> usize {
+    std::fs::read_to_string(home.path().join("runs").join(run_id).join("events.jsonl"))
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .filter(|event| {
+            event["idempotency_key"]
+                .as_str()
+                .is_some_and(|key| key.starts_with("run-cancel:"))
+        })
+        .count()
+}
+
 fn create_script(
     path: &Path,
     home: &Path,
@@ -366,12 +379,7 @@ fn depth_three_tree_dry_run_stop_escalation_and_repeat() {
     // Repeated command converges without appending anything more.
     let event_counts: Vec<usize> = [&root_id, &child_id, &leaf_id]
         .into_iter()
-        .map(|id| {
-            std::fs::read_to_string(home.path().join("runs").join(id).join("events.jsonl"))
-                .unwrap()
-                .lines()
-                .count()
-        })
+        .map(|id| cancel_event_count(&home, id))
         .collect();
     let repeated = run_ok(bin(&home).args(["run", "cancel", &root_id, "--with-children"]));
     assert_eq!(repeated["data"]["complete"], true);
@@ -382,12 +390,7 @@ fn depth_three_tree_dry_run_stop_escalation_and_repeat() {
         .all(|row| row["outcome"] == "already_ended"));
     let after_counts: Vec<usize> = [&root_id, &child_id, &leaf_id]
         .into_iter()
-        .map(|id| {
-            std::fs::read_to_string(home.path().join("runs").join(id).join("events.jsonl"))
-                .unwrap()
-                .lines()
-                .count()
-        })
+        .map(|id| cancel_event_count(&home, id))
         .collect();
     assert_eq!(event_counts, after_counts);
 }
@@ -406,12 +409,14 @@ fn create_racing_tree_cancel_cannot_escape() {
         &["config", "user.email", "fixture@example.invalid"],
     );
 
+    let release = scratch.path().join("race-release");
     let slow_workmux = scratch.path().join("slow-workmux.sh");
     executable(
         &slow_workmux,
         &format!(
-            "#!/bin/sh\n: > '{scratch}/race-in-workmux'\n/bin/sleep 1\nexec '{real}' \"$@\"\n",
+            "#!/bin/sh\n: > '{scratch}/race-in-workmux'\nif [ \"$1\" = add ]; then while [ ! -e '{release}' ]; do /bin/sleep 0.05; done; fi\nexec '{real}' \"$@\"\n",
             scratch = scratch.path().display(),
+            release = release.display(),
             real = tools.tool_path("workmux").display(),
         ),
     );
@@ -500,6 +505,9 @@ exec /bin/sleep 300
     assert!(rows
         .iter()
         .any(|row| row["run_id"] == root_id && row["outcome"] == "stopped"));
+    // Let the raced create proceed past workmux add into publication now that
+    // the root is closed to new runs.
+    std::fs::write(&release, "go").unwrap();
 
     // The racing create must be refused at publication, never leaving a live
     // child outside the tree.

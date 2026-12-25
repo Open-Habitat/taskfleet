@@ -35,7 +35,7 @@ use crate::output::{self, OutputFormat, OutputSpec};
 use crate::run::worker::{classify_worker, WorkerState};
 use crate::run::{
     from_core, kind_kebab, lifecycle_for, lifecycle_kebab, parse_node_id, parse_run_id,
-    require_nonempty, run_paths_exact, spawn, status_kebab, supervisor_spawn,
+    require_nonempty, run_paths_exact, spawn, supervisor_spawn,
 };
 
 /// Drop-releases an idempotency reservation unless disarmed.
@@ -1518,7 +1518,16 @@ pub fn run(mut args: Args<'_>) -> Result<(), CliError> {
                 &child_dir,
                 created_by_run_id.as_ref(),
                 parent_run_id_typed.as_ref(),
-            )?;
+            )
+            .map_err(|error| {
+                error.with_details(json!({
+                    "run_id": run_id,
+                    "staging_dir": staging_dir,
+                    "published_run": false,
+                    "retry_safe": false,
+                    "prepared_checkout": "preserved",
+                }))
+            })?;
             emit_child_spawned()?;
             let paths = taskfleet_core::RunPaths::from_validated(&child_dir, run_id_typed)
                 .map_err(from_core)?;
@@ -2114,11 +2123,10 @@ fn check_relation_open(id: &RunId, manifest: Option<Manifest>) -> Result<(), Cli
     let manifest = manifest.ok_or_else(|| {
         CliError::user("run_not_found", format!("run {id} not found in any store"))
     })?;
-    if manifest.status.is_terminal() {
-        let status = status_kebab(manifest.status);
+    if manifest.status == taskfleet_core::Status::Cancelled {
         return Err(CliError::user(
             "run_closed",
-            format!("run {id} is {status}; it is closed to new runs"),
+            format!("run {id} is cancelled; it is closed to new runs"),
         )
         .with_invalid_value(id.as_str())
         .with_expected(json!(["pending", "running", "blocked"])));
@@ -2126,7 +2134,7 @@ fn check_relation_open(id: &RunId, manifest: Option<Manifest>) -> Result<(), Cli
     Ok(())
 }
 
-/// Fail fast when either recorded creator relation is already terminal.
+/// Fail fast when either recorded creator relation is cancelled.
 /// Publication rechecks under the primary relation's shared lock.
 fn ensure_create_links_open(
     created_by: Option<&RunId>,

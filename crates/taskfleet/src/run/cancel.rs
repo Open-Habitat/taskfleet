@@ -14,8 +14,8 @@ use serde::Serialize;
 use serde_json::json;
 
 use taskfleet_core::{
-    cancel_node, cancel_run, read_manifest_opt, CancelOutcome, NodeCancelOutcome, NodeId, RunId,
-    RunLock, RunPaths, Status,
+    cancel_node, cancel_run, read_manifest_opt, AgentOwner, CancelOutcome, Kind, NodeCancelOutcome,
+    NodeId, RunId, RunLock, RunPaths, Status,
 };
 
 use crate::error::CliError;
@@ -46,6 +46,11 @@ struct ScannedRun {
     paths: RunPaths,
     title: String,
     status: Status,
+    kind: Kind,
+    agent_owner: AgentOwner,
+    transport_terminal: bool,
+    conversation: bool,
+    resident: bool,
     created_by_run_id: Option<RunId>,
     parent_run_id: Option<RunId>,
 }
@@ -145,7 +150,7 @@ pub fn run(
     // A resident (ADR 0003) is cancelled outside any in-flight resume, land,
     // or idle expiry, so no worker is started after the run settles. A dry run
     // changes nothing and takes no resident operation lock.
-    let _resident_lock = if dry_run {
+    let _resident_lock = if dry_run || with_children {
         None
     } else {
         match read_manifest_opt(&paths) {
@@ -231,7 +236,7 @@ pub fn run(
     }
 
     if let Some(node_id) = node_id {
-        let outcome = match cancel_node(&paths, &node_id, note) {
+        let outcome = match try_cancel_node(&paths, &node_id, note) {
             Ok(o) => o,
             // A Done/Failed run can't be cancelled node-by-node either — mirror
             // the whole-run refusal so the CLI never claims a transition the
@@ -265,7 +270,7 @@ pub fn run(
         return emit_node(run_id, &outcome, spec, warnings);
     }
 
-    let outcome = match cancel_run(&paths, note) {
+    let outcome = match try_cancel_run(&paths, note) {
         Ok(o) => o,
         // A Done/Failed run can't be cancelled: refusing here is honest where
         // the old path appended events the reducer then dropped while still
@@ -296,8 +301,17 @@ pub fn run(
             .iter()
             .chain(&outcome.nodes_already_terminal),
     )?;
-    let live_children = live_descendants(&root, &paths.run_id)?;
-    emit(run_id, &outcome, &live_children, spec, warnings)
+    match live_descendants(&root, &paths.run_id) {
+        Ok(live_children) => emit(run_id, &outcome, &live_children, spec, warnings),
+        Err(error) => {
+            let mut output_warnings = warnings.to_vec();
+            output_warnings.push(format!(
+                "live child discovery failed; child runs may exist: {}",
+                error.message
+            ));
+            emit(run_id, &outcome, &[], spec, &output_warnings)
+        }
+    }
 }
 
 /// Cancellation is durable before signalling. Include previously cancelled
@@ -525,6 +539,11 @@ fn manifest_to_scanned(paths: &RunPaths, m: taskfleet_core::Manifest) -> Scanned
         paths: paths.clone(),
         title: m.title,
         status: m.status,
+        kind: m.kind,
+        agent_owner: m.agent_owner,
+        transport_terminal: m.transport.is_terminal(),
+        conversation: m.conversation.is_some(),
+        resident: m.resident.is_some(),
         created_by_run_id: m.created_by_run_id,
         parent_run_id: m.parent_run_id,
     }
@@ -640,6 +659,62 @@ fn live_descendants(root: &Path, root_id: &RunId) -> Result<Vec<LiveChildRef>, C
         }
     }
     Ok(live)
+}
+
+fn try_cancel_run(
+    paths: &RunPaths,
+    note: Option<&str>,
+) -> Result<CancelOutcome, taskfleet_core::Error> {
+    match cancel_run(paths, note) {
+        Err(taskfleet_core::Error::MergeInProgress { node_id }) => {
+            let recovery = NodeId::parse_str(&node_id).ok().map(|node| {
+                let git = crate::supervise::cleanup::git_bin();
+                super::merge_recovery::recover_node(paths, &node, &git)
+            });
+            match recovery {
+                Some(
+                    super::merge_recovery::Recovery::DriverAlive
+                    | super::merge_recovery::Recovery::CannotVerify,
+                ) => Err(taskfleet_core::Error::MergeInProgress { node_id }),
+                Some(_) | None => cancel_run(paths, note),
+            }
+        }
+        other => other,
+    }
+}
+
+fn try_cancel_node(
+    paths: &RunPaths,
+    node_id: &NodeId,
+    note: Option<&str>,
+) -> Result<NodeCancelOutcome, taskfleet_core::Error> {
+    match cancel_node(paths, node_id, note) {
+        Err(taskfleet_core::Error::MergeInProgress { node_id: pending }) => {
+            let git = crate::supervise::cleanup::git_bin();
+            match super::merge_recovery::recover_node(paths, node_id, &git) {
+                super::merge_recovery::Recovery::DriverAlive
+                | super::merge_recovery::Recovery::CannotVerify => {
+                    Err(taskfleet_core::Error::MergeInProgress { node_id: pending })
+                }
+                _ => cancel_node(paths, node_id, note),
+            }
+        }
+        other => other,
+    }
+}
+
+fn tree_admission_reason(info: &ScannedRun) -> Option<&'static str> {
+    if info.kind == Kind::Unknown {
+        Some("legacy_run_read_only")
+    } else if info.conversation {
+        Some("conversation_target_required")
+    } else if info.agent_owner == AgentOwner::Caller {
+        Some("with_children_unsupported: caller-owned run")
+    } else if !info.transport_terminal {
+        Some("with_children_unsupported: structured transport run")
+    } else {
+        None
+    }
 }
 
 fn stop_cancelled_nodes(paths: &RunPaths, ids: &[NodeId]) -> Result<bool, CliError> {
@@ -774,28 +849,55 @@ fn run_tree(
             entries[idx].info = fresh;
         }
         let status = entries[idx].info.status;
+        let admission = tree_admission_reason(&entries[idx].info);
         let action = if matches!(status, Status::Done | Status::Failed) {
             TreeAction::AlreadyEnded
+        } else if let Some(reason) = admission {
+            if status == Status::Cancelled {
+                TreeAction::AlreadyEnded
+            } else {
+                TreeAction::NotStopped {
+                    reason: reason.to_string(),
+                }
+            }
         } else {
-            match cancel_run(&paths, note) {
-                Ok(outcome) => {
-                    let mut nodes = outcome.nodes_cancelled.clone();
-                    nodes.extend(outcome.nodes_already_terminal.iter().cloned());
-                    let mutated =
-                        !outcome.run_was_already_cancelled || !outcome.nodes_cancelled.is_empty();
-                    TreeAction::Cancelled { nodes, mutated }
-                }
-                Err(taskfleet_core::Error::RunAlreadyTerminal { status }) => {
-                    entries[idx].info.status = status;
-                    TreeAction::AlreadyEnded
-                }
-                Err(taskfleet_core::Error::MergeInProgress { node_id }) => TreeAction::NotStopped {
-                    reason: format!("merge_in_progress: node {node_id}"),
+            let resident_lock = if entries[idx].info.resident {
+                Some(crate::run::resident::ResidentLock::acquire(
+                    &paths,
+                    std::time::Duration::from_secs(5),
+                ))
+            } else {
+                None
+            };
+            match resident_lock {
+                Some(Err(error)) => TreeAction::NotStopped {
+                    reason: format!("{}: {}", error.code, error.message),
                 },
-                Err(error) => {
-                    let error = from_core(error);
-                    TreeAction::NotStopped {
-                        reason: format!("{}: {}", error.code, error.message),
+                other => {
+                    let _guard = other.and_then(Result::ok);
+                    match try_cancel_run(&paths, note) {
+                        Ok(outcome) => {
+                            let mut nodes = outcome.nodes_cancelled.clone();
+                            nodes.extend(outcome.nodes_already_terminal.iter().cloned());
+                            let mutated = !outcome.run_was_already_cancelled
+                                || !outcome.nodes_cancelled.is_empty();
+                            TreeAction::Cancelled { nodes, mutated }
+                        }
+                        Err(taskfleet_core::Error::RunAlreadyTerminal { status }) => {
+                            entries[idx].info.status = status;
+                            TreeAction::AlreadyEnded
+                        }
+                        Err(taskfleet_core::Error::MergeInProgress { node_id }) => {
+                            TreeAction::NotStopped {
+                                reason: format!("merge_in_progress: node {node_id}"),
+                            }
+                        }
+                        Err(error) => {
+                            let error = from_core(error);
+                            TreeAction::NotStopped {
+                                reason: format!("{}: {}", error.code, error.message),
+                            }
+                        }
                     }
                 }
             }

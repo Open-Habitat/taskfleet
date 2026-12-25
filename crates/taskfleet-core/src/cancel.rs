@@ -602,6 +602,8 @@ struct CancelProbeData {
     origin: OriginProbe,
     #[serde(default)]
     op_id: Option<Value>,
+    #[serde(default)]
+    landing: Option<Value>,
 }
 
 #[derive(Default)]
@@ -830,8 +832,8 @@ struct NodeStatusAcc {
     /// Sequence of the confirmed merge report that the shared recovery
     /// predicate adopted for this node.
     confirmed_merge_seq: HashMap<NodeId, u64>,
-    /// Latest unresolved merge transaction op id per live node.
-    pending_merge: HashMap<NodeId, String>,
+    /// Latest unresolved merge transaction `(op_id, landing)` per live node.
+    pending_merge: HashMap<NodeId, (String, bool)>,
 }
 
 impl NodeStatusAcc {
@@ -906,7 +908,14 @@ impl NodeStatusAcc {
                 if let Some(nid) = &probe.node_id {
                     if self.status.get(nid).is_some_and(|s| !s.is_terminal()) {
                         if let Some(op_id) = probe.data.op_id.as_ref().and_then(Value::as_str) {
-                            self.pending_merge.insert(nid.clone(), op_id.to_string());
+                            let landing = probe
+                                .data
+                                .landing
+                                .as_ref()
+                                .and_then(Value::as_bool)
+                                .unwrap_or(false);
+                            self.pending_merge
+                                .insert(nid.clone(), (op_id.to_string(), landing));
                         }
                     }
                 }
@@ -914,8 +923,34 @@ impl NodeStatusAcc {
             "merge.aborted" => {
                 if let Some(nid) = &probe.node_id {
                     if let Some(op_id) = probe.data.op_id.as_ref().and_then(Value::as_str) {
-                        if self.pending_merge.get(nid).is_some_and(|cur| cur == op_id) {
+                        if self
+                            .pending_merge
+                            .get(nid)
+                            .is_some_and(|(cur, _)| cur == op_id)
+                        {
                             self.pending_merge.remove(nid);
+                        }
+                    }
+                }
+            }
+            "node.resumed" => {
+                if let Some(nid) = &probe.node_id {
+                    if self.status.get(nid).is_some_and(|s| !s.is_terminal()) {
+                        self.pending_merge.remove(nid);
+                    }
+                }
+            }
+            "node.round_landed" => {
+                if let Some(nid) = &probe.node_id {
+                    if self.status.get(nid).is_some_and(|s| !s.is_terminal()) {
+                        if let Some(op_id) = probe.data.op_id.as_ref().and_then(Value::as_str) {
+                            if self
+                                .pending_merge
+                                .get(nid)
+                                .is_some_and(|(cur, landing)| cur == op_id && *landing)
+                            {
+                                self.pending_merge.remove(nid);
+                            }
                         }
                     }
                 }
