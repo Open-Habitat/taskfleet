@@ -162,11 +162,38 @@ pub fn dispatch(args: HookArgs) -> Result<(), CliError> {
         .read_to_end(&mut bytes)
         .map_err(|e| CliError::system("io_error", format!("read Claude hook: {e}")))?;
     let signal = parse(&bytes, &args.session_id)?;
+    let transcript = transcript_path(&bytes, &args.session_id);
     let socket = std::env::var("CLAUDE_CODE_MESSAGING_SOCKET").ok();
-    ingest(&args, signal, socket.as_deref())
+    ingest(&args, signal, socket.as_deref(), transcript.as_deref())
 }
 
-fn ingest(args: &HookArgs, mut signal: Signal, socket: Option<&str>) -> Result<(), CliError> {
+/// Claude Code reports its native session transcript path on hook payloads.
+/// Keep only a bounded absolute `.jsonl` path for this exact session; the
+/// supervisor reads a bounded tail of it.
+fn transcript_path(bytes: &[u8], session: &str) -> Option<String> {
+    if bytes.len() as u64 > MAX_BYTES {
+        return None;
+    }
+    let v: Value = serde_json::from_slice(bytes).ok()?;
+    if v.get("session_id").and_then(Value::as_str) != Some(session) || v.get("agent_id").is_some() {
+        return None;
+    }
+    let path = v.get("transcript_path").and_then(Value::as_str)?;
+    (path.starts_with('/')
+        && Path::new(path)
+            .extension()
+            .is_some_and(|extension| extension.eq_ignore_ascii_case("jsonl"))
+        && path.len() <= 4096
+        && !path.chars().any(char::is_control))
+    .then(|| path.to_string())
+}
+
+fn ingest(
+    args: &HookArgs,
+    mut signal: Signal,
+    socket: Option<&str>,
+    transcript: Option<&str>,
+) -> Result<(), CliError> {
     let run = taskfleet_core::RunId::parse_str(&args.run_id)
         .map_err(|e| CliError::user("invalid_run_id", e.to_string()))?;
     let node_id = NodeId::parse_str(&args.node_id)
@@ -208,6 +235,9 @@ fn ingest(args: &HookArgs, mut signal: Signal, socket: Option<&str>) -> Result<(
         if let Some(socket) = socket {
             record_inbox(&lock, &paths, &node, args, socket)?;
         }
+    }
+    if let Some(path) = transcript {
+        record_transcript(&lock, &paths, &node, args, path)?;
     }
     if matches!(&signal, Signal::SessionStart) {
         return Ok(());
@@ -281,6 +311,37 @@ fn ingest(args: &HookArgs, mut signal: Signal, socket: Option<&str>) -> Result<(
             "recommended_default": "Inspect worker", "source": SOURCE,
             "notification_type": notification, "session_id": args.session_id,
             "attempt": args.attempt}]}),
+    )
+    .map_err(from_core)?;
+    Ok(())
+}
+
+/// Record the native transcript path reported to this hook for the current
+/// attempt and assigned session. Older hooks or foreign sessions are ignored.
+fn record_transcript(
+    lock: &taskfleet_core::LockedRun<'_>,
+    paths: &RunPaths,
+    node: &taskfleet_core::Node,
+    args: &HookArgs,
+    path: &str,
+) -> Result<(), CliError> {
+    if node.claude_session_id.as_deref() != Some(args.session_id.as_str()) {
+        return Ok(());
+    }
+    if node.claude_transcript.as_ref().is_some_and(|recorded| {
+        recorded.attempt == args.attempt
+            && recorded.session_id == args.session_id
+            && recorded.path == path
+    }) {
+        return Ok(());
+    }
+    append_and_apply_unlocked(
+        lock,
+        paths,
+        "worker.claude_transcript",
+        Some(&taskfleet_core::NodeId::parse_str(&args.node_id).expect("validated node id")),
+        None,
+        json!({"attempt": args.attempt, "session_id": args.session_id, "path": path}),
     )
     .map_err(from_core)?;
     Ok(())

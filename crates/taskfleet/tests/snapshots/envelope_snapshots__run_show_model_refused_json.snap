@@ -39,6 +39,16 @@ expression: value
       "at": "[TS]"
     },
     "node_transcripts": [],
+    "context_size": {
+      "known": false,
+      "tokens": null,
+      "window": null,
+      "model": null,
+      "turns": null,
+      "observed_at": null,
+      "compacted": false,
+      "compacted_from": null
+    },
     "node_count": 0,
     "created_by_run_id": null,
     "created_by_session": null,

@@ -256,6 +256,10 @@ pub fn run(args: Args<'_>) -> Result<(), CliError> {
                 .as_ref()
                 .map_or_default(|n| crate::run::ask::views(m.run_id.as_str(), n, now));
             let worktree_path = default_node.as_ref().and_then(|n| n.worktree_path.clone());
+            let context_size = default_node.as_ref().map_or_else(
+                crate::run::context::ContextSizeView::unknown,
+                crate::run::context::ContextSizeView::from_node,
+            );
             let effective_status = crate::run::effective_status_kebab(
                 m.status,
                 default_node.as_ref().and_then(|n| n.last_report.as_ref()),
@@ -314,6 +318,7 @@ pub fn run(args: Args<'_>) -> Result<(), CliError> {
                 attention,
                 awaiting_input,
                 worktree_path,
+                context_size,
                 effective_status,
                 transcripts,
                 resident,
@@ -332,6 +337,7 @@ pub fn run(args: Args<'_>) -> Result<(), CliError> {
             attention,
             awaiting_input,
             worktree_path,
+            context_size,
             effective_status,
             transcripts,
             resident,
@@ -356,6 +362,7 @@ pub fn run(args: Args<'_>) -> Result<(), CliError> {
             .with_status(effective_status)
             .with_run_root(&paths)
             .with_node_transcripts(transcripts)
+            .with_context_size(context_size)
             .with_worktree_path(worktree_path)
             .with_supervisor(supervisor)
             .with_stalled(stalled)
@@ -573,8 +580,12 @@ fn emit(runs: Vec<RunSummary>, spec: &OutputSpec, warnings: &[String]) -> Result
                 } else {
                     r.status.clone()
                 };
+                let context_label = r.context_size.tokens.map_or_else(
+                    || "context=unknown".to_string(),
+                    |tokens| format!("context={tokens}"),
+                );
                 println!(
-                    "{}\t{}\t{}\t{}\t{}\t{}\t{}\ttelemetry=absent:{},current:{},stale:{},clock_unreliable:{},invalid:{};run_status=unchanged",
+                    "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\ttelemetry=absent:{},current:{},stale:{},clock_unreliable:{},invalid:{};run_status=unchanged",
                     r.run_id,
                     r.kind,
                     r.lifecycle,
@@ -582,6 +593,7 @@ fn emit(runs: Vec<RunSummary>, spec: &OutputSpec, warnings: &[String]) -> Result
                     r.node_count,
                     sup,
                     output::escape_one_line(&r.title),
+                    context_label,
                     r.telemetry_counts.absent,
                     r.telemetry_counts.current,
                     r.telemetry_counts.stale,

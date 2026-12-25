@@ -85,9 +85,16 @@ Absent telemetry or prompt evidence is unknown, not health. This remains a plain
 blocking command and requires no desktop or host-specific wake extension.
 
 Read `data.outcome` and `data.runs[]`: timeout is not completion, and attention,
-stall, awaiting-input, a worker's question, or a startup-blocked,
+stall, awaiting-input, a worker's question, a `context-size` threshold wake
+(exit `5`, notice in `context_size_notice`), or a startup-blocked,
 `turn_error`, or `no_progress` worker can settle a wait without a terminal
-success. `turn_error` means the worker's last model turn ended in an error
+success. A `context-size` wake does not stop or limit the worker and is neither
+completion nor failure: decide whether to let it finish, ask it to commit and
+close, or replace it from its commits and notes, then start a new wait. Weigh
+the notice rather than reacting to size alone: token prices differ by up to a
+hundredfold between models, so a large context on a cheap worker is no reason by
+itself to replace it, and what matters most is the room left in the window when
+much work remains. `turn_error` means the worker's last model turn ended in an error
 and it waits at its prompt; `turn_error_detail` carries the error message.
 Resume it with `run message <run-id> <text>`, or cancel it and respawn on
 another profile. When `turn_error_detail.kind` is `rate_limit`, a message
@@ -227,9 +234,13 @@ id.
 
 Only when a worker's context is near its window and the remaining job is clearly
 larger than the handoff is a handoff worth it — roughly ten turns for a worker
-at 500,000 tokens. If the whole remaining job is smaller, the worker finishes
-and merges normally and gets no successor; that is cheaper and leaves one
-builder for the same work. When the estimate is clear, the worker finishes the
+at 500,000 tokens. Check `run show` `data.context_size` (tokens, window, model,
+compacted state; unknown is explicit) or the `context-size_notice` fields before
+deciding. Token prices differ by up to a hundredfold between models, so a large
+context on a cheap worker is no reason by itself to replace it, and what matters
+most is the room left in the window when much work remains. If the whole
+remaining job is smaller, the worker finishes and merges normally and gets no
+successor; that is cheaper and leaves one builder for the same work. When the estimate is clear, the worker finishes the
 current piece if that takes about five turns; otherwise it commits that piece
 unfinished (leaving anything it could not commit in the worktree) and says so in
 its message. If the estimate turns out wrong, it stops at a safe point instead

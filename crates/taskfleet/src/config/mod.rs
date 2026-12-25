@@ -129,6 +129,89 @@ pub struct Config {
     /// Optional autonomous-worker tmux placement and retention policy.
     #[serde(default)]
     pub tmux: TmuxConfig,
+    /// Optional context-size notice thresholds and model window overrides.
+    #[serde(default)]
+    pub context: ContextConfig,
+}
+
+/// Context-size notice settings. Thresholds are token counts, not window
+/// shares, so a one-million-token window still gets early notices.
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ContextConfig {
+    /// Ascending token thresholds. Defaults to 300,000, 500,000 and 700,000.
+    #[serde(default = "default_context_thresholds")]
+    pub thresholds: Vec<u64>,
+    /// Known model context windows, keyed by the model id reported in the
+    /// native session (or by its bare id after `provider/`).
+    #[serde(default)]
+    pub windows: BTreeMap<String, u64>,
+}
+
+fn default_context_thresholds() -> Vec<u64> {
+    crate::run::context::DEFAULT_THRESHOLDS.to_vec()
+}
+
+impl Default for ContextConfig {
+    fn default() -> Self {
+        Self {
+            thresholds: default_context_thresholds(),
+            windows: BTreeMap::new(),
+        }
+    }
+}
+
+impl ContextConfig {
+    /// Validate and return the configured thresholds.
+    pub fn validated_thresholds(&self) -> Result<&[u64], CliError> {
+        let mut previous = 0;
+        for &threshold in &self.thresholds {
+            if threshold == 0 || threshold <= previous || threshold > 10_000_000_000 {
+                return Err(CliError::user(
+                    "invalid_config",
+                    "context.thresholds must be positive, strictly increasing token counts at most 10000000000",
+                ));
+            }
+            previous = threshold;
+        }
+        if self.thresholds.len() > 32 {
+            return Err(CliError::user(
+                "invalid_config",
+                "context.thresholds may list at most 32 thresholds",
+            ));
+        }
+        Ok(&self.thresholds)
+    }
+
+    /// Validate configured model window overrides.
+    pub fn validated_windows(&self) -> Result<&BTreeMap<String, u64>, CliError> {
+        for (model, &window) in &self.windows {
+            if model.is_empty()
+                || model.len() > 256
+                || model.chars().any(char::is_control)
+                || window == 0
+                || window > 10_000_000_000
+            {
+                return Err(CliError::user(
+                    "invalid_config",
+                    "context.windows keys must be model names and values positive token windows",
+                ));
+            }
+        }
+        Ok(&self.windows)
+    }
+
+    /// Resolve a model's window from configured overrides, accepting either
+    /// the full `provider/model` or the bare model id.
+    #[must_use]
+    pub fn window_for(&self, model: Option<&str>) -> Option<u64> {
+        let model = model?;
+        self.windows.get(model).copied().or_else(|| {
+            model
+                .rsplit_once('/')
+                .and_then(|(_, bare)| self.windows.get(bare).copied())
+        })
+    }
 }
 
 /// How Taskfleet starts a worker's first attempt in tmux.
@@ -396,6 +479,8 @@ impl Config {
             validate_tmux_session_name(session)?;
         }
         config.tmux.retention_policy()?;
+        config.context.validated_thresholds()?;
+        config.context.validated_windows()?;
         Ok(config)
     }
 }
@@ -707,6 +792,46 @@ completed_window_max = 20
         ] {
             std::fs::write(&path, invalid).unwrap();
             assert!(Config::load_from(&path).is_err(), "accepted {invalid}");
+        }
+    }
+
+    #[test]
+    fn context_thresholds_and_windows_validate_and_resolve() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(
+            &path,
+            r#"
+[context]
+thresholds = [1000, 2000]
+[context.windows]
+"provider/model-a" = 10000
+"model-b" = 20000
+"#,
+        )
+        .unwrap();
+        let config = Config::load_from(&path).unwrap();
+        assert_eq!(config.context.validated_thresholds().unwrap(), [1000, 2000]);
+        assert_eq!(
+            config.context.window_for(Some("provider/model-a")),
+            Some(10000)
+        );
+        assert_eq!(
+            config.context.window_for(Some("provider/model-b")),
+            Some(20000)
+        );
+        assert_eq!(config.context.window_for(Some("missing")), None);
+        for body in [
+            "[context]\nthresholds = [0]\n",
+            "[context]\nthresholds = [2000, 1000]\n",
+            "[context]\nthresholds = [1000, 1000]\n",
+            "[context]\nthresholds = [-1]\n",
+            "[context]\nunknown = 1\n",
+            "[context.windows]\nmodel = 0\n",
+        ] {
+            std::fs::write(&path, body).unwrap();
+            let error = Config::load_from(&path).unwrap_err();
+            assert_eq!(error.code, "invalid_config", "accepted {body}");
         }
     }
 

@@ -86,8 +86,16 @@ Absent telemetry or prompt evidence is unknown, not health. This remains a plain
 blocking command and requires no desktop or host-specific wake extension.
 
 Read `data.outcome` and `data.runs[]`: timeout is not completion, and attention,
-stall, awaiting-input, or a worker's question can settle a wait without a
-terminal success. Resolve that condition; a question (`asked: true`) is answered
+stall, awaiting-input, a worker's question, or `context-size` (exit `5`, a live
+worker passed a context-size threshold; `context_size_notice` names the size,
+window, model, growth, turns and last commit) can settle a wait without a
+terminal success. A `context-size` wake does not stop or limit the worker and is
+neither completion nor failure: decide whether to let it finish, ask it to
+commit and close, or replace it from its commits and notes, then start a new
+wait. Weigh the notice rather than reacting to size alone: token prices differ
+by up to a hundredfold between models, so a large context on a cheap worker is
+no reason by itself to replace it, and what matters most is the room left in the
+window when much work remains. Resolve that condition; a question (`asked: true`) is answered
 with `taskfleet run answer <run-id> --ask <open_ask.ask_id> --choice <option>`
 (or `--text`). If the option asks for a value, add `--text <value>` to the
 same `--choice` command. Start the next wait only after `run answer` has

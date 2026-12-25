@@ -61,8 +61,16 @@ Absent telemetry or prompt evidence is unknown, not health. This remains a plain
 blocking command and requires no desktop or host-specific wake extension.
 
 Read `data.outcome` and `data.runs[]`: timeout is not completion, and attention,
-stall, awaiting-input, or a worker's question can settle a wait without a
-terminal success. Resolve that condition; a question (`asked: true`) is answered
+stall, awaiting-input, a worker's question, or `context-size` (exit `5`, a live
+worker passed a context-size threshold; `context_size_notice` names the size,
+window, model, growth, turns and last commit) can settle a wait without a
+terminal success. A `context-size` wake does not stop or limit the worker and is
+neither completion nor failure: decide whether to let it finish, ask it to
+commit and close, or replace it from its commits and notes, then start a new
+wait. Weigh the notice rather than reacting to size alone: token prices differ
+by up to a hundredfold between models, so a large context on a cheap worker is
+no reason by itself to replace it, and what matters most is the room left in the
+window when much work remains. Resolve that condition; a question (`asked: true`) is answered
 with `taskfleet run answer <run-id> --ask <open_ask.ask_id> --choice <option>`
 (or `--text`). If the option asks for a value, add `--text <value>` to the
 same `--choice` command. Start the next wait only after `run answer` has
@@ -136,7 +144,17 @@ identically from both verbs.
   "no_progress": false,
   "turn_error": false,
   "telemetry_available": true,
-  "telemetry_counts": { ... }
+  "telemetry_counts": { ... },
+  "context_size": {
+    "known": true,
+    "tokens": 345000,
+    "window": 1000000,
+    "model": "provider/model",
+    "turns": 12,
+    "observed_at": "2026-12-24T12:00:00Z",
+    "compacted": false,
+    "compacted_from": null
+  }
 }
 ```
 
@@ -153,6 +171,13 @@ never terminalizes it on its own and waits for an explicit `run merge` or
 `run cancel`, so it can sit non-terminal indefinitely by design). An agent
 once polled `lifecycle` for `completed` and hung forever. Read `lifecycle` to
 know how a run is driven and `status` to know whether it is finished.
+
+**`context_size`** is the default worker's last observed model context for Pi,
+Claude and Codex workers: `tokens` is the last model call's input plus cache
+read, cache write and output, not a sum over calls. Unknown is explicit
+(`known: false`, `tokens: null`), never zero. After a compaction the size drops
+and `compacted: true` names the earlier `compacted_from` size. The worker is
+never stopped, compacted or told about this.
 
 **`supervisor.state`** is the liveness of the per-run supervisor process.
 `alive` is running. `dead` means a pid was recorded and is no longer that
@@ -302,6 +327,9 @@ The computed fields are the ones decisions turn on:
   agent's edits. An empty array means nothing is retained. A non-empty row is
   not a success signal and is not disposable just because the run was
   cancelled.
+- `context_size` — the default worker's last observed context size, window when
+  known, model, turns, observation time and compaction state; unknown is
+  `known: false` with null token count, never zero.
 - `evidence` — archived Pi transcript and pane artifacts for a single-node
   run's worker, with an explicit `pending | failed | complete` status.
 
@@ -317,19 +345,37 @@ taskfleet node show "$run_id" n-0001 --output json |
 ## What `run wait` returns
 
 Waiting can cover several ids, so its shape differs from `run show`:
-`data.outcome` is `condition-met`, `timed-out`, or `check-in`, and per-run results are in
-`data.runs[]` (`run_id`, `status`, `merged`, `report_only`, `landed`,
-`landed_method`, `stalled`, `attention_required`, `awaiting_input`,
-`startup_blocked`, `turn_error`, `no_progress`, `preserved_work`, plus
-`summary`, `error`, `attention`, `awaiting_input_detail`,
-`startup_blocked_detail`, `turn_error_detail`, `no_progress_detail`, `asked`, `open_ask`, `last_ask`, and
-`recoverable_work` when present). There
-is no `data.status`; read the runs array. Read `outcome` first: `timed-out` is
-not completion, and the field is authoritative even when a pipeline swallowed
-the exit code. Exit codes are `0` condition met, `1` usage or unknown run,
-`2` timeout, `4` explicit check-in (still unmet), and `3` under `--fail-on-error` when a settled run did not finish
-`done`, or finished `done` without a recorded `run merge` (`report_only`)
-while still holding `preserved_work`.
+`data.outcome` is `condition-met`, `timed-out`, `check-in`, or `context-size`,
+and per-run results are in `data.runs[]` (`run_id`, `status`, `merged`,
+`report_only`, `landed`, `landed_method`, `stalled`, `attention_required`,
+`awaiting_input`, `startup_blocked`, `turn_error`, `no_progress`,
+`context_size_notice`, `preserved_work`, plus `summary`, `error`, `attention`,
+`awaiting_input_detail`, `startup_blocked_detail`, `turn_error_detail`,
+`no_progress_detail`, `asked`, `open_ask`, `last_ask`, and `recoverable_work`
+when present). There is no `data.status`; read the runs array. Read `outcome`
+first: `timed-out` is not completion, and the field is authoritative even when a
+pipeline swallowed the exit code. Exit codes are `0` condition met, `1` usage or
+unknown run, `2` timeout, `4` explicit check-in (still unmet), `5` context-size
+notice (not completion and not an error), and `3` under `--fail-on-error` when
+a settled run did not finish `done`, or finished `done` without a recorded
+`run merge` (`report_only`) while still holding `preserved_work`.
+
+A `context-size` outcome (exit `5`) means a live worker first passed an
+unreported token threshold (defaults 300,000, 500,000 and 700,000; configurable
+under `[context]`). Each threshold is reported once per worker across new waits,
+other waiters and supervisor restarts; a notice nobody waited for is delivered
+to the next wait. `context_size_notice` carries `threshold`, `tokens`, `window`
+when known, `model`, `growth_tokens`, `growth_secs`,
+`growth_tokens_per_minute`, `turns`, `observed_at`, `last_commit_at`,
+`compacted_from` and a `hint`. The worker keeps running untouched. Weigh the
+notice rather than reacting to size alone: token prices differ by up to a
+hundredfold between models, so a large context on a cheap worker is no reason by
+itself to replace it, and what matters most is the room left in the window when
+much work remains. Let a nearly finished worker finish; ask a Pi or Claude
+worker to commit and close with `run message` and the handoff contract; or
+replace it with a successor from its commits and notes (`run create
+--continue-from`). Then start a new wait. `--terminal` ignores context-size
+notices like other non-terminal attention.
 
 For bounded overnight visibility, add `--check-in 30m`. This returns once after
 that interval with `outcome: check-in`, exit `4`, if the requested condition is

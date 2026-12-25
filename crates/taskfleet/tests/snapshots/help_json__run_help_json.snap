@@ -326,7 +326,7 @@ expression: value
       },
       {
         "command": "taskfleet run wait",
-        "about": "Wait for runs to settle (terminal, stalled, or needing attention). Use `--terminal` to wait strictly for `done | failed | cancelled`. Emits a structured summary so callers stop hand-rolling poll loops. Read-only: never mutates run state. Exit codes: `0` condition met, `1` usage/unknown run, `2` timeout, `3` (`--fail-on-error`) a settled run failed, `4` check-in",
+        "about": "Wait for runs to settle (terminal, stalled, or needing attention). Use `--terminal` to wait strictly for `done | failed | cancelled`. Emits a structured summary so callers stop hand-rolling poll loops. Read-only except recording a delivered context notice. Exit codes: `0` condition met, `1` usage/unknown run, `2` timeout, `3` (`--fail-on-error`) a settled run failed, `4` check-in, `5` context-size threshold notice (not completion)",
         "aliases": [],
         "hidden": false,
         "deprecated": false,

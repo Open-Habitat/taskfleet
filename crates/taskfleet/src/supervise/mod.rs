@@ -828,6 +828,17 @@ pub fn dispatch(
     // Quarantine a poisoned `events.jsonl` by default; the operator can opt
     // out (then a corrupt line is only skipped in memory, P2 behavior).
     let quarantine = !args.no_quarantine_corrupt_lines;
+    // Context-size observation rides the existing supervisor tick. Config is
+    // optional; an unreadable config is already reported by commands that use
+    // it, and supervision must not fail because of an advisory setting.
+    let context_windows = match crate::config::Config::load() {
+        Ok(config) => config.context,
+        Err(error) => {
+            warn!(target: "taskfleet::supervise", error = %error.message, "context window config unavailable; continuing without overrides");
+            crate::config::ContextConfig::default()
+        }
+    };
+    let mut context_cache = crate::run::context::ContextCache::default();
 
     let mut iter: u32 = 0;
     let exit_reason: &'static str = loop {
@@ -1141,6 +1152,19 @@ pub fn dispatch(
         // time-bounded). The armed set is persisted in `state`; retries are
         // in-memory.
         capture::capture_tick(&paths, &mut state.captured_armed, &mut capture_attempts);
+
+        // Worker context size rides the same tick: only a changed native
+        // session is read (bounded tail), and the observation is recorded
+        // before any terminal rollup can tear the session down.
+        if let Err(error) =
+            crate::run::context::supervisor_tick(&paths, &mut context_cache, &context_windows)
+        {
+            warn!(
+                target: "taskfleet::supervise",
+                error = %error.message,
+                "context size observation failed"
+            );
+        }
 
         // Merge-transaction recovery (design.md §2.1b / A2, issue
         // `merge-transaction-recovery`). Resolve any crashed `run merge`
@@ -4007,6 +4031,8 @@ mod tests {
             last_ask: None,
             claude_session_id: None,
             claude_inbox: None,
+            claude_transcript: None,
+            context: None,
             pi_trust: None,
             resident: None,
         }

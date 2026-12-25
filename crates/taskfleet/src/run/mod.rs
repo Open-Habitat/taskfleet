@@ -13,6 +13,7 @@ pub mod awaiting_input;
 mod caller_create;
 pub(crate) mod caller_discard;
 pub mod cancel;
+pub mod context;
 pub(crate) mod control_files;
 mod controls;
 pub mod create;
@@ -783,9 +784,10 @@ pub enum RunAction {
     /// Wait for runs to settle (terminal, stalled, or needing attention).
     /// Use `--terminal` to wait strictly for `done | failed | cancelled`.
     /// Emits a structured summary so callers stop hand-rolling poll loops.
-    /// Read-only: never
-    /// mutates run state. Exit codes: `0` condition met, `1` usage/unknown
-    /// run, `2` timeout, `3` (`--fail-on-error`) a settled run failed, `4` check-in.
+    /// Read-only except recording a delivered context notice. Exit codes:
+    /// `0` condition met, `1` usage/unknown run, `2` timeout, `3`
+    /// (`--fail-on-error`) a settled run failed, `4` check-in, `5` context-size
+    /// threshold notice (not completion).
     Wait {
         /// One or more run ids (or resident names) to wait on. A resident
         /// settles as soon as it reports its round (`round_reported: true`).

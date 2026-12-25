@@ -332,6 +332,9 @@ pub struct RunSummary {
     pub model_refusal_history: Vec<taskfleet_core::schema::ModelRefusal>,
     /// Read-only transcript discovery for every recorded node, sorted by node id.
     pub node_transcripts: Vec<crate::run::transcripts::NodeTranscript>,
+    /// Last observed model context size for the default worker. Unknown is
+    /// explicit (`known: false`, `tokens: null`), never zero.
+    pub context_size: crate::run::context::ContextSizeView,
     pub node_count: u32,
     pub created_by_run_id: Option<String>,
     pub created_by_session: Option<taskfleet_core::schema::CreatorSession>,
@@ -480,6 +483,12 @@ impl RunSummary {
         views: Vec<crate::run::transcripts::NodeTranscript>,
     ) -> Self {
         self.node_transcripts = views;
+        self
+    }
+
+    #[must_use]
+    pub fn with_context_size(mut self, view: crate::run::context::ContextSizeView) -> Self {
+        self.context_size = view;
         self
     }
 
@@ -656,6 +665,7 @@ impl From<&Manifest> for RunSummary {
             model_refusal: m.model_launch.refusal.clone(),
             model_refusal_history: m.model_launch.refusal_history.clone(),
             node_transcripts: Vec::new(),
+            context_size: crate::run::context::ContextSizeView::unknown(),
             run_root: None,
             node_count: m.node_count,
             created_by_run_id: m.created_by_run_id.as_ref().map(ToString::to_string),
@@ -800,6 +810,16 @@ mod tests {
                 "harness": null,
                 "node_count": 0,
                 "node_transcripts": [],
+                "context_size": {
+                    "known": false,
+                    "tokens": null,
+                    "window": null,
+                    "model": null,
+                    "turns": null,
+                    "observed_at": null,
+                    "compacted": false,
+                    "compacted_from": null
+                },
                 "created_by_run_id": null,
                 "created_by_session": null,
                 "supervisor": { "pid": null, "state": "unknown", "alive": false },

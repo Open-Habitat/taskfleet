@@ -649,6 +649,8 @@ mod tests {
             last_ask: None,
             claude_session_id: None,
             claude_inbox: None,
+            claude_transcript: None,
+            context: None,
             pi_trust: None,
             resident: None,
         }

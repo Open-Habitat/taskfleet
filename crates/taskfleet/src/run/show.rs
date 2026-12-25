@@ -401,10 +401,18 @@ pub fn run(run_id: &str, spec: &OutputSpec, warnings: &[String]) -> Result<(), C
     // `data.supervisor` / `data.status` / `data.kind` read identically across
     // both verbs (issue `run-show-json-null-fields`). `manifest` keeps the full
     // nested detail alongside it.
+    let context_size = nodes
+        .iter()
+        .find(|node| node.node_id.as_str() == DEFAULT_NODE_ID)
+        .map_or_else(
+            crate::run::context::ContextSizeView::unknown,
+            crate::run::context::ContextSizeView::from_node,
+        );
     let mut summary = crate::run::dto::RunSummary::from(&manifest)
         .with_status(effective_status)
         .with_run_root(&paths)
         .with_node_transcripts(transcripts)
+        .with_context_size(context_size)
         .with_worktree_path(landing.worktree_path.clone())
         .with_supervisor(supervisor)
         .with_stalled(stalled)
@@ -512,6 +520,30 @@ pub fn run(run_id: &str, spec: &OutputSpec, warnings: &[String]) -> Result<(), C
                 output::escape_one_line(payload.manifest.title)
             );
             println!("status:        {}", payload.manifest.status);
+            if let (true, Some(tokens)) = (
+                payload.summary.context_size.known,
+                payload.summary.context_size.tokens,
+            ) {
+                let window = payload
+                    .summary
+                    .context_size
+                    .window
+                    .map_or_else(String::new, |window| format!(" / {window}"));
+                let model = payload
+                    .summary
+                    .context_size
+                    .model
+                    .as_deref()
+                    .map_or_else(String::new, |model| format!(", {model}"));
+                let compacted = payload
+                    .summary
+                    .context_size
+                    .compacted_from
+                    .map_or_else(String::new, |from| format!(", compacted from {from}"));
+                println!("context-size:  {tokens}{window}{model}{compacted}");
+            } else {
+                println!("context-size:  unknown");
+            }
             if let Some(predecessor) = payload.manifest.predecessor_run_id {
                 println!("predecessor:   {predecessor}");
             }

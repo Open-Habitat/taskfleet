@@ -11,9 +11,10 @@
 //!
 //! This is the issue's "smallest viable first cut": an internal poll of
 //! each run's `manifest.status` projection with bounded exponential
-//! backoff. It is a strictly **read-only** caller of the existing
-//! `manifest.status` projection — it never appends events, never spawns or
-//! signals a supervisor, and never mutates run state. The supervisor knows
+//! backoff. It reads the existing projections, never spawns or signals a
+//! supervisor, and mutates no lifecycle state; its only write is the durable
+//! `node.context_notice` claim when it delivers a context-size notice, so two
+//! waiters cannot both report the same threshold. The supervisor knows
 //! precisely when a run goes terminal; a future revision could subscribe to
 //! the event stream for zero-lag wakeups, but the poll already removes the
 //! whole bug class.
@@ -102,6 +103,10 @@
 //! - `1` — usage / unknown run id / internal error (a `CliError`).
 //! - `2` — `--timeout` reached before the wait condition was met.
 //! - `4` — explicit `--check-in` interval reached; condition still unmet.
+//! - `5` — a live worker passed an unreported context-size threshold; the
+//!   normal data envelope carries `data.outcome: "context-size"` and the
+//!   notice in the run outcome. Not completion, not an error, and not graded
+//!   by `--fail-on-error`.
 //! - `3` — `--fail-on-error` and the wait condition was met but ≥1 settled
 //!   run was `failed`/`cancelled`/stalled/attention-required. A stalled or
 //!   attention-required run is still `pending`/`running`, so exit `3` can
@@ -126,6 +131,7 @@ use taskfleet_core::{
 
 use crate::error::CliError;
 use crate::output::{self, OutputFormat, OutputSpec};
+use crate::run::context::{self, ContextNotice};
 use crate::run::dto::SupervisorView;
 use crate::run::stalled::{stall_kind, StallKind};
 use crate::run::{from_core, run_paths_from_cli_arg};
@@ -344,6 +350,10 @@ struct RunOutcome {
     /// grades as a failure under `--fail-on-error`.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     asked: bool,
+    /// Context-size threshold notice delivered by this wait. Absent unless
+    /// this wait returned `context-size` for this run.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    context_size_notice: Option<ContextNotice>,
     /// The default node's open question, whether or not it woke the wait.
     #[serde(skip_serializing_if = "Option::is_none")]
     open_ask: Option<crate::run::ask::OpenAskView>,
@@ -480,6 +490,8 @@ enum Stop {
     TimedOut,
     /// Explicit interval return: the requested condition is still unmet.
     CheckIn,
+    /// A live worker first passed a context-size threshold.
+    ContextSize,
 }
 
 impl Stop {
@@ -488,6 +500,7 @@ impl Stop {
             Self::ConditionMet => "condition-met",
             Self::TimedOut => "timed-out",
             Self::CheckIn => "check-in",
+            Self::ContextSize => "context-size",
         }
     }
 }
@@ -522,6 +535,10 @@ pub fn run(args: Args<'_>) -> Result<(), CliError> {
         runs.push((run_id.clone(), paths));
     }
 
+    let config = crate::config::Config::load()?;
+    let context_thresholds = config.context.validated_thresholds()?.to_vec();
+    let context_windows = config.context.windows.clone();
+
     let start = Instant::now();
     // `latched_stall[i]` is run `i`'s stall verdict AT THE POLL THAT ENDED THE
     // WAIT — the decision `wait_loop` actually acted on. `read_outcome` reuses it
@@ -540,6 +557,8 @@ pub fn run(args: Args<'_>) -> Result<(), CliError> {
         args.poll_interval,
         args.progress,
         args.mode == WaitMode::TerminalOnly,
+        &context_thresholds,
+        &context_windows,
     )?;
     let waited_ms = start.elapsed().as_millis() as u64;
 
@@ -562,6 +581,8 @@ pub fn run(args: Args<'_>) -> Result<(), CliError> {
             if let Some(hint) = latched.turn_error.as_mut() {
                 hint.woke = false;
             }
+            latched.context = None;
+            latched.context_notice = None;
         }
         let mut outcome = read_outcome(&root, run_id, paths, latched)?;
         if args.check_in.is_some() {
@@ -582,6 +603,7 @@ pub fn run(args: Args<'_>) -> Result<(), CliError> {
     let exit_code: u8 = match stop {
         Stop::TimedOut => 2,
         Stop::CheckIn => 4,
+        Stop::ContextSize => 5,
         Stop::ConditionMet
             if args.fail_on_error
                 && any_settled_error(&outcomes, args.mode == WaitMode::TerminalOnly) =>
@@ -633,6 +655,7 @@ type ProgressKey = (
     Option<(Option<uuid::Uuid>, bool, bool)>,
 );
 
+#[allow(clippy::too_many_arguments)] // the poll options are existing independent CLI flags
 fn wait_loop(
     runs: &[(String, RunPaths)],
     condition: Condition,
@@ -641,6 +664,8 @@ fn wait_loop(
     poll_interval: Option<Duration>,
     progress: bool,
     terminal_only: bool,
+    context_thresholds: &[u64],
+    context_windows: &std::collections::BTreeMap<String, u64>,
 ) -> Result<(Stop, Vec<LatchedSettle>), CliError> {
     let start = Instant::now();
     // Wall-clock anchor for the startup-blocked wake: a wait wakes on that hint
@@ -663,7 +688,14 @@ fn wait_loop(
         // deterministic and test-injectable through `stall_kind`.
         let now = jiff::Timestamp::now();
         for (i, (run_id, paths)) in runs.iter().enumerate() {
-            let settle = current_settle(paths, now, wait_started_at)?.ok_or_else(|| {
+            let settle = current_settle(
+                paths,
+                now,
+                wait_started_at,
+                context_thresholds,
+                context_windows,
+            )?
+            .ok_or_else(|| {
                 // A run dir validated at entry but its manifest vanished
                 // mid-poll: report it rather than spin forever.
                 CliError::system(
@@ -689,6 +721,10 @@ fn wait_loop(
                     .as_ref()
                     .and_then(super::controls::ControlView::wake_error),
                 controls: settle.controls.clone(),
+                context: settle.context.clone(),
+                context_notice: None,
+                context_only: false,
+                other_settled: false,
             };
             // A run is settled when it reaches a terminal status, OR when it is
             // stalled (a supervisor that died — before creating any node, or
@@ -698,7 +734,7 @@ fn wait_loop(
             // `is_terminal()` alone would block the whole timeout in every one of
             // those cases (issues `run-wait-stillborn-run-not-detected`,
             // `run-wait-still`, `attention-required-run-surface`).
-            if settle.status.is_terminal()
+            let other_settled = settle.status.is_terminal()
                 || (!terminal_only
                     && (settle.stall.is_some()
                         || settle.attention
@@ -716,10 +752,13 @@ fn wait_loop(
                         || settle
                             .caller
                             .as_ref()
-                            .is_some_and(|c| c.state.needs_attention())))
-            {
+                            .is_some_and(|c| c.state.needs_attention())));
+            let context_settled = !terminal_only && settle.context.is_some();
+            if other_settled || context_settled {
                 settled += 1;
             }
+            settle_now[i].context_only = context_settled && !other_settled;
+            settle_now[i].other_settled = other_settled;
             let key = (
                 settle.status,
                 settle.stall,
@@ -748,10 +787,42 @@ fn wait_loop(
             prev[i] = Some(key);
         }
 
-        let met = match condition {
+        let mut met = match condition {
             Condition::All => settled == runs.len(),
             Condition::Any => settled >= 1,
         };
+        let context_wins = met
+            && match condition {
+                Condition::Any => {
+                    !settle_now.iter().any(|latched| latched.other_settled)
+                        && settle_now.iter().any(|latched| latched.context_only)
+                }
+                Condition::All => settle_now.iter().any(|latched| latched.context_only),
+            };
+        if context_wins {
+            let mut claimed_any = false;
+            for (i, (_, paths)) in runs.iter().enumerate() {
+                if !settle_now[i].context_only {
+                    continue;
+                }
+                let Some(pending) = settle_now[i].context.clone() else {
+                    continue;
+                };
+                if let Some(notice) = claim_context_notice(paths, &pending, context_windows)? {
+                    settle_now[i].context_notice = Some(notice);
+                    claimed_any = true;
+                } else {
+                    settle_now[i].context_only = false;
+                    settle_now[i].context = None;
+                }
+            }
+            if claimed_any {
+                return Ok((Stop::ContextSize, settle_now));
+            }
+            // Another waiter claimed the threshold between this poll and our
+            // exclusive claim. Re-poll rather than reporting an empty notice.
+            met = false;
+        }
         if met {
             return Ok((Stop::ConditionMet, settle_now));
         }
@@ -855,6 +926,14 @@ struct Settle {
     /// [`crate::run::turn_error`]); below startup-blocked.
     turn_error: Option<TurnError>,
     controls: Option<super::controls::ControlView>,
+    context: Option<PendingContext>,
+}
+
+/// A live worker's unreported context threshold observed in one poll.
+#[derive(Clone)]
+struct PendingContext {
+    threshold: u64,
+    window: Option<u64>,
 }
 
 /// A visible turn-error hint and whether it wakes this wait now
@@ -878,6 +957,7 @@ struct NoProgress {
 /// that ended the wait through to [`read_outcome`], so the reported outcome
 /// reflects the decision [`wait_loop`] acted on rather than a fresh probe a
 /// concurrent `run reattach` / `run merge` could have flipped.
+#[allow(clippy::struct_excessive_bools)] // independent latched settle facts
 #[derive(Clone, Default)]
 struct LatchedSettle {
     stall: Option<StallKind>,
@@ -894,6 +974,10 @@ struct LatchedSettle {
     turn_error: Option<TurnError>,
     controls: Option<super::controls::ControlView>,
     control_error: Option<&'static str>,
+    context: Option<PendingContext>,
+    context_notice: Option<ContextNotice>,
+    context_only: bool,
+    other_settled: bool,
 }
 
 /// Read a run's [`Settle`] snapshot under the shared lock. `None` when the run
@@ -910,6 +994,8 @@ fn current_settle(
     paths: &RunPaths,
     now: jiff::Timestamp,
     wait_started_at: jiff::Timestamp,
+    context_thresholds: &[u64],
+    context_windows: &std::collections::BTreeMap<String, u64>,
 ) -> Result<Option<Settle>, CliError> {
     RunLock::with_shared_lock(&paths.lock(), || {
         let Some(m) = read_manifest_opt(paths)? else {
@@ -1039,9 +1125,29 @@ fn current_settle(
             m.status,
             node.as_ref().and_then(|n| n.last_report.as_ref()),
         );
+        let context = node
+            .as_ref()
+            .filter(|n| {
+                !m.status.is_terminal()
+                    && matches!(n.status, Status::Pending | Status::Running)
+                    && n.worker_exit.is_none()
+            })
+            .and_then(|n| {
+                let stored = n
+                    .context
+                    .as_deref()
+                    .filter(|context| context.attempt == n.retry_attempts)?;
+                let window = context::context_window(stored, |model| {
+                    context::window_from_map(context_windows, model)
+                });
+                let threshold =
+                    context::next_pending_threshold(stored, context_thresholds, window)?;
+                Some(PendingContext { threshold, window })
+            });
         Ok(Some(Settle {
             status: m.status,
             effective_status,
+            context,
             controls,
             stall,
             attention,
@@ -1058,6 +1164,69 @@ fn current_settle(
         }))
     })
     .map_err(from_core)
+}
+
+/// Durably claim one pending context threshold under the exclusive run lock.
+/// Rechecks the current node so a concurrent waiter or a compaction that
+/// already occurred cannot duplicate a notice. Returns the built notice only
+/// when this call recorded it.
+fn claim_context_notice(
+    paths: &RunPaths,
+    pending: &PendingContext,
+    windows: &std::collections::BTreeMap<String, u64>,
+) -> Result<Option<ContextNotice>, CliError> {
+    let guard = RunLock::acquire(&paths.lock()).map_err(from_core)?;
+    let lock = guard.witness();
+    taskfleet_core::replay_unapplied_unlocked(&lock, paths).map_err(from_core)?;
+    let manifest = read_manifest_opt(paths).map_err(from_core)?;
+    let node_id = context::default_node_id();
+    let node = read_node_opt(paths, &node_id).map_err(from_core)?;
+    let (Some(manifest), Some(node)) = (manifest, node) else {
+        return Ok(None);
+    };
+    if manifest.status.is_terminal() || node.status.is_terminal() || node.worker_exit.is_some() {
+        return Ok(None);
+    }
+    let Some(stored) = node
+        .context
+        .as_deref()
+        .filter(|context| context.attempt == node.retry_attempts)
+    else {
+        return Ok(None);
+    };
+    let window = context::context_window(stored, |model| context::window_from_map(windows, model));
+    let still_pending =
+        context::next_pending_threshold(stored, &[pending.threshold], window.or(pending.window))
+            .is_some();
+    if !still_pending || stored.notified_thresholds.contains(&pending.threshold) {
+        return Ok(None);
+    }
+    let key = format!(
+        "context-notice:{}:{}:{}:{}",
+        paths.run_id.as_str(),
+        node.node_id.as_str(),
+        node.retry_attempts,
+        pending.threshold
+    );
+    taskfleet_core::append_and_apply_unlocked(
+        &lock,
+        paths,
+        "node.context_notice",
+        Some(&node_id),
+        Some(&key),
+        serde_json::json!({
+            "attempt": node.retry_attempts,
+            "threshold": pending.threshold,
+        }),
+    )
+    .map_err(from_core)?;
+    let notice = context::notice(
+        stored,
+        pending.threshold,
+        window,
+        context::last_commit_at(node.worktree_path.as_deref()),
+    );
+    Ok(Some(notice))
 }
 
 /// Assemble one run's terminal outcome: its `manifest.status` plus the
@@ -1394,6 +1563,11 @@ fn read_outcome(
             && latched.round_interrupted,
         resident: git_inputs.resident,
         controls,
+        context_size_notice: if status.is_terminal() {
+            None
+        } else {
+            latched.context_notice.clone()
+        },
         settled_control_error: control_error.is_some(),
         asked: !status.is_terminal() && latched.ask.is_some(),
         open_ask: if status.is_terminal() {
@@ -1842,6 +2016,7 @@ mod tests {
             turn_error_detail: None,
             settled_turn_error: false,
             attention: None,
+            context_size_notice: None,
             summary: None,
             error: None,
             recoverable_work: None,

@@ -72,6 +72,9 @@ const ALLOWED_KINDS: &[&str] = &[
     "node.report",
     "node.awaiting_input",
     "node.input_resolved",
+    "worker.context",
+    "worker.claude_transcript",
+    "node.context_notice",
     "child.spawned",
     "supervisor.attached",
     "supervisor.cursor_advanced",
@@ -112,6 +115,9 @@ fn requires_node_id(kind: &str) -> bool {
             | "node.report"
             | "node.awaiting_input"
             | "node.input_resolved"
+            | "worker.context"
+            | "worker.claude_transcript"
+            | "node.context_notice"
             | "child.spawned"
             | "supervisor.attached"
             | "supervisor.cursor_advanced"
