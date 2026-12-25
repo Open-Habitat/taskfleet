@@ -35,7 +35,7 @@ use crate::output::{self, OutputFormat, OutputSpec};
 use crate::run::worker::{classify_worker, WorkerState};
 use crate::run::{
     from_core, kind_kebab, lifecycle_for, lifecycle_kebab, parse_node_id, parse_run_id,
-    require_nonempty, run_paths_exact, spawn, supervisor_spawn,
+    require_nonempty, run_paths_exact, spawn, status_kebab, supervisor_spawn,
 };
 
 /// Drop-releases an idempotency reservation unless disarmed.
@@ -1065,6 +1065,13 @@ pub fn run(mut args: Args<'_>) -> Result<(), CliError> {
         None
     };
 
+    // A run that is already terminal (including a cancelled run) is closed to
+    // new runs. Fail before materializing anything; publication checks again
+    // under the creator's shared lock so a cancel racing this create either
+    // wins before publication (this create is refused) or serializes after it
+    // (the published child is visible to the tree cancel).
+    ensure_create_links_open(created_by_run_id.as_ref(), parent_run_id_typed.as_ref())?;
+
     // Keep the inheritable materializer lease alive through native materializer and the
     // publication rename. The binding is intentionally read here so lints and
     // future refactors cannot shorten its lifetime before publication.
@@ -1409,7 +1416,15 @@ pub fn run(mut args: Args<'_>) -> Result<(), CliError> {
     // `--skip-materialize` short-circuit: skeleton-only run, used by
     // tests that need a run dir without booting a real worktree/agent.
     if skip_materialize {
-        publish_staging_run(&staging_dir, &child_dir)?;
+        if let Err(error) = publish_staging_run_if_open(
+            &staging_dir,
+            &child_dir,
+            created_by_run_id.as_ref(),
+            parent_run_id_typed.as_ref(),
+        ) {
+            let _ = std::fs::remove_dir_all(&staging_dir);
+            return Err(error);
+        }
         // Publication is the idempotency commit point even for a skeleton; do
         // not release the key if the following parent append has an I/O error.
         if let Some(g) = reservation.as_mut() {
@@ -1498,7 +1513,12 @@ pub fn run(mut args: Args<'_>) -> Result<(), CliError> {
                     json!({"run_id":run_id,"staging_dir":staging_dir,"retry_safe":false}),
                 )
             })?;
-            publish_staging_run(&staging_dir, &child_dir)?;
+            publish_staging_run_if_open(
+                &staging_dir,
+                &child_dir,
+                created_by_run_id.as_ref(),
+                parent_run_id_typed.as_ref(),
+            )?;
             emit_child_spawned()?;
             let paths = taskfleet_core::RunPaths::from_validated(&child_dir, run_id_typed)
                 .map_err(from_core)?;
@@ -1609,7 +1629,15 @@ pub fn run(mut args: Args<'_>) -> Result<(), CliError> {
                     guard.release()?;
                 }
             }
-            publish_staging_run(&staging_dir, &child_dir)?;
+            if let Err(error) = publish_staging_run_if_open(
+                &staging_dir,
+                &child_dir,
+                created_by_run_id.as_ref(),
+                parent_run_id_typed.as_ref(),
+            ) {
+                cleanup_staging(reservation.as_mut());
+                return Err(error);
+            }
             if let Some(guard) = reservation.as_mut() {
                 guard.disarm();
             }
@@ -1740,7 +1768,15 @@ pub fn run(mut args: Args<'_>) -> Result<(), CliError> {
     if direct {
         super::direct::crash_at("node-recorded");
     }
-    if let Err(error) = publish_staging_run(&staging_dir, &child_dir) {
+    if let Err(error) = publish_staging_run_if_open(
+        &staging_dir,
+        &child_dir,
+        created_by_run_id.as_ref(),
+        parent_run_id_typed.as_ref(),
+    ) {
+        if let Ok(pid) = u32::try_from(outcome.agent_pid_hint) {
+            let _ = super::worker::stop_identified_worker(pid, &outcome.agent_start_identity);
+        }
         return Err(abort_unpublished(outcome, error, reservation.as_mut()));
     }
     outcome.commit();
@@ -2065,6 +2101,87 @@ fn describe_create_timeout(
     details["idempotency_reservation"] = json!(key_state);
     details["retry_safe"] = json!(safe);
     error.with_details(*details)
+}
+
+/// Resolve an exact create relation (`created_by_run_id` or `parent_run_id`)
+/// across every readable store, never by fuzzy prefix.
+fn resolve_relation_paths(id: &RunId) -> Result<RunPaths, CliError> {
+    let logical = crate::home::logical_root()?;
+    super::resolve_exact_across_stores(&logical, id)
+}
+
+fn check_relation_open(id: &RunId, manifest: Option<Manifest>) -> Result<(), CliError> {
+    let manifest = manifest.ok_or_else(|| {
+        CliError::user("run_not_found", format!("run {id} not found in any store"))
+    })?;
+    if manifest.status.is_terminal() {
+        let status = status_kebab(manifest.status);
+        return Err(CliError::user(
+            "run_closed",
+            format!("run {id} is {status}; it is closed to new runs"),
+        )
+        .with_invalid_value(id.as_str())
+        .with_expected(json!(["pending", "running", "blocked"])));
+    }
+    Ok(())
+}
+
+/// Fail fast when either recorded creator relation is already terminal.
+/// Publication rechecks under the primary relation's shared lock.
+fn ensure_create_links_open(
+    created_by: Option<&RunId>,
+    parent: Option<&RunId>,
+) -> Result<(), CliError> {
+    let mut seen: Vec<&RunId> = Vec::new();
+    for id in [created_by, parent].into_iter().flatten() {
+        if seen.contains(&id) {
+            continue;
+        }
+        seen.push(id);
+        let paths = resolve_relation_paths(id)?;
+        let manifest = taskfleet_core::RunLock::with_shared_lock(&paths.lock(), || {
+            taskfleet_core::read_manifest_opt(&paths)
+        })
+        .map_err(from_core)?;
+        check_relation_open(id, manifest)?;
+    }
+    Ok(())
+}
+
+/// Publish a staged run only while every recorded creator relation is still
+/// live, holding a shared lock on the primary relation across the rename.
+/// Cancellation takes that run's exclusive lock to mark it terminal, so a
+/// child create and a tree cancel have exactly two orders: publish first (the
+/// child is durable before the cancel scans children) or cancel first (this
+/// check sees terminal and refuses; no child is published).
+fn publish_staging_run_if_open(
+    staging_dir: &Path,
+    child_dir: &Path,
+    created_by: Option<&RunId>,
+    parent: Option<&RunId>,
+) -> Result<(), CliError> {
+    let primary = parent.or(created_by);
+    let Some(primary_id) = primary else {
+        return publish_staging_run(staging_dir, child_dir);
+    };
+    let primary_paths = resolve_relation_paths(primary_id)?;
+    let guard =
+        taskfleet_core::RunLock::acquire_shared(&primary_paths.lock()).map_err(from_core)?;
+    let manifest = taskfleet_core::read_manifest_opt(&primary_paths).map_err(from_core)?;
+    check_relation_open(primary_id, manifest)?;
+    // A second distinct relation is read as one atomic manifest file while the
+    // primary shared lock is held; never take a second run lock at once.
+    for other in [created_by, parent].into_iter().flatten() {
+        if other == primary_id {
+            continue;
+        }
+        let paths = resolve_relation_paths(other)?;
+        let manifest = taskfleet_core::read_manifest_opt(&paths).map_err(from_core)?;
+        check_relation_open(other, manifest)?;
+    }
+    publish_staging_run(staging_dir, child_dir)?;
+    drop(guard);
+    Ok(())
 }
 
 /// Atomically publish a fully materialized staging run into the public run

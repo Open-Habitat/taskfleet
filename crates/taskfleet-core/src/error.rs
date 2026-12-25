@@ -18,6 +18,15 @@ pub enum Error {
         status: Status,
     },
 
+    /// A cancel was refused because a node has an in-flight merge transaction.
+    /// The merge must resolve (land or refuse) before cancellation can settle
+    /// the run, so the two cannot race into a cancelled run whose work landed.
+    #[error("node {node_id} has a merge in progress; wait for the merge to finish")]
+    MergeInProgress {
+        /// The node whose merge transaction is pending.
+        node_id: String,
+    },
+
     /// A per-node [`cancel_node`](crate::cancel_node) named a node id the run's
     /// event log never introduced (no `node.created`). The node set is derived
     /// from the source-of-truth log — not the `nodes/*.json` projections — so a

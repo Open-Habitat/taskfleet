@@ -659,6 +659,17 @@ pub enum RunAction {
         /// separate runs: cancel one with `run cancel <child-run-id>`.
         #[arg(long)]
         node: Option<String>,
+        /// Also stop every live run started from this one by
+        /// `created_by_run_id` or `parent_run_id`, at any depth. Each run in
+        /// the tree is reported by id, title, and outcome (`stopped`,
+        /// `already_ended`, or `not_stopped`); the command succeeds only when
+        /// none is left, and repeating it converges.
+        #[arg(long, conflicts_with_all = ["node", "target"])]
+        with_children: bool,
+        /// Show the run tree (`--with-children` shape) without changing any
+        /// run or stopping any worker.
+        #[arg(long, conflicts_with_all = ["node", "target"])]
+        dry_run: bool,
         /// Why the run (or node) is being cancelled, e.g. "worker hung 90 min
         /// in one tool call". Recorded as `reason` on each cancelled node's
         /// report and shown as `cancel_reason` in `run show` / `run list`.
@@ -1387,6 +1398,8 @@ pub fn dispatch(action: RunAction, spec: &OutputSpec, warnings: &[String]) -> Re
         RunAction::Cancel {
             run_id,
             node,
+            with_children,
+            dry_run,
             reason,
             note,
             settlement_key,
@@ -1415,6 +1428,8 @@ pub fn dispatch(action: RunAction, spec: &OutputSpec, warnings: &[String]) -> Re
             cancel::run(
                 &resident::canonical_run_arg(run_id)?,
                 node.as_deref(),
+                with_children,
+                dry_run,
                 cancel::reason_or_note(reason.as_deref(), note.as_deref())?,
                 settlement_key.as_deref(),
                 spec,
@@ -1983,6 +1998,10 @@ pub fn from_core(err: taskfleet_core::Error) -> CliError {
         // the CLI boundary normally rejects it first, so this is the core backstop.
         taskfleet_core::Error::EmptyIdempotencyKey => {
             CliError::user("invalid_value", err.to_string()).with_invalid_value("")
+        }
+        taskfleet_core::Error::MergeInProgress { ref node_id } => {
+            let node_id = node_id.clone();
+            CliError::user("merge_in_progress", err.to_string()).with_invalid_value(node_id)
         }
         other => CliError::system("io_error", other.to_string()),
     }

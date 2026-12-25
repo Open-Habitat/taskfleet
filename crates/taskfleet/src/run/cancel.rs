@@ -7,16 +7,27 @@
 //! whole-run or per-node path, and translates the core outcome / errors into
 //! the CLI's envelope.
 
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::path::Path;
+
 use serde::Serialize;
 use serde_json::json;
 
 use taskfleet_core::{
-    cancel_node, cancel_run, read_manifest_opt, CancelOutcome, NodeCancelOutcome, NodeId,
+    cancel_node, cancel_run, read_manifest_opt, CancelOutcome, NodeCancelOutcome, NodeId, RunId,
+    RunLock, RunPaths, Status,
 };
 
 use crate::error::CliError;
 use crate::output::{self, OutputFormat, OutputSpec};
-use crate::run::{from_core, parse_node_id, run_paths_from_cli_arg, status_kebab};
+use crate::run::{from_core, parse_node_id, run_paths_from_cli_arg, runs_root, status_kebab};
+
+#[derive(Serialize)]
+struct LiveChildRef {
+    run_id: String,
+    title: String,
+    status: String,
+}
 
 #[derive(Serialize)]
 struct CancelPayload {
@@ -24,6 +35,54 @@ struct CancelPayload {
     cancelled_nodes: Vec<String>,
     nodes_already_terminal: Vec<String>,
     already_cancelled: bool,
+    /// Live runs started from this one by `created_by_run_id` or
+    /// `parent_run_id`, at any depth. Plain cancel does not stop them.
+    live_children: Vec<LiveChildRef>,
+}
+
+#[derive(Clone)]
+struct ScannedRun {
+    run_id: RunId,
+    paths: RunPaths,
+    title: String,
+    status: Status,
+    created_by_run_id: Option<RunId>,
+    parent_run_id: Option<RunId>,
+}
+
+enum TreeAction {
+    AlreadyEnded,
+    Stopped,
+    Cancelled { nodes: Vec<NodeId>, mutated: bool },
+    NotStopped { reason: String },
+}
+
+struct TreeEntry {
+    info: ScannedRun,
+    depth: usize,
+    action: TreeAction,
+}
+
+#[derive(Serialize)]
+struct TreeRunOutcome {
+    run_id: String,
+    title: String,
+    depth: usize,
+    parent_run_id: Option<String>,
+    created_by_run_id: Option<String>,
+    status: String,
+    outcome: &'static str,
+    proven_ended: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reason: Option<String>,
+}
+
+#[derive(Serialize)]
+struct CancelTreePayload {
+    run_id: String,
+    dry_run: bool,
+    complete: bool,
+    runs: Vec<TreeRunOutcome>,
 }
 
 /// Per-node (`--node`) cancel payload — distinct from the whole-run shape so an
@@ -45,9 +104,12 @@ struct NodeCancelPayload {
     run_rolled_up_to: Option<String>,
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn run(
     run_id: &str,
     node_arg: Option<&str>,
+    with_children: bool,
+    dry_run: bool,
     note: Option<&str>,
     settlement_key: Option<&str>,
     spec: &OutputSpec,
@@ -60,6 +122,12 @@ pub fn run(
         Some(n) => Some(parse_node_id(n)?),
         None => None,
     };
+    if (with_children || dry_run) && node_id.is_some() {
+        return Err(CliError::user(
+            "invalid_arguments",
+            "--with-children and --dry-run cannot be combined with --node",
+        ));
+    }
 
     let root = crate::home::root_dir()?;
     let paths = run_paths_from_cli_arg(&root, run_id)?;
@@ -75,15 +143,20 @@ pub fn run(
     // read fails with a NotFound I/O error, which the matches below map back to
     // the same `run_not_found` envelope so the race can't leak an `io_error`.
     // A resident (ADR 0003) is cancelled outside any in-flight resume, land,
-    // or idle expiry, so no worker is started after the run settles.
-    let _resident_lock = match read_manifest_opt(&paths) {
-        Ok(Some(m)) if m.resident.is_some() || !m.transport.is_terminal() => {
-            Some(crate::run::resident::ResidentLock::acquire(
-                &paths,
-                std::time::Duration::from_secs(150),
-            )?)
+    // or idle expiry, so no worker is started after the run settles. A dry run
+    // changes nothing and takes no resident operation lock.
+    let _resident_lock = if dry_run {
+        None
+    } else {
+        match read_manifest_opt(&paths) {
+            Ok(Some(m)) if m.resident.is_some() || !m.transport.is_terminal() => {
+                Some(crate::run::resident::ResidentLock::acquire(
+                    &paths,
+                    std::time::Duration::from_secs(150),
+                )?)
+            }
+            _ => None,
         }
-        _ => None,
     };
     match read_manifest_opt(&paths).map_err(from_core)? {
         None => return Err(run_not_found(run_id)),
@@ -99,6 +172,12 @@ pub fn run(
                 ));
             }
             if m.agent_owner == taskfleet_core::AgentOwner::Caller {
+                if with_children || dry_run {
+                    return Err(CliError::user(
+                        "with_children_unsupported",
+                        "tree cancellation is not defined for caller-owned runs",
+                    ));
+                }
                 return cancel_caller(
                     &paths,
                     node_id.as_ref(),
@@ -114,8 +193,14 @@ pub fn run(
                     "--settlement-key is only for caller-owned runs",
                 ));
             }
+            if with_children && !m.transport.is_terminal() {
+                return Err(CliError::user(
+                    "with_children_unsupported",
+                    "--with-children supports terminal transport runs only",
+                ));
+            }
             #[cfg(target_os = "linux")]
-            if !m.transport.is_terminal() {
+            if !dry_run && !with_children && !m.transport.is_terminal() {
                 let nid = node_id.unwrap_or_else(|| parse_node_id("n-0001").expect("default node"));
                 let settled = crate::run::structured_owner::worker_cancel(&paths, &nid, note)?;
                 if spec.format == OutputFormat::Text {
@@ -135,8 +220,14 @@ pub fn run(
                     warnings,
                 );
             }
-            crate::run::require_writer_fence(&m)?;
+            if !dry_run {
+                crate::run::require_writer_fence(&m)?;
+            }
         }
+    }
+
+    if dry_run || with_children {
+        return run_tree(&root, &paths, dry_run, note, spec, warnings);
     }
 
     if let Some(node_id) = node_id {
@@ -205,7 +296,8 @@ pub fn run(
             .iter()
             .chain(&outcome.nodes_already_terminal),
     )?;
-    emit(run_id, &outcome, spec, warnings)
+    let live_children = live_descendants(&root, &paths.run_id)?;
+    emit(run_id, &outcome, &live_children, spec, warnings)
 }
 
 /// Cancellation is durable before signalling. Include previously cancelled
@@ -365,6 +457,7 @@ fn cancel_caller(
                 nodes_cancelled: vec![],
                 nodes_already_terminal: vec![nid],
             },
+            &[],
             spec,
             warnings,
         );
@@ -397,7 +490,7 @@ fn cancel_caller(
         .map_err(from_core)?;
     drop(guard);
     drop(authority);
-    emit(run_id, &outcome, spec, warnings)
+    emit(run_id, &outcome, &[], spec, warnings)
 }
 
 /// `--reason` and `--note` name the same record (clap refuses both at once).
@@ -424,6 +517,428 @@ fn shell_quote(s: &str) -> String {
 
 fn run_not_found(run_id: &str) -> CliError {
     CliError::user("run_not_found", format!("no run with id {run_id}")).with_invalid_value(run_id)
+}
+
+fn manifest_to_scanned(paths: &RunPaths, m: taskfleet_core::Manifest) -> ScannedRun {
+    ScannedRun {
+        run_id: m.run_id,
+        paths: paths.clone(),
+        title: m.title,
+        status: m.status,
+        created_by_run_id: m.created_by_run_id,
+        parent_run_id: m.parent_run_id,
+    }
+}
+
+fn read_scanned(paths: &RunPaths) -> Result<Option<ScannedRun>, CliError> {
+    let manifest =
+        RunLock::with_shared_lock(&paths.lock(), || read_manifest_opt(paths)).map_err(from_core)?;
+    Ok(manifest.map(|m| manifest_to_scanned(paths, m)))
+}
+
+fn scan_runs(root: &Path) -> Result<Vec<ScannedRun>, CliError> {
+    let mut runs = Vec::new();
+    let mut seen = HashSet::new();
+    for store_root in crate::store::roots(root) {
+        let dir = runs_root(store_root);
+        let entries = match std::fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => {
+                return Err(CliError::system(
+                    "io_error",
+                    format!("read_dir {}: {e}", dir.display()),
+                ))
+            }
+        };
+        for entry in entries {
+            let entry = entry.map_err(|e| CliError::system("io_error", e.to_string()))?;
+            if !entry.file_type().is_ok_and(|t| t.is_dir()) {
+                continue;
+            }
+            let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+                continue;
+            };
+            let Ok(run_id) = RunId::parse_str(&name) else {
+                continue;
+            };
+            let paths =
+                RunPaths::from_validated(entry.path(), run_id.clone()).map_err(from_core)?;
+            if !seen.insert(run_id.clone()) {
+                return Err(CliError::user(
+                    "ambiguous_run_store",
+                    format!("run {run_id} occurs in multiple stores"),
+                ));
+            }
+            if let Some(info) = read_scanned(&paths)? {
+                runs.push(info);
+            }
+        }
+    }
+    runs.sort_by(|a, b| a.run_id.cmp(&b.run_id));
+    Ok(runs)
+}
+
+fn preview_tree(
+    root_id: &RunId,
+    runs: &[ScannedRun],
+) -> Result<Vec<(ScannedRun, usize)>, CliError> {
+    let root = runs
+        .iter()
+        .find(|r| &r.run_id == root_id)
+        .cloned()
+        .ok_or_else(|| run_not_found(root_id.as_str()))?;
+    let mut out = vec![(root, 0usize)];
+    let mut visited = HashSet::from([root_id.clone()]);
+    let mut queue = VecDeque::from([(root_id.clone(), 0usize)]);
+    while let Some((id, depth)) = queue.pop_front() {
+        let mut children: Vec<ScannedRun> = runs
+            .iter()
+            .filter(|r| {
+                !visited.contains(&r.run_id)
+                    && (r.created_by_run_id.as_ref() == Some(&id)
+                        || r.parent_run_id.as_ref() == Some(&id))
+            })
+            .cloned()
+            .collect();
+        children.sort_by(|a, b| a.run_id.cmp(&b.run_id));
+        for child in children {
+            visited.insert(child.run_id.clone());
+            out.push((child.clone(), depth + 1));
+            queue.push_back((child.run_id, depth + 1));
+        }
+    }
+    Ok(out)
+}
+
+fn live_descendants(root: &Path, root_id: &RunId) -> Result<Vec<LiveChildRef>, CliError> {
+    let runs = scan_runs(root)?;
+    let mut visited = HashSet::from([root_id.clone()]);
+    let mut queue = VecDeque::from([root_id.clone()]);
+    let mut live = Vec::new();
+    while let Some(id) = queue.pop_front() {
+        let mut children: Vec<ScannedRun> = runs
+            .iter()
+            .filter(|r| {
+                !visited.contains(&r.run_id)
+                    && (r.created_by_run_id.as_ref() == Some(&id)
+                        || r.parent_run_id.as_ref() == Some(&id))
+            })
+            .cloned()
+            .collect();
+        children.sort_by(|a, b| a.run_id.cmp(&b.run_id));
+        for child in children {
+            visited.insert(child.run_id.clone());
+            queue.push_back(child.run_id.clone());
+            if !child.status.is_terminal() {
+                live.push(LiveChildRef {
+                    run_id: child.run_id.to_string(),
+                    title: child.title.clone(),
+                    status: status_kebab(child.status).to_string(),
+                });
+            }
+        }
+    }
+    Ok(live)
+}
+
+fn stop_cancelled_nodes(paths: &RunPaths, ids: &[NodeId]) -> Result<bool, CliError> {
+    use taskfleet_core::{read_node_opt, Status};
+    let nodes = RunLock::with_shared_lock(&paths.lock(), || {
+        let mut nodes = Vec::new();
+        for id in ids {
+            if let Some(node) = read_node_opt(paths, id)? {
+                if node.status == Status::Cancelled {
+                    nodes.push(node);
+                }
+            }
+        }
+        Ok(nodes)
+    })
+    .map_err(from_core)?;
+    let mut attempted = false;
+    let mut failures = Vec::new();
+    for node in &nodes {
+        match super::worker::classify_worker(node) {
+            super::worker::WorkerState::Live { .. }
+            | super::worker::WorkerState::Unverifiable { .. } => {
+                attempted = true;
+                if let Err(error) = super::worker::stop_worker(node) {
+                    failures.push(error.message);
+                }
+            }
+            _ => {}
+        }
+    }
+    if failures.is_empty() {
+        Ok(attempted)
+    } else {
+        Err(CliError::system(
+            "worker_stop_failed",
+            format!(
+                "cancellation was recorded for run {}, but worker shutdown was not confirmed: {}",
+                paths.run_id,
+                failures.join("; ")
+            ),
+        ))
+    }
+}
+
+fn verify_run_ended(paths: &RunPaths, ids: &[NodeId]) -> Result<bool, CliError> {
+    use taskfleet_core::read_node_opt;
+    let (manifest, nodes) = RunLock::with_shared_lock(&paths.lock(), || {
+        let manifest = read_manifest_opt(paths)?;
+        let mut nodes = Vec::new();
+        for id in ids {
+            if let Some(node) = read_node_opt(paths, id)? {
+                nodes.push(node);
+            }
+        }
+        Ok((manifest, nodes))
+    })
+    .map_err(from_core)?;
+    let Some(manifest) = manifest else {
+        return Ok(false);
+    };
+    if !manifest.status.is_terminal() {
+        return Ok(false);
+    }
+    for node in &nodes {
+        if !node.status.is_terminal() {
+            return Ok(false);
+        }
+        match super::worker::classify_worker(node) {
+            super::worker::WorkerState::Live { .. }
+            | super::worker::WorkerState::Unverifiable { .. } => return Ok(false),
+            _ => {}
+        }
+    }
+    Ok(true)
+}
+
+fn run_tree(
+    root: &Path,
+    root_paths: &RunPaths,
+    dry_run: bool,
+    note: Option<&str>,
+    spec: &OutputSpec,
+    warnings: &[String],
+) -> Result<(), CliError> {
+    let root_id = root_paths.run_id.clone();
+    if dry_run {
+        let scanned = scan_runs(root)?;
+        let tree = preview_tree(&root_id, &scanned)?;
+        let mut runs = Vec::new();
+        let mut all_ended = true;
+        for (info, depth) in tree {
+            let ended = info.status.is_terminal();
+            all_ended &= ended;
+            runs.push(TreeRunOutcome {
+                run_id: info.run_id.to_string(),
+                title: info.title,
+                depth,
+                parent_run_id: info.parent_run_id.map(|id| id.to_string()),
+                created_by_run_id: info.created_by_run_id.map(|id| id.to_string()),
+                status: status_kebab(info.status).to_string(),
+                outcome: if ended { "already_ended" } else { "would_stop" },
+                proven_ended: ended,
+                reason: None,
+            });
+        }
+        let payload = CancelTreePayload {
+            run_id: root_id.to_string(),
+            dry_run: true,
+            complete: all_ended,
+            runs,
+        };
+        return emit_tree(&payload, spec, warnings);
+    }
+
+    let scanned = scan_runs(root)?;
+    let root_info = scanned
+        .iter()
+        .find(|r| r.run_id == root_id)
+        .cloned()
+        .ok_or_else(|| run_not_found(root_id.as_str()))?;
+    let mut entries = vec![TreeEntry {
+        info: root_info,
+        depth: 0,
+        action: TreeAction::AlreadyEnded,
+    }];
+    let mut by_id = HashMap::from([(root_id.clone(), 0usize)]);
+    let mut queue = VecDeque::from([0usize]);
+    while let Some(idx) = queue.pop_front() {
+        let id = entries[idx].info.run_id.clone();
+        let paths = entries[idx].info.paths.clone();
+        if let Some(fresh) = read_scanned(&paths)? {
+            entries[idx].info = fresh;
+        }
+        let status = entries[idx].info.status;
+        let action = if matches!(status, Status::Done | Status::Failed) {
+            TreeAction::AlreadyEnded
+        } else {
+            match cancel_run(&paths, note) {
+                Ok(outcome) => {
+                    let mut nodes = outcome.nodes_cancelled.clone();
+                    nodes.extend(outcome.nodes_already_terminal.iter().cloned());
+                    let mutated =
+                        !outcome.run_was_already_cancelled || !outcome.nodes_cancelled.is_empty();
+                    TreeAction::Cancelled { nodes, mutated }
+                }
+                Err(taskfleet_core::Error::RunAlreadyTerminal { status }) => {
+                    entries[idx].info.status = status;
+                    TreeAction::AlreadyEnded
+                }
+                Err(taskfleet_core::Error::MergeInProgress { node_id }) => TreeAction::NotStopped {
+                    reason: format!("merge_in_progress: node {node_id}"),
+                },
+                Err(error) => {
+                    let error = from_core(error);
+                    TreeAction::NotStopped {
+                        reason: format!("{}: {}", error.code, error.message),
+                    }
+                }
+            }
+        };
+        entries[idx].action = action;
+
+        // The run is now closed to new runs when cancellation succeeded.
+        // Discover its children from a fresh scan, so anything published before
+        // that closure is included and anything later is refused by create.
+        let fresh_scan = scan_runs(root)?;
+        for candidate in fresh_scan {
+            let linked = candidate.created_by_run_id.as_ref() == Some(&id)
+                || candidate.parent_run_id.as_ref() == Some(&id);
+            if linked && candidate.run_id != id && !by_id.contains_key(&candidate.run_id) {
+                let new_idx = entries.len();
+                by_id.insert(candidate.run_id.clone(), new_idx);
+                entries.push(TreeEntry {
+                    info: candidate,
+                    depth: entries[idx].depth + 1,
+                    action: TreeAction::AlreadyEnded,
+                });
+                queue.push_back(new_idx);
+            }
+        }
+    }
+
+    let mut stop_order: Vec<usize> = (0..entries.len()).collect();
+    stop_order.sort_by(|&a, &b| {
+        entries[b]
+            .depth
+            .cmp(&entries[a].depth)
+            .then_with(|| entries[b].info.run_id.cmp(&entries[a].info.run_id))
+    });
+    for idx in stop_order {
+        let (nodes, mutated) = match &entries[idx].action {
+            TreeAction::Cancelled { nodes, mutated } => (nodes.clone(), *mutated),
+            _ => continue,
+        };
+        let paths = entries[idx].info.paths.clone();
+        let action = match stop_cancelled_nodes(&paths, &nodes) {
+            Ok(attempted) => match verify_run_ended(&paths, &nodes) {
+                Ok(true) if mutated || attempted => TreeAction::Stopped,
+                Ok(true) => TreeAction::AlreadyEnded,
+                Ok(false) => TreeAction::NotStopped {
+                    reason: "run or worker was not proven ended".into(),
+                },
+                Err(error) => TreeAction::NotStopped {
+                    reason: format!("{}: {}", error.code, error.message),
+                },
+            },
+            Err(error) => TreeAction::NotStopped {
+                reason: format!("{}: {}", error.code, error.message),
+            },
+        };
+        entries[idx].action = action;
+    }
+
+    let mut runs = Vec::new();
+    let mut complete = true;
+    for entry in &entries {
+        let status = read_scanned(&entry.info.paths)?.map_or(entry.info.status, |info| info.status);
+        let (outcome, proven_ended, reason) = match &entry.action {
+            TreeAction::Stopped => ("stopped", true, None),
+            TreeAction::AlreadyEnded => ("already_ended", true, None),
+            TreeAction::NotStopped { reason } => {
+                complete = false;
+                ("not_stopped", false, Some(reason.clone()))
+            }
+            TreeAction::Cancelled { .. } => {
+                complete = false;
+                (
+                    "not_stopped",
+                    false,
+                    Some("not stopped before the tree walk ended".into()),
+                )
+            }
+        };
+        runs.push(TreeRunOutcome {
+            run_id: entry.info.run_id.to_string(),
+            title: entry.info.title.clone(),
+            depth: entry.depth,
+            parent_run_id: entry.info.parent_run_id.as_ref().map(ToString::to_string),
+            created_by_run_id: entry
+                .info
+                .created_by_run_id
+                .as_ref()
+                .map(ToString::to_string),
+            status: status_kebab(status).to_string(),
+            outcome,
+            proven_ended,
+            reason,
+        });
+    }
+    let payload = CancelTreePayload {
+        run_id: root_id.to_string(),
+        dry_run: false,
+        complete,
+        runs,
+    };
+    emit_tree(&payload, spec, warnings)
+}
+
+fn emit_tree(
+    payload: &CancelTreePayload,
+    spec: &OutputSpec,
+    warnings: &[String],
+) -> Result<(), CliError> {
+    match spec.format {
+        OutputFormat::Json | OutputFormat::Jsonl => {
+            output::emit_envelope(payload, spec, warnings)?;
+        }
+        OutputFormat::Text => {
+            for run in &payload.runs {
+                let reason = run
+                    .reason
+                    .as_ref()
+                    .map_or_default(|reason| format!(": {reason}"));
+                println!(
+                    "{}: {} ({}) [{}]{}",
+                    run.outcome, run.title, run.run_id, run.status, reason
+                );
+            }
+            output::emit_text_warnings(warnings);
+        }
+    }
+    if payload.complete || payload.dry_run {
+        Ok(())
+    } else {
+        let not_stopped = payload
+            .runs
+            .iter()
+            .filter(|run| run.outcome == "not_stopped")
+            .count();
+        let details = serde_json::to_value(payload)
+            .map_err(|e| CliError::system("internal_serialize", e.to_string()))?;
+        Err(CliError::user(
+            "children_not_stopped",
+            format!(
+                "{not_stopped} run(s) in the tree were not stopped; repeat the command to converge"
+            ),
+        )
+        .with_details(details))
+    }
 }
 
 fn emit_node(
@@ -472,6 +987,7 @@ fn emit_node(
 fn emit(
     run_id: &str,
     outcome: &CancelOutcome,
+    live_children: &[LiveChildRef],
     spec: &OutputSpec,
     warnings: &[String],
 ) -> Result<(), CliError> {
@@ -484,6 +1000,14 @@ fn emit(
             .map(node_str)
             .collect(),
         already_cancelled: outcome.run_was_already_cancelled,
+        live_children: live_children
+            .iter()
+            .map(|child| LiveChildRef {
+                run_id: child.run_id.clone(),
+                title: child.title.clone(),
+                status: child.status.clone(),
+            })
+            .collect(),
     };
     match spec.format {
         OutputFormat::Json | OutputFormat::Jsonl => {
@@ -500,6 +1024,18 @@ fn emit(
             } else {
                 println!(
                     "cancelled run {} ({cancelled} node(s) cancelled, {already} already terminal)",
+                    payload.run_id,
+                );
+            }
+            if !payload.live_children.is_empty() {
+                let names = payload
+                    .live_children
+                    .iter()
+                    .map(|child| format!("{} ({}), {}", child.run_id, child.status, child.title))
+                    .collect::<Vec<_>>()
+                    .join("; ");
+                println!(
+                    "live child runs: {names} — use `run cancel {} --with-children` to stop them",
                     payload.run_id,
                 );
             }

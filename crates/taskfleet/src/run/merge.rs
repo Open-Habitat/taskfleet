@@ -1507,7 +1507,70 @@ pub(crate) fn record_merge_start(
     };
     let data = serde_json::to_value(&txn)
         .map_err(|e| CliError::system("merge_txn_serialize_failed", e.to_string()))?;
-    append_and_apply_event(
+    // Record the transaction against the run only if it is still live. A
+    // cancel that won the run lock first makes the run (and node) Cancelled;
+    // appending a dead merge.started would then let Git mutate after the run
+    // was already settled Cancelled. Once this transaction is recorded, a
+    // racing cancel sees pending_merge under the same lock and refuses.
+    let guard = RunLock::acquire(&paths.lock()).map_err(|e| {
+        CliError::system(
+            "merge_txn_record_failed",
+            format!("could not lock run before merge: {e}"),
+        )
+    })?;
+    taskfleet_core::replay_unapplied_unlocked(&guard.witness(), paths).map_err(|e| {
+        CliError::system(
+            "merge_txn_record_failed",
+            format!("could not replay run before merge: {e}"),
+        )
+    })?;
+    let current = read_manifest_opt(paths).map_err(|e| {
+        CliError::system(
+            "merge_txn_record_failed",
+            format!("could not read run before merge: {e}"),
+        )
+    })?;
+    if current
+        .as_ref()
+        .is_some_and(|m| m.status == taskfleet_core::Status::Cancelled)
+    {
+        return Err(CliError::user(
+            "run_already_terminal",
+            format!("run {} is cancelled — merge was not started", paths.run_id),
+        )
+        .with_invalid_value(paths.run_id.as_str()));
+    }
+    let current_node = read_node_opt(paths, node_id).map_err(|e| {
+        CliError::system(
+            "merge_txn_record_failed",
+            format!("could not read node before merge: {e}"),
+        )
+    })?;
+    if current_node
+        .as_ref()
+        .is_some_and(|n| n.status == taskfleet_core::Status::Cancelled)
+    {
+        return Err(CliError::user(
+            "run_already_terminal",
+            format!(
+                "node {node_id} of run {} is cancelled — merge was not started",
+                paths.run_id
+            ),
+        )
+        .with_invalid_value(node_id.as_str()));
+    }
+    if current_node
+        .as_ref()
+        .is_some_and(|n| n.pending_merge.is_some())
+    {
+        return Err(CliError::user(
+            "merge_in_progress",
+            format!("node {node_id} already has a merge transaction"),
+        )
+        .with_invalid_value(node_id.as_str()));
+    }
+    taskfleet_core::append_and_apply_unlocked(
+        &guard.witness(),
         paths,
         taskfleet_core::KIND_MERGE_STARTED,
         Some(node_id),
@@ -1523,6 +1586,7 @@ pub(crate) fn record_merge_start(
             ),
         )
     })?;
+    drop(guard);
     Ok(Some(MergeStartHandle {
         op_id: txn.op_id,
         expected_source_oid,

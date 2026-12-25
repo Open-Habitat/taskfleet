@@ -163,7 +163,13 @@ pub fn cancel_run_unlocked(
     let CancelLedger {
         node_status,
         prior_cancel,
+        pending_merge,
     } = read_cancel_ledger(paths)?;
+    if let Some(node_id) = pending_merge.first() {
+        return Err(Error::MergeInProgress {
+            node_id: node_id.to_string(),
+        });
+    }
 
     let mut nodes_cancelled = Vec::new();
     let mut nodes_already_terminal = Vec::new();
@@ -359,6 +365,7 @@ pub fn cancel_node_unlocked(
     let CancelLedger {
         node_status,
         prior_cancel,
+        pending_merge,
     } = read_cancel_ledger(paths)?;
 
     // The log is authoritative for the node set: a node whose `node.created` was
@@ -372,6 +379,12 @@ pub fn cancel_node_unlocked(
         .ok_or_else(|| Error::NodeNotFound {
             node_id: node_id.as_str().to_owned(),
         })?;
+
+    if pending_merge.iter().any(|pending| pending == node_id) {
+        return Err(Error::MergeInProgress {
+            node_id: node_id.to_string(),
+        });
+    }
 
     let key = node_cancel_key(&paths.run_id, node_id);
 
@@ -541,6 +554,10 @@ struct CancelLedger {
     /// real cancel append. Only these few lines have their full [`Event`] payload
     /// materialized; every other line is skimmed envelope-only.
     prior_cancel: HashMap<(String, String), Event>,
+    /// Nodes with an unresolved `merge.started` transaction, in node order.
+    /// Cancel must not terminalize a run while its merge driver may be moving
+    /// Git refs; the merge records its transaction under the same run lock.
+    pending_merge: Vec<NodeId>,
 }
 
 /// Envelope + the few small `data` fields the cancel ledger needs from each
@@ -583,6 +600,8 @@ struct CancelProbeData {
     via: Option<Value>,
     #[serde(default)]
     origin: OriginProbe,
+    #[serde(default)]
+    op_id: Option<Value>,
 }
 
 #[derive(Default)]
@@ -670,9 +689,16 @@ fn read_cancel_ledger(paths: &RunPaths) -> Result<CancelLedger> {
         Ok(())
     })?;
 
+    let pending_merge = acc
+        .order
+        .iter()
+        .filter(|id| acc.pending_merge.contains_key(*id))
+        .cloned()
+        .collect();
     Ok(CancelLedger {
         node_status: acc.finish(),
         prior_cancel,
+        pending_merge,
     })
 }
 
@@ -793,7 +819,8 @@ pub fn read_node_status_facts(
 /// Since the only consumers ([`read_node_statuses`] → `aggregate_terminal_status`,
 /// and the cancel loop) classify solely on terminal-vs-live, ignoring
 /// `node.retry` derives the same answer the reducer would — it is not a missed
-/// transition.
+/// transition. It is still observed for one non-status fact: a retry clears a
+/// live node's in-flight merge transaction, exactly as the reducer does.
 #[derive(Default)]
 struct NodeStatusAcc {
     /// Node ids in creation order (re-sorted by numeric suffix at [`finish`]).
@@ -803,6 +830,8 @@ struct NodeStatusAcc {
     /// Sequence of the confirmed merge report that the shared recovery
     /// predicate adopted for this node.
     confirmed_merge_seq: HashMap<NodeId, u64>,
+    /// Latest unresolved merge transaction op id per live node.
+    pending_merge: HashMap<NodeId, String>,
 }
 
 impl NodeStatusAcc {
@@ -814,6 +843,7 @@ impl NodeStatusAcc {
                     if !self.status.contains_key(nid) {
                         self.order.push(nid.clone());
                         self.status.insert(nid.clone(), Status::Pending);
+                        self.pending_merge.remove(nid);
                     }
                 }
             }
@@ -829,6 +859,9 @@ impl NodeStatusAcc {
                                 .and_then(parse_status)
                             {
                                 *cur = ns;
+                                if ns.is_terminal() {
+                                    self.pending_merge.remove(nid);
+                                }
                             }
                         }
                     }
@@ -844,6 +877,7 @@ impl NodeStatusAcc {
                             // Failed/Done, and cancellation is immutable.
                             if ReportOrigin::permits_terminal_merge_recovery(*cur, &report) {
                                 *cur = Status::Done;
+                                self.pending_merge.remove(nid);
                                 self.confirmed_merge_seq.insert(nid.clone(), probe.seq);
                             }
                         } else if let Some(ns) = report_terminal_status(
@@ -851,11 +885,37 @@ impl NodeStatusAcc {
                             probe.data.cancelled.as_ref().and_then(Value::as_bool),
                         ) {
                             *cur = ns;
+                            self.pending_merge.remove(nid);
                             if ns == Status::Done
                                 && ReportOrigin::report_is_confirmed_merge(&report)
                             {
                                 self.confirmed_merge_seq.insert(nid.clone(), probe.seq);
                             }
+                        }
+                    }
+                }
+            }
+            "node.retry" => {
+                if let Some(nid) = &probe.node_id {
+                    if self.status.get(nid).is_some_and(|s| !s.is_terminal()) {
+                        self.pending_merge.remove(nid);
+                    }
+                }
+            }
+            "merge.started" => {
+                if let Some(nid) = &probe.node_id {
+                    if self.status.get(nid).is_some_and(|s| !s.is_terminal()) {
+                        if let Some(op_id) = probe.data.op_id.as_ref().and_then(Value::as_str) {
+                            self.pending_merge.insert(nid.clone(), op_id.to_string());
+                        }
+                    }
+                }
+            }
+            "merge.aborted" => {
+                if let Some(nid) = &probe.node_id {
+                    if let Some(op_id) = probe.data.op_id.as_ref().and_then(Value::as_str) {
+                        if self.pending_merge.get(nid).is_some_and(|cur| cur == op_id) {
+                            self.pending_merge.remove(nid);
                         }
                     }
                 }
@@ -1905,6 +1965,64 @@ mod tests {
         assert_eq!(
             run_status_events, 1,
             "cancel_run must not duplicate the run.status the last-node roll-up wrote"
+        );
+    }
+
+    #[test]
+    fn cancel_refuses_while_a_merge_transaction_is_pending() {
+        let tmp = TempDir::new().unwrap();
+        let paths = fresh_run(&tmp);
+        bootstrap(&paths, 1);
+        append_and_apply_event(
+            &paths,
+            "merge.started",
+            Some(&nid("n-0001")),
+            None,
+            json!({
+                "op_id": "op-1",
+                "source_branch": "main",
+                "worker_branch": "wt/worker",
+                "expected_source_oid": "a".repeat(40),
+                "worker_oid": "b".repeat(40),
+                "base_sha": null,
+                "driver_pid": 4242,
+                "driver_pid_start_secs": null,
+                "started_at": "2026-08-15T00:00:00Z",
+            }),
+        )
+        .unwrap();
+        let before = read_all_events(&paths.events()).unwrap().len();
+        let err = cancel_run(&paths, None).unwrap_err();
+        assert!(
+            matches!(err, Error::MergeInProgress { ref node_id } if node_id == "n-0001"),
+            "got {err:?}"
+        );
+        let err = cancel_node(&paths, &nid("n-0001"), None).unwrap_err();
+        assert!(
+            matches!(err, Error::MergeInProgress { ref node_id } if node_id == "n-0001"),
+            "got {err:?}"
+        );
+        assert_eq!(
+            read_all_events(&paths.events()).unwrap().len(),
+            before,
+            "a refused cancel must not append any event"
+        );
+
+        append_and_apply_event(
+            &paths,
+            "merge.aborted",
+            Some(&nid("n-0001")),
+            None,
+            json!({"op_id": "op-1", "reason": "merge did not complete"}),
+        )
+        .unwrap();
+        let out = cancel_run(&paths, None).unwrap();
+        assert_eq!(
+            out.nodes_cancelled
+                .iter()
+                .map(NodeId::as_str)
+                .collect::<Vec<_>>(),
+            vec!["n-0001"]
         );
     }
 }

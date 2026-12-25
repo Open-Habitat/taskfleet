@@ -248,6 +248,11 @@ exit 1
         self.dir.path().join("workmux.cwd")
     }
 
+    /// Path to one of the fixture's fake tools (e.g. `workmux`, `tmux`).
+    pub fn tool_path(&self, name: &str) -> PathBuf {
+        self.dir.path().join(name)
+    }
+
     pub fn configure(&self, command: &mut std::process::Command, worktree: &Path, session: &str) {
         #[cfg(target_os = "linux")]
         configure_linux_units(command, self.dir.path());

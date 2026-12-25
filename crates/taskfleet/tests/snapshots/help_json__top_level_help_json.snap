@@ -1,6 +1,5 @@
 ---
 source: crates/taskfleet/tests/help_json.rs
-assertion_line: 82
 expression: value
 ---
 {
@@ -3820,6 +3819,38 @@ expression: value
             "deprecated": false,
             "flags": [
               {
+                "name": "dry_run",
+                "long": "dry-run",
+                "long_aliases": [],
+                "short_aliases": [],
+                "help": "Show the run tree (`--with-children` shape) without changing any run or stopping any worker",
+                "value_names": [],
+                "takes_value": false,
+                "multiple": false,
+                "required": false,
+                "is_global": false,
+                "hidden": false,
+                "deprecated": false,
+                "defaults": [
+                  "false"
+                ],
+                "accepted_values": [],
+                "accepts_file_paths": false,
+                "conflicts_with": [
+                  "node",
+                  "target"
+                ],
+                "requires": [],
+                "required_unless_present": [],
+                "arity": {
+                  "min": 0,
+                  "max": 0,
+                  "repeated": false,
+                  "multi_value": false,
+                  "require_equals": false
+                }
+              },
+              {
                 "name": "help",
                 "long": "help",
                 "short": "h",
@@ -4089,6 +4120,38 @@ expression: value
                 "arity": {
                   "min": 1,
                   "max": 1,
+                  "repeated": false,
+                  "multi_value": false,
+                  "require_equals": false
+                }
+              },
+              {
+                "name": "with_children",
+                "long": "with-children",
+                "long_aliases": [],
+                "short_aliases": [],
+                "help": "Also stop every live run started from this one by `created_by_run_id` or `parent_run_id`, at any depth. Each run in the tree is reported by id, title, and outcome (`stopped`, `already_ended`, or `not_stopped`); the command succeeds only when none is left, and repeating it converges",
+                "value_names": [],
+                "takes_value": false,
+                "multiple": false,
+                "required": false,
+                "is_global": false,
+                "hidden": false,
+                "deprecated": false,
+                "defaults": [
+                  "false"
+                ],
+                "accepted_values": [],
+                "accepts_file_paths": false,
+                "conflicts_with": [
+                  "node",
+                  "target"
+                ],
+                "requires": [],
+                "required_unless_present": [],
+                "arity": {
+                  "min": 0,
+                  "max": 0,
                   "repeated": false,
                   "multi_value": false,
                   "require_equals": false
