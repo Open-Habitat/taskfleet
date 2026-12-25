@@ -842,81 +842,94 @@ fn run_tree(
     }];
     let mut by_id = HashMap::from([(root_id.clone(), 0usize)]);
     let mut queue = VecDeque::from([0usize]);
-    while let Some(idx) = queue.pop_front() {
-        let id = entries[idx].info.run_id.clone();
-        let paths = entries[idx].info.paths.clone();
-        if let Some(fresh) = read_scanned(&paths)? {
-            entries[idx].info = fresh;
-        }
-        let status = entries[idx].info.status;
-        let admission = tree_admission_reason(&entries[idx].info);
-        let action = if matches!(status, Status::Done | Status::Failed) {
-            TreeAction::AlreadyEnded
-        } else if let Some(reason) = admission {
-            if status == Status::Cancelled {
-                TreeAction::AlreadyEnded
-            } else {
-                TreeAction::NotStopped {
-                    reason: reason.to_string(),
-                }
+    while !queue.is_empty() {
+        let level: Vec<usize> = queue.drain(..).collect();
+        let child_depth = level
+            .iter()
+            .map(|idx| entries[*idx].depth)
+            .min()
+            .unwrap_or(0)
+            + 1;
+        let mut level_ids = Vec::new();
+        for idx in level {
+            let id = entries[idx].info.run_id.clone();
+            let paths = entries[idx].info.paths.clone();
+            if let Some(fresh) = read_scanned(&paths)? {
+                entries[idx].info = fresh;
             }
-        } else {
-            let resident_lock = if entries[idx].info.resident {
-                Some(crate::run::resident::ResidentLock::acquire(
-                    &paths,
-                    std::time::Duration::from_secs(5),
-                ))
+            let status = entries[idx].info.status;
+            let admission = tree_admission_reason(&entries[idx].info);
+            let action = if matches!(status, Status::Done | Status::Failed) {
+                TreeAction::AlreadyEnded
+            } else if let Some(reason) = admission {
+                if status == Status::Cancelled {
+                    TreeAction::AlreadyEnded
+                } else {
+                    TreeAction::NotStopped {
+                        reason: reason.to_string(),
+                    }
+                }
             } else {
-                None
-            };
-            match resident_lock {
-                Some(Err(error)) => TreeAction::NotStopped {
-                    reason: format!("{}: {}", error.code, error.message),
-                },
-                other => {
-                    let _guard = other.and_then(Result::ok);
-                    match try_cancel_run(&paths, note) {
-                        Ok(outcome) => {
-                            let mut nodes = outcome.nodes_cancelled.clone();
-                            nodes.extend(outcome.nodes_already_terminal.iter().cloned());
-                            let mutated = !outcome.run_was_already_cancelled
-                                || !outcome.nodes_cancelled.is_empty();
-                            TreeAction::Cancelled { nodes, mutated }
-                        }
-                        Err(taskfleet_core::Error::RunAlreadyTerminal { status }) => {
-                            entries[idx].info.status = status;
-                            TreeAction::AlreadyEnded
-                        }
-                        Err(taskfleet_core::Error::MergeInProgress { node_id }) => {
-                            TreeAction::NotStopped {
-                                reason: format!("merge_in_progress: node {node_id}"),
+                let resident_lock = if entries[idx].info.resident {
+                    Some(crate::run::resident::ResidentLock::acquire(
+                        &paths,
+                        std::time::Duration::from_secs(5),
+                    ))
+                } else {
+                    None
+                };
+                match resident_lock {
+                    Some(Err(error)) => TreeAction::NotStopped {
+                        reason: format!("{}: {}", error.code, error.message),
+                    },
+                    other => {
+                        let _guard = other.and_then(Result::ok);
+                        match try_cancel_run(&paths, note) {
+                            Ok(outcome) => {
+                                let mut nodes = outcome.nodes_cancelled.clone();
+                                nodes.extend(outcome.nodes_already_terminal.iter().cloned());
+                                let mutated = !outcome.run_was_already_cancelled
+                                    || !outcome.nodes_cancelled.is_empty();
+                                TreeAction::Cancelled { nodes, mutated }
                             }
-                        }
-                        Err(error) => {
-                            let error = from_core(error);
-                            TreeAction::NotStopped {
-                                reason: format!("{}: {}", error.code, error.message),
+                            Err(taskfleet_core::Error::RunAlreadyTerminal { status }) => {
+                                entries[idx].info.status = status;
+                                TreeAction::AlreadyEnded
+                            }
+                            Err(taskfleet_core::Error::MergeInProgress { node_id }) => {
+                                TreeAction::NotStopped {
+                                    reason: format!("merge_in_progress: node {node_id}"),
+                                }
+                            }
+                            Err(error) => {
+                                let error = from_core(error);
+                                TreeAction::NotStopped {
+                                    reason: format!("{}: {}", error.code, error.message),
+                                }
                             }
                         }
                     }
                 }
-            }
-        };
-        entries[idx].action = action;
+            };
+            entries[idx].action = action;
+            level_ids.push(id);
+        }
 
-        // The run is now closed to new runs when cancellation succeeded.
-        // Discover its children from a fresh scan, so anything published before
-        // that closure is included and anything later is refused by create.
+        // Every run in this level is now closed to new runs when cancellation
+        // succeeded. One fresh scan finds children published before that
+        // closure; children attempted later are refused by create.
         let fresh_scan = scan_runs(root)?;
         for candidate in fresh_scan {
-            let linked = candidate.created_by_run_id.as_ref() == Some(&id)
-                || candidate.parent_run_id.as_ref() == Some(&id);
-            if linked && candidate.run_id != id && !by_id.contains_key(&candidate.run_id) {
+            let linked = level_ids.iter().any(|id| {
+                candidate.created_by_run_id.as_ref() == Some(id)
+                    || candidate.parent_run_id.as_ref() == Some(id)
+            });
+            if linked && !by_id.contains_key(&candidate.run_id) {
                 let new_idx = entries.len();
                 by_id.insert(candidate.run_id.clone(), new_idx);
                 entries.push(TreeEntry {
                     info: candidate,
-                    depth: entries[idx].depth + 1,
+                    depth: child_depth,
                     action: TreeAction::AlreadyEnded,
                 });
                 queue.push_back(new_idx);

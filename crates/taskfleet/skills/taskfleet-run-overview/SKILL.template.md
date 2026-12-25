@@ -460,8 +460,11 @@ rather than their category, decides how much care each deserves.
   closed to new starts before its worker is stopped, and the reply lists each
   run with its title and outcome (`stopped`, `already_ended`, or `not_stopped`).
   It exits non-zero while any run is not stopped, repeating converges, and
-  `--dry-run` shows the tree without changing it. Cancelling costs nothing but
-  the worker's remaining time.
+  `--dry-run` shows the tree without changing it. Cancel refuses with
+  `merge_in_progress` while a merge transaction is pending, including while its
+  driver waits for the merge lock; after the merge lands or its dead driver is
+  recovered, repeat the cancel. Cancelling costs nothing but the worker's
+  remaining time.
 - `run reattach` only restarts a supervisor. `run salvage` changes the source
   branch, which is the sanctioned way to land work; `--dry-run` shows what it
   would do first. Never finish a run with raw git in its place.

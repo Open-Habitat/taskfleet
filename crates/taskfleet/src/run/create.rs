@@ -1422,6 +1422,12 @@ pub fn run(mut args: Args<'_>) -> Result<(), CliError> {
             created_by_run_id.as_ref(),
             parent_run_id_typed.as_ref(),
         ) {
+            if published_and_cancelled(&error) {
+                if let Some(guard) = reservation.as_mut() {
+                    guard.disarm();
+                }
+                return Err(error);
+            }
             let _ = std::fs::remove_dir_all(&staging_dir);
             return Err(error);
         }
@@ -1644,6 +1650,12 @@ pub fn run(mut args: Args<'_>) -> Result<(), CliError> {
                 created_by_run_id.as_ref(),
                 parent_run_id_typed.as_ref(),
             ) {
+                if published_and_cancelled(&error) {
+                    if let Some(guard) = reservation.as_mut() {
+                        guard.disarm();
+                    }
+                    return Err(error);
+                }
                 cleanup_staging(reservation.as_mut());
                 return Err(error);
             }
@@ -1785,6 +1797,17 @@ pub fn run(mut args: Args<'_>) -> Result<(), CliError> {
     ) {
         if let Ok(pid) = u32::try_from(outcome.agent_pid_hint) {
             let _ = super::worker::stop_identified_worker(pid, &outcome.agent_start_identity);
+        }
+        if published_and_cancelled(&error) {
+            // The child was published and immediately cancelled by the
+            // secondary relation closing; keep its preserved work rather than
+            // rolling back a public cancelled run.
+            outcome.commit();
+            agent_launcher.cleanup_private_session();
+            if let Some(guard) = reservation.as_mut() {
+                guard.disarm();
+            }
+            return Err(error);
         }
         return Err(abort_unpublished(outcome, error, reservation.as_mut()));
     }
@@ -2146,7 +2169,13 @@ fn ensure_create_links_open(
             continue;
         }
         seen.push(id);
-        let paths = resolve_relation_paths(id)?;
+        let paths = match resolve_relation_paths(id) {
+            Ok(paths) => paths,
+            // A missing parent keeps the existing parent_not_found check below
+            // in charge of its error code; other lookup failures stay loud.
+            Err(error) if error.code == "run_not_found" => continue,
+            Err(error) => return Err(error),
+        };
         let manifest = taskfleet_core::RunLock::with_shared_lock(&paths.lock(), || {
             taskfleet_core::read_manifest_opt(&paths)
         })
@@ -2156,12 +2185,12 @@ fn ensure_create_links_open(
     Ok(())
 }
 
-/// Publish a staged run only while every recorded creator relation is still
-/// live, holding a shared lock on the primary relation across the rename.
-/// Cancellation takes that run's exclusive lock to mark it terminal, so a
+/// Publish a staged run only while every recorded creator relation is not
+/// cancelled, holding a shared lock on the primary relation across the rename.
+/// Cancellation takes that run's exclusive lock to mark it cancelled, so a
 /// child create and a tree cancel have exactly two orders: publish first (the
 /// child is durable before the cancel scans children) or cancel first (this
-/// check sees terminal and refuses; no child is published).
+/// check sees cancelled and refuses; no child is published).
 fn publish_staging_run_if_open(
     staging_dir: &Path,
     child_dir: &Path,
@@ -2179,17 +2208,70 @@ fn publish_staging_run_if_open(
     check_relation_open(primary_id, manifest)?;
     // A second distinct relation is read as one atomic manifest file while the
     // primary shared lock is held; never take a second run lock at once.
-    for other in [created_by, parent].into_iter().flatten() {
-        if other == primary_id {
-            continue;
-        }
+    let secondary = [created_by, parent]
+        .into_iter()
+        .flatten()
+        .find(|other| *other != primary_id);
+    if let Some(other) = secondary {
         let paths = resolve_relation_paths(other)?;
         let manifest = taskfleet_core::read_manifest_opt(&paths).map_err(from_core)?;
         check_relation_open(other, manifest)?;
     }
     publish_staging_run(staging_dir, child_dir)?;
     drop(guard);
+    // When the two recorded relations differ, the secondary was checked
+    // without holding its lock. Recheck it under its own shared lock now that
+    // the child is public: a cancel of the secondary that closed it before its
+    // child scan reaches this child either sees it (published before the scan)
+    // or left it Cancelled for this recheck to stop here.
+    if let Some(other) = secondary {
+        let paths = resolve_relation_paths(other)?;
+        let guard = taskfleet_core::RunLock::acquire_shared(&paths.lock()).map_err(from_core)?;
+        let manifest = taskfleet_core::read_manifest_opt(&paths).map_err(from_core)?;
+        let closed = check_relation_open(other, manifest).is_err();
+        drop(guard);
+        if closed {
+            if let Some(child_id) = child_dir
+                .file_name()
+                .and_then(|name| name.to_str())
+                .and_then(|name| RunId::parse_str(name).ok())
+            {
+                let child_paths = taskfleet_core::RunPaths::from_validated(
+                    child_dir.to_path_buf(),
+                    child_id.clone(),
+                )
+                .map_err(from_core)?;
+                let _ =
+                    taskfleet_core::cancel_run(&child_paths, Some("creator closed during create"));
+                return Err(CliError::user(
+                    "run_closed",
+                    format!("run {other} is cancelled; it is closed to new runs"),
+                )
+                .with_invalid_value(other.as_str())
+                .with_expected(json!(["pending", "running", "blocked"]))
+                .with_details(json!({
+                    "run_id": child_id,
+                    "published_and_cancelled": true,
+                })));
+            }
+            return Err(CliError::user(
+                "run_closed",
+                format!("run {other} is cancelled; it is closed to new runs"),
+            )
+            .with_invalid_value(other.as_str())
+            .with_expected(json!(["pending", "running", "blocked"])));
+        }
+    }
     Ok(())
+}
+
+fn published_and_cancelled(error: &CliError) -> bool {
+    error
+        .details
+        .as_deref()
+        .and_then(|details| details.get("published_and_cancelled"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
 }
 
 /// Atomically publish a fully materialized staging run into the public run
