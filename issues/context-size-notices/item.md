@@ -3,11 +3,12 @@ created: 2026-12-24
 updated: 2026-12-25
 type: feature
 reporter: jari
-status: open
+status: done
 priority: normal
 lane: worker-handoff
 lane_seq: 30
 preparation: ready
+closed: 2026-12-25
 ---
 
 # Tell the parent agent when a worker's context passes a size threshold
@@ -52,3 +53,9 @@ Agreed with the maintainer on 24 December. This settles the handoff's design; ea
 - **Claude workers accept steering messages while they work.** Only workers that Taskfleet starts, and those workers are kept from sending messages to other sessions. The setting does not tell senders apart: any program of the same user could steer such a worker.
 
 Order: the ready-made task texts, messages to Claude workers with a receipt and a guard against repeats, creating a successor with one command, then the size notice.
+
+## Resolution
+
+### 2026-12-25T04:09:28Z · @issuectl
+
+Shipped in 0.36.0.
