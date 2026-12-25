@@ -27,6 +27,16 @@ pub enum Error {
         node_id: String,
     },
 
+    /// A cancel found a dead merge driver's transaction but Git could not
+    /// decide whether the merge landed, so the transaction stays preserved.
+    #[error(
+        "merge transaction on node {node_id} could not be verified; inspect the worktree and source repository before cancelling"
+    )]
+    MergeRecoveryUnverifiable {
+        /// The node whose merge transaction could not be verified.
+        node_id: String,
+    },
+
     /// A per-node [`cancel_node`](crate::cancel_node) named a node id the run's
     /// event log never introduced (no `node.created`). The node set is derived
     /// from the source-of-truth log — not the `nodes/*.json` projections — so a

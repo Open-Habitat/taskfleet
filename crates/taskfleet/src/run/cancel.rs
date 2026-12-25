@@ -198,7 +198,7 @@ pub fn run(
                     "--settlement-key is only for caller-owned runs",
                 ));
             }
-            if with_children && !m.transport.is_terminal() {
+            if (with_children || dry_run) && !m.transport.is_terminal() {
                 return Err(CliError::user(
                     "with_children_unsupported",
                     "--with-children supports terminal transport runs only",
@@ -672,10 +672,27 @@ fn try_cancel_run(
                 super::merge_recovery::recover_node(paths, &node, &git)
             });
             match recovery {
-                Some(
-                    super::merge_recovery::Recovery::DriverAlive
-                    | super::merge_recovery::Recovery::CannotVerify,
-                ) => Err(taskfleet_core::Error::MergeInProgress { node_id }),
+                Some(super::merge_recovery::Recovery::DriverAlive) => {
+                    Err(taskfleet_core::Error::MergeInProgress { node_id })
+                }
+                Some(super::merge_recovery::Recovery::CannotVerify) => {
+                    Err(taskfleet_core::Error::MergeRecoveryUnverifiable { node_id })
+                }
+                Some(super::merge_recovery::Recovery::Completed) => {
+                    // Recovery completed a landed merge. Do not append a
+                    // cancelled run status over an all-Done batch.
+                    let statuses = taskfleet_core::read_node_statuses(paths)?;
+                    if taskfleet_core::aggregate_terminal_status(
+                        statuses.into_iter().map(|(_, status)| status),
+                    ) == Some(Status::Done)
+                    {
+                        Err(taskfleet_core::Error::RunAlreadyTerminal {
+                            status: Status::Done,
+                        })
+                    } else {
+                        cancel_run(paths, note)
+                    }
+                }
                 Some(_) | None => cancel_run(paths, note),
             }
         }
@@ -692,9 +709,11 @@ fn try_cancel_node(
         Err(taskfleet_core::Error::MergeInProgress { node_id: pending }) => {
             let git = crate::supervise::cleanup::git_bin();
             match super::merge_recovery::recover_node(paths, node_id, &git) {
-                super::merge_recovery::Recovery::DriverAlive
-                | super::merge_recovery::Recovery::CannotVerify => {
+                super::merge_recovery::Recovery::DriverAlive => {
                     Err(taskfleet_core::Error::MergeInProgress { node_id: pending })
+                }
+                super::merge_recovery::Recovery::CannotVerify => {
+                    Err(taskfleet_core::Error::MergeRecoveryUnverifiable { node_id: pending })
                 }
                 _ => cancel_node(paths, node_id, note),
             }
@@ -808,6 +827,18 @@ fn run_tree(
         for (info, depth) in tree {
             let ended = info.status.is_terminal();
             all_ended &= ended;
+            let refusal = if ended {
+                None
+            } else {
+                tree_admission_reason(&info).map(str::to_string)
+            };
+            let outcome = if ended {
+                "already_ended"
+            } else if refusal.is_some() {
+                "not_stopped"
+            } else {
+                "would_stop"
+            };
             runs.push(TreeRunOutcome {
                 run_id: info.run_id.to_string(),
                 title: info.title,
@@ -815,9 +846,9 @@ fn run_tree(
                 parent_run_id: info.parent_run_id.map(|id| id.to_string()),
                 created_by_run_id: info.created_by_run_id.map(|id| id.to_string()),
                 status: status_kebab(info.status).to_string(),
-                outcome: if ended { "already_ended" } else { "would_stop" },
+                outcome,
                 proven_ended: ended,
-                reason: None,
+                reason: refusal,
             });
         }
         let payload = CancelTreePayload {
@@ -901,6 +932,11 @@ fn run_tree(
                                     reason: format!("merge_in_progress: node {node_id}"),
                                 }
                             }
+                            Err(taskfleet_core::Error::MergeRecoveryUnverifiable { node_id }) => {
+                                TreeAction::NotStopped {
+                                    reason: format!("merge_recovery_unverifiable: node {node_id}"),
+                                }
+                            }
                             Err(error) => {
                                 let error = from_core(error);
                                 TreeAction::NotStopped {
@@ -971,7 +1007,15 @@ fn run_tree(
     let mut runs = Vec::new();
     let mut complete = true;
     for entry in &entries {
-        let status = read_scanned(&entry.info.paths)?.map_or(entry.info.status, |info| info.status);
+        let fresh_status =
+            read_scanned(&entry.info.paths)?.map_or(entry.info.status, |info| info.status);
+        let status = if matches!(entry.action, TreeAction::AlreadyEnded)
+            && entry.info.status.is_terminal()
+        {
+            entry.info.status
+        } else {
+            fresh_status
+        };
         let (outcome, proven_ended, reason) = match &entry.action {
             TreeAction::Stopped => ("stopped", true, None),
             TreeAction::AlreadyEnded => ("already_ended", true, None),

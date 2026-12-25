@@ -2003,6 +2003,11 @@ pub fn from_core(err: taskfleet_core::Error) -> CliError {
             let node_id = node_id.clone();
             CliError::user("merge_in_progress", err.to_string()).with_invalid_value(node_id)
         }
+        taskfleet_core::Error::MergeRecoveryUnverifiable { ref node_id } => {
+            let node_id = node_id.clone();
+            CliError::user("merge_recovery_unverifiable", err.to_string())
+                .with_invalid_value(node_id)
+        }
         other => CliError::system("io_error", other.to_string()),
     }
 }

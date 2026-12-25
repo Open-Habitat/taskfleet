@@ -1526,6 +1526,9 @@ pub fn run(mut args: Args<'_>) -> Result<(), CliError> {
                 parent_run_id_typed.as_ref(),
             )
             .map_err(|error| {
+                if published_and_cancelled(&error) {
+                    return error;
+                }
                 error.with_details(json!({
                     "run_id": run_id,
                     "staging_dir": staging_dir,
