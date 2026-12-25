@@ -67,9 +67,10 @@ use crate::projections::{read_manifest_opt, read_node_opt, write_manifest, write
 use crate::report::ReportOrigin;
 use crate::schema::{
     AgentOwner, CallerPiLifecycle, CallerPiSession, CallerPiState, CallerSettlementIntent,
-    ChildRef, ClaudeInbox, Event, EvidenceStatus, IdValidationError, Kind, Lifecycle, Manifest,
-    MergeTxn, ModelRefusal, ModelRefusalLaunch, Node, NodeId, ResidentPolicy, RoundLanding,
-    RoundReport, RunId, Status, TmuxIdentity, WorkerEvidence, WorkerExit, STATE_SCHEMA_VERSION,
+    ChildRef, ClaudeInbox, ClaudeTranscript, ContextObservation, Event, EvidenceStatus,
+    IdValidationError, Kind, Lifecycle, Manifest, MergeTxn, ModelRefusal, ModelRefusalLaunch, Node,
+    NodeContext, NodeId, ResidentPolicy, RoundLanding, RoundReport, RunId, Status, TmuxIdentity,
+    WorkerEvidence, WorkerExit, STATE_SCHEMA_VERSION,
 };
 
 /// Map an id-validation failure on an event-sourced id to a [`CorruptEventLog`]
@@ -326,6 +327,9 @@ pub(crate) fn reduce_event_to_ops(paths: &RunPaths, ev: &Event) -> Result<Vec<Pr
         crate::structured::ATTEMPT_CONTROL => structured::reduce_control(paths, ev),
         crate::structured::delivery::EVENT => structured::reduce_delivery(paths, ev),
         "worker.claude_inbox" => reduce_worker_claude_inbox(paths, ev),
+        "worker.claude_transcript" => reduce_worker_claude_transcript(paths, ev),
+        "worker.context" => reduce_worker_context(paths, ev),
+        "node.context_notice" => reduce_node_context_notice(paths, ev),
         "worker.evidence.archived" => reduce_worker_evidence_archived(paths, ev),
         "worker.evidence.failed" => reduce_worker_evidence_failed(paths, ev),
         "worker.display.retained" => reduce_worker_display_retained(paths, ev),
@@ -1175,6 +1179,234 @@ fn reduce_worker_claude_inbox(paths: &RunPaths, ev: &Event) -> Result<Vec<Projec
     Ok(vec![ProjectionOp::Node(n)])
 }
 
+/// Parse a required u32 event field.
+fn want_u32(events_path: &Path, ev: &Event, d: &Value, field: &str) -> Result<u32> {
+    d.get(field)
+        .and_then(Value::as_u64)
+        .and_then(|raw| u32::try_from(raw).ok())
+        .ok_or_else(|| Error::CorruptEventLog {
+            path: events_path.to_path_buf(),
+            reason: format!("event seq={} missing/invalid `{field}` u32", ev.seq),
+        })
+}
+
+/// Parse a required u64 event field.
+fn want_u64(events_path: &Path, ev: &Event, d: &Value, field: &str) -> Result<u64> {
+    d.get(field)
+        .and_then(Value::as_u64)
+        .ok_or_else(|| Error::CorruptEventLog {
+            path: events_path.to_path_buf(),
+            reason: format!("event seq={} missing/invalid `{field}` u64", ev.seq),
+        })
+}
+
+/// Parse an optional bounded u64 event field.
+fn optional_u64(events_path: &Path, ev: &Event, d: &Value, field: &str) -> Result<Option<u64>> {
+    match d.get(field) {
+        None | Some(Value::Null) => Ok(None),
+        Some(value) => value
+            .as_u64()
+            .map(Some)
+            .ok_or_else(|| Error::CorruptEventLog {
+                path: events_path.to_path_buf(),
+                reason: format!("event seq={} `{field}` must be a u64 or null", ev.seq),
+            }),
+    }
+}
+
+/// Parse an optional bounded string event field.
+fn optional_str(
+    events_path: &Path,
+    ev: &Event,
+    d: &Value,
+    field: &str,
+    max_bytes: usize,
+) -> Result<Option<String>> {
+    match d.get(field) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(value)) if value.len() <= max_bytes && !value.contains('\0') => {
+            Ok(Some(value.clone()))
+        }
+        Some(_) => Err(Error::CorruptEventLog {
+            path: events_path.to_path_buf(),
+            reason: format!(
+                "event seq={} `{field}` must be a string of at most {max_bytes} bytes",
+                ev.seq
+            ),
+        }),
+    }
+}
+
+/// Fold `worker.claude_transcript`: the native transcript path Claude Code
+/// reported to Taskfleet's own hook for the current attempt and session.
+fn reduce_worker_claude_transcript(paths: &RunPaths, ev: &Event) -> Result<Vec<ProjectionOp>> {
+    let events_path = paths.events();
+    let node_id = require_envelope_node_id(&events_path, ev)?;
+    let d = &ev.data;
+    let attempt = want_u32(&events_path, ev, d, "attempt")?;
+    let session_id = want_str(&events_path, ev, d, "session_id")?;
+    let path = want_str(&events_path, ev, d, "path")?;
+    if path.is_empty()
+        || path.len() > 4096
+        || !path.starts_with('/')
+        || path.chars().any(char::is_control)
+    {
+        return Err(Error::CorruptEventLog {
+            path: events_path,
+            reason: format!(
+                "event seq={} transcript path must be an absolute path without control characters",
+                ev.seq
+            ),
+        });
+    }
+    let Some(mut n) = read_node_opt(paths, &node_id)? else {
+        return Ok(vec![]);
+    };
+    if n.status.is_terminal()
+        || n.worker_exit.is_some()
+        || n.retry_attempts != attempt
+        || n.claude_session_id.as_deref() != Some(session_id)
+    {
+        return Ok(vec![]);
+    }
+    if n.claude_transcript.as_ref().is_some_and(|recorded| {
+        recorded.attempt == attempt && recorded.session_id == session_id && recorded.path == path
+    }) {
+        return Ok(vec![]);
+    }
+    n.claude_transcript = Some(ClaudeTranscript {
+        attempt,
+        session_id: session_id.to_string(),
+        path: path.to_string(),
+    });
+    n.updated_at = ev.ts;
+    Ok(vec![ProjectionOp::Node(n)])
+}
+
+/// Fold `worker.context`: one bounded model-context observation for the
+/// current attempt. Older attempts and terminal nodes are clean no-ops.
+fn reduce_worker_context(paths: &RunPaths, ev: &Event) -> Result<Vec<ProjectionOp>> {
+    let events_path = paths.events();
+    let node_id = require_envelope_node_id(&events_path, ev)?;
+    let d = &ev.data;
+    let attempt = want_u32(&events_path, ev, d, "attempt")?;
+    let tokens = want_u64(&events_path, ev, d, "tokens")?;
+    if tokens > 10_000_000_000 {
+        return Err(Error::CorruptEventLog {
+            path: events_path,
+            reason: format!("event seq={} tokens out of range", ev.seq),
+        });
+    }
+    let window = optional_u64(&events_path, ev, d, "window")?;
+    if window.is_some_and(|value| value == 0 || value > 10_000_000_000) {
+        return Err(Error::CorruptEventLog {
+            path: events_path,
+            reason: format!("event seq={} window out of range", ev.seq),
+        });
+    }
+    let model = optional_str(&events_path, ev, d, "model", 256)?;
+    let turns = optional_u64(&events_path, ev, d, "turns")?;
+    let observed_at = optional_ts(d, "observed_at", &events_path, ev)?.unwrap_or(ev.ts);
+    let compacted_from_hint = optional_u64(&events_path, ev, d, "compacted_from")?;
+    let Some(mut n) = read_node_opt(paths, &node_id)? else {
+        return Ok(vec![]);
+    };
+    if n.status.is_terminal() || n.worker_exit.is_some() || n.retry_attempts != attempt {
+        return Ok(vec![]);
+    }
+    let prior = n
+        .context
+        .as_deref()
+        .filter(|context| context.attempt == attempt)
+        .cloned();
+    let mut observations = prior
+        .as_ref()
+        .map_or_default(|context| context.observations.clone());
+    let prior_peak = observations
+        .iter()
+        .map(|observation| observation.tokens)
+        .chain(prior.as_ref().map(|context| context.tokens))
+        .max();
+    if observations
+        .last()
+        .is_none_or(|last| last.tokens != tokens || last.at != observed_at)
+    {
+        observations.push(ContextObservation {
+            at: observed_at,
+            tokens,
+        });
+    }
+    if observations.len() > 32 {
+        let excess = observations.len() - 32;
+        observations.drain(..excess);
+    }
+    let explicit_drop = compacted_from_hint.filter(|from| *from > tokens);
+    let drop_from = explicit_drop.or_else(|| {
+        prior_peak.filter(|peak| tokens < *peak).map(|peak| {
+            prior
+                .as_ref()
+                .and_then(|context| context.compacted_from)
+                .map_or(peak, |existing| existing.max(peak))
+        })
+    });
+    let compacted_at = drop_from.map(|_| {
+        prior
+            .as_ref()
+            .filter(|context| context.compacted_from == drop_from && context.compacted_at.is_some())
+            .and_then(|context| context.compacted_at)
+            .unwrap_or(observed_at)
+    });
+    let notified_thresholds = prior
+        .as_ref()
+        .map_or_default(|context| context.notified_thresholds.clone());
+    n.context = Some(Box::new(NodeContext {
+        attempt,
+        tokens,
+        window,
+        model,
+        turns,
+        observed_at,
+        observations,
+        compacted_from: drop_from,
+        compacted_at,
+        notified_thresholds,
+    }));
+    n.updated_at = ev.ts;
+    Ok(vec![ProjectionOp::Node(n)])
+}
+
+/// Fold `node.context_notice`: record that a `run wait` delivered one
+/// threshold notice to the parent. Idempotent per threshold.
+fn reduce_node_context_notice(paths: &RunPaths, ev: &Event) -> Result<Vec<ProjectionOp>> {
+    let events_path = paths.events();
+    let node_id = require_envelope_node_id(&events_path, ev)?;
+    let d = &ev.data;
+    let attempt = want_u32(&events_path, ev, d, "attempt")?;
+    let threshold = want_u64(&events_path, ev, d, "threshold")?;
+    if threshold == 0 {
+        return Err(Error::CorruptEventLog {
+            path: events_path,
+            reason: format!("event seq={} threshold must be positive", ev.seq),
+        });
+    }
+    let Some(mut n) = read_node_opt(paths, &node_id)? else {
+        return Ok(vec![]);
+    };
+    if n.retry_attempts != attempt {
+        return Ok(vec![]);
+    }
+    let Some(context) = n.context.as_deref_mut().filter(|c| c.attempt == attempt) else {
+        return Ok(vec![]);
+    };
+    if context.notified_thresholds.contains(&threshold) {
+        return Ok(vec![]);
+    }
+    context.notified_thresholds.push(threshold);
+    context.notified_thresholds.sort_unstable();
+    n.updated_at = ev.ts;
+    Ok(vec![ProjectionOp::Node(n)])
+}
+
 fn reduce_node_created(paths: &RunPaths, ev: &Event) -> Result<Vec<ProjectionOp>> {
     let events_path = paths.events();
     // The envelope `node_id` is already a validated `NodeId` (parsed on read),
@@ -1256,6 +1488,8 @@ fn reduce_node_created(paths: &RunPaths, ev: &Event) -> Result<Vec<ProjectionOp>
         last_ask: None,
         claude_session_id: claude_session_from_data(&events_path, ev, d)?,
         claude_inbox: None,
+        claude_transcript: None,
+        context: None,
         pi_trust: optional_value(&events_path, ev, d, "pi_trust")?,
         resident: None,
     };
@@ -1568,6 +1802,8 @@ fn reduce_node_retry(paths: &RunPaths, ev: &Event) -> Result<Vec<ProjectionOp>> 
     n.evidence = worker_evidence_from_spawn_data(&events_path, ev, d)?;
     n.claude_session_id = claude_session_from_data(&events_path, ev, d)?;
     n.claude_inbox = None;
+    n.claude_transcript = None;
+    n.context = None;
     n.pi_trust = optional_value(&events_path, ev, d, "pi_trust")?;
     n.retained_display = None;
     n.retention_unavailable = None;

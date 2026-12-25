@@ -1226,6 +1226,64 @@ pub struct ClaudeInbox {
     pub socket: String,
 }
 
+/// One recorded context-size observation, kept for growth reporting.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ContextObservation {
+    /// When the underlying model call was recorded or observed.
+    pub at: Timestamp,
+    /// Context tokens at that observation.
+    pub tokens: u64,
+}
+
+/// Last observed model context size and delivered notice thresholds for a
+/// worker attempt. Optional and additive on state schema 5.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NodeContext {
+    /// Worker attempt this observation belongs to.
+    pub attempt: u32,
+    /// Current context size in tokens: the last model call's input, cache read,
+    /// cache write and output together.
+    pub tokens: u64,
+    /// Model context window when the harness or configuration names one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window: Option<u64>,
+    /// Model identifier reported by the native session, when present.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// Assistant turns found in the bounded session tail, when counted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turns: Option<u64>,
+    /// Observation timestamp of the current token count.
+    pub observed_at: Timestamp,
+    /// Bounded recent observations used to report growth over a recent while.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub observations: Vec<ContextObservation>,
+    /// Size before the most recent compaction while the current size remains
+    /// below that earlier peak.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compacted_from: Option<u64>,
+    /// Observation time of the compaction-backed drop, when active.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compacted_at: Option<Timestamp>,
+    /// Threshold token values already delivered by a `run wait` notice.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub notified_thresholds: Vec<u64>,
+}
+
+/// Claude native transcript path recorded from the harness hook payload.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ClaudeTranscript {
+    /// Worker attempt that recorded the path.
+    pub attempt: u32,
+    /// Launcher-assigned Claude session that owns the transcript.
+    pub session_id: String,
+    /// Absolute path reported by Claude Code to its own hook.
+    pub path: String,
+}
+
 /// Durable identity of one inert completed-worker display.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct RetainedDisplay {
@@ -1566,6 +1624,14 @@ pub struct Node {
     /// Absent before the first hook, in bare mode, and for older runs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub claude_inbox: Option<ClaudeInbox>,
+    /// Last observed model context size for the current worker attempt.
+    /// Optional and additive on state schema 5; older writers may drop it,
+    /// which only falls back to reporting the size as unknown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context: Option<Box<NodeContext>>,
+    /// Claude native transcript path reported to Taskfleet's own hook.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claude_transcript: Option<ClaudeTranscript>,
     /// Pi trust resolution at the latest recorded worker launch, not a live store lookup.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pi_trust: Option<PiTrustDecision>,
