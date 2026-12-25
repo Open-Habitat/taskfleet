@@ -93,7 +93,7 @@ fn wait_outcome(home: &TempDir, run_id: &str, want_exit: i32) -> Value {
 }
 
 #[test]
-fn wait_reports_each_threshold_once_and_survives_new_waits() {
+fn wait_reports_the_highest_pending_notice_and_marks_lower_ones_given() {
     let home = TestHome::new();
     std::fs::write(
         home.path().join("config.toml"),
@@ -117,8 +117,8 @@ fn wait_reports_each_threshold_once_and_survives_new_waits() {
     assert_eq!(row["context_size"]["known"], false);
     assert!(row["context_size"]["tokens"].is_null());
 
-    // Passing both thresholds while nobody waits: the next waits deliver each
-    // threshold once, in order, and then wait no longer returns for them.
+    // Passing both thresholds while nobody waits: one wait reports the
+    // highest and counts the lower one as given, so the next wait is silent.
     event_create(
         &home,
         &run_id,
@@ -132,18 +132,12 @@ fn wait_reports_each_threshold_once_and_survives_new_waits() {
     let first = wait_outcome(&home, &run_id, 5);
     assert_eq!(first["data"]["outcome"], "context-size");
     let notice = &first["data"]["runs"][0]["context_size_notice"];
-    assert_eq!(notice["threshold"], 1000);
+    assert_eq!(notice["kind"], "size");
+    assert_eq!(notice["threshold"], 2000);
     assert_eq!(notice["tokens"], 2500);
     assert_eq!(notice["model"], "provider/model");
     assert_eq!(notice["turns"], 3);
     assert!(notice["last_commit_at"].is_null());
-
-    let second = wait_outcome(&home, &run_id, 5);
-    assert_eq!(second["data"]["outcome"], "context-size");
-    assert_eq!(
-        second["data"]["runs"][0]["context_size_notice"]["threshold"],
-        2000
-    );
 
     let mut timed = bin(&home);
     timed.args([
@@ -155,8 +149,46 @@ fn wait_reports_each_threshold_once_and_survives_new_waits() {
         "--timeout",
         "300ms",
     ]);
-    let third = run_exit(&mut timed, 2);
-    assert_eq!(third["data"]["outcome"], "timed-out");
+    let second = run_exit(&mut timed, 2);
+    assert_eq!(second["data"]["outcome"], "timed-out");
+}
+
+#[test]
+fn known_large_window_reports_a_last_notice_besides_lower_thresholds() {
+    let home = TestHome::new();
+    std::fs::write(
+        home.path().join("config.toml"),
+        "[context]\nthresholds = [1000, 2000]\n[context.windows]\n\"provider/model\" = 10000\n",
+    )
+    .unwrap();
+    let run_id = create_skip(&home, "large window context");
+    event_create(&home, &run_id, "node.created", json!({"kind": "spinoff"}));
+    event_create(
+        &home,
+        &run_id,
+        "worker.context",
+        context_event(9000, "2026-12-24T12:00:00Z"),
+    );
+    let first = wait_outcome(&home, &run_id, 5);
+    assert_eq!(first["data"]["outcome"], "context-size");
+    let notice = &first["data"]["runs"][0]["context_size_notice"];
+    assert_eq!(notice["kind"], "window-end");
+    assert_eq!(notice["threshold"], 8500);
+    assert_eq!(notice["window"], 10000);
+    assert_eq!(notice["tokens"], 9000);
+
+    let mut timed = bin(&home);
+    timed.args([
+        "--output",
+        "json",
+        "run",
+        "wait",
+        &run_id,
+        "--timeout",
+        "300ms",
+    ]);
+    let second = run_exit(&mut timed, 2);
+    assert_eq!(second["data"]["outcome"], "timed-out");
 }
 
 #[test]
@@ -272,9 +304,11 @@ fn scripted_pi_worker_crosses_two_thresholds() {
     let tools = NativeSpawnTools::new();
     let scratch = TempDir::new().unwrap();
     let worker = scratch.path().join("pi-worker.sh");
+    let gate = scratch.path().join("pi-gate");
     executable(
         &worker,
-        r#"#!/bin/sh
+        &format!(
+            r#"#!/bin/sh
 session=
 while [ "$#" -gt 0 ]; do
   case "$1" in
@@ -282,11 +316,13 @@ while [ "$#" -gt 0 ]; do
     *) shift ;;
   esac
 done
-printf '%s\n' '{"type":"message","id":"a1","timestamp":"2026-12-24T12:00:00Z","message":{"role":"assistant","provider":"p","model":"m","usage":{"input":100,"output":20,"cacheRead":20,"cacheWrite":10},"stopReason":"stop"}}' >> "$session"
-sleep 1
-printf '%s\n' '{"type":"message","id":"a2","timestamp":"2026-12-24T12:01:00Z","message":{"role":"assistant","provider":"p","model":"m","usage":{"input":200,"output":30,"cacheRead":10,"cacheWrite":10},"stopReason":"stop"}}' >> "$session"
+printf '%s\n' '{{"type":"message","id":"a1","timestamp":"2026-12-24T12:00:00Z","message":{{"role":"assistant","provider":"p","model":"m","usage":{{"input":100,"output":20,"cacheRead":20,"cacheWrite":10}},"stopReason":"stop"}}}}' >> "$session"
+while [ ! -f "{gate}" ]; do sleep 0.1; done
+printf '%s\n' '{{"type":"message","id":"a2","timestamp":"2026-12-24T12:01:00Z","message":{{"role":"assistant","provider":"p","model":"m","usage":{{"input":200,"output":30,"cacheRead":10,"cacheWrite":10}},"stopReason":"stop"}}}}' >> "$session"
 sleep 60
 "#,
+            gate = gate.display()
+        ),
     );
     std::fs::write(
         home.path().join("config.toml"),
@@ -309,13 +345,14 @@ thresholds = [100, 200]
     let run_id = native_create(&home, &tools, &worktree, "scripted pi context");
     let first = wait_outcome(&home, &run_id, 5);
     assert_eq!(first["data"]["outcome"], "context-size");
-    assert_eq!(
-        first["data"]["runs"][0]["context_size_notice"]["threshold"],
-        100
-    );
+    let notice = &first["data"]["runs"][0]["context_size_notice"];
+    assert_eq!(notice["kind"], "size");
+    assert_eq!(notice["threshold"], 100);
+    std::fs::write(&gate, "next").unwrap();
     let second = wait_outcome(&home, &run_id, 5);
     assert_eq!(second["data"]["outcome"], "context-size");
     let notice = &second["data"]["runs"][0]["context_size_notice"];
+    assert_eq!(notice["kind"], "size");
     assert_eq!(notice["threshold"], 200);
     assert_eq!(notice["tokens"], 250);
     assert_eq!(notice["model"], "p/m");
@@ -334,9 +371,12 @@ fn scripted_claude_worker_crosses_two_thresholds() {
     let scratch = TempDir::new().unwrap();
     let transcript = scratch.path().join("claude-session.jsonl");
     let worker = scratch.path().join("claude-worker.sh");
+    let start_gate = scratch.path().join("claude-start-gate");
+    let gate = scratch.path().join("claude-gate");
     executable(
         &worker,
-        r#"#!/bin/sh
+        &format!(
+            r#"#!/bin/sh
 settings=
 sid=
 while [ "$#" -gt 0 ]; do
@@ -346,21 +386,25 @@ while [ "$#" -gt 0 ]; do
     *) shift ;;
   esac
 done
-extract() {
+extract() {{
   printf '%s' "$settings" | sed -n "s/.*'--$1' '\\([^']*\\)'.*/\\1/p"
-}
+}}
 run_id=$(extract run-id)
 node_id=$(extract node-id)
 attempt=$(extract attempt)
 state_root=$(extract state-root)
+while [ ! -f "{start_gate}" ]; do sleep 0.1; done
 : > "$CTX_CLAUDE_TRANSCRIPT"
-printf '%s\n' '{"type":"assistant","timestamp":"2026-12-24T12:00:00Z","message":{"role":"assistant","model":"claude-fixture","usage":{"input_tokens":100,"output_tokens":20,"cache_read_input_tokens":20,"cache_creation_input_tokens":10}}}' >> "$CTX_CLAUDE_TRANSCRIPT"
-printf '{"session_id":"%s","hook_event_name":"SessionStart","transcript_path":"%s"}\n' "$sid" "$CTX_CLAUDE_TRANSCRIPT" | "$CTX_BIN" claude-hook --state-root "$state_root" --run-id "$run_id" --node-id "$node_id" --attempt "$attempt" --session-id "$sid" --inbox-accept
-sleep 1
-printf '%s\n' '{"type":"assistant","timestamp":"2026-12-24T12:01:00Z","message":{"role":"assistant","model":"claude-fixture","usage":{"input_tokens":200,"output_tokens":30,"cache_read_input_tokens":10,"cache_creation_input_tokens":10}}}' >> "$CTX_CLAUDE_TRANSCRIPT"
-printf '{"session_id":"%s","hook_event_name":"Stop","transcript_path":"%s"}\n' "$sid" "$CTX_CLAUDE_TRANSCRIPT" | "$CTX_BIN" claude-hook --state-root "$state_root" --run-id "$run_id" --node-id "$node_id" --attempt "$attempt" --session-id "$sid" --inbox-accept
+printf '%s\n' '{{"type":"assistant","timestamp":"2026-12-24T12:00:00Z","message":{{"role":"assistant","model":"claude-fixture","usage":{{"input_tokens":100,"output_tokens":20,"cache_read_input_tokens":20,"cache_creation_input_tokens":10}}}}}}' >> "$CTX_CLAUDE_TRANSCRIPT"
+printf '{{"session_id":"%s","hook_event_name":"SessionStart","transcript_path":"%s"}}\n' "$sid" "$CTX_CLAUDE_TRANSCRIPT" | "$CTX_BIN" claude-hook --state-root "$state_root" --run-id "$run_id" --node-id "$node_id" --attempt "$attempt" --session-id "$sid" --inbox-accept
+while [ ! -f "{gate}" ]; do sleep 0.1; done
+printf '%s\n' '{{"type":"assistant","timestamp":"2026-12-24T12:01:00Z","message":{{"role":"assistant","model":"claude-fixture","usage":{{"input_tokens":200,"output_tokens":30,"cache_read_input_tokens":10,"cache_creation_input_tokens":10}}}}}}' >> "$CTX_CLAUDE_TRANSCRIPT"
+printf '{{"session_id":"%s","hook_event_name":"Stop","transcript_path":"%s"}}\n' "$sid" "$CTX_CLAUDE_TRANSCRIPT" | "$CTX_BIN" claude-hook --state-root "$state_root" --run-id "$run_id" --node-id "$node_id" --attempt "$attempt" --session-id "$sid" --inbox-accept
 sleep 60
 "#,
+            start_gate = start_gate.display(),
+            gate = gate.display()
+        ),
     );
     std::fs::write(
         home.path().join("config.toml"),
@@ -406,15 +450,17 @@ thresholds = [100, 200]
     ]);
     let created = run_ok(&mut create);
     let run_id = created["data"]["run_id"].as_str().unwrap().to_string();
+    std::fs::write(&start_gate, "go").unwrap();
     let first = wait_outcome(&home, &run_id, 5);
     assert_eq!(first["data"]["outcome"], "context-size");
-    assert_eq!(
-        first["data"]["runs"][0]["context_size_notice"]["threshold"],
-        100
-    );
+    let notice = &first["data"]["runs"][0]["context_size_notice"];
+    assert_eq!(notice["kind"], "size");
+    assert_eq!(notice["threshold"], 100);
+    std::fs::write(&gate, "next").unwrap();
     let second = wait_outcome(&home, &run_id, 5);
     assert_eq!(second["data"]["outcome"], "context-size");
     let notice = &second["data"]["runs"][0]["context_size_notice"];
+    assert_eq!(notice["kind"], "size");
     assert_eq!(notice["threshold"], 200);
     assert_eq!(notice["tokens"], 250);
     assert_eq!(notice["model"], "claude-fixture");
@@ -470,6 +516,7 @@ fn small_window_compaction_growth_and_last_commit_are_reported() {
     );
     let first = wait_outcome(&home, &run_id, 5);
     let notice = &first["data"]["runs"][0]["context_size_notice"];
+    assert_eq!(notice["kind"], "size");
     assert_eq!(notice["threshold"], 1000);
     assert_eq!(notice["window"], 4000);
     assert!(
@@ -497,6 +544,7 @@ fn small_window_compaction_growth_and_last_commit_are_reported() {
     );
     let second = wait_outcome(&home, &run_id, 5);
     let notice = &second["data"]["runs"][0]["context_size_notice"];
+    assert_eq!(notice["kind"], "window-end");
     assert_eq!(notice["threshold"], 3400);
     assert_eq!(notice["growth_tokens"], 2000);
     assert_eq!(notice["growth_secs"], 300);

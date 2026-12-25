@@ -62,8 +62,9 @@ blocking command and requires no desktop or host-specific wake extension.
 
 Read `data.outcome` and `data.runs[]`: timeout is not completion, and attention,
 stall, awaiting-input, a worker's question, or `context-size` (exit `5`, a live
-worker passed a context-size threshold; `context_size_notice` names the size,
-window, model, growth, turns and last commit) can settle a wait without a
+worker reached an unreported size threshold or the last notice at 85% of a known
+window; `context_size_notice.kind` is `size` or `window-end`, and it names the
+size, window, model, growth, turns and last commit) can settle a wait without a
 terminal success. A `context-size` wake does not stop or limit the worker and is
 neither completion nor failure: decide whether to let it finish, ask it to
 commit and close, or replace it from its commits and notes, then start a new
@@ -360,12 +361,14 @@ notice (not completion and not an error), and `3` under `--fail-on-error` when
 a settled run did not finish `done`, or finished `done` without a recorded
 `run merge` (`report_only`) while still holding `preserved_work`.
 
-A `context-size` outcome (exit `5`) means a live worker first passed an
-unreported token threshold (defaults 300,000, 500,000 and 700,000; configurable
-under `[context]`). Each threshold is reported once per worker across new waits,
-other waiters and supervisor restarts; a notice nobody waited for is delivered
-to the next wait. `context_size_notice` carries `threshold`, `tokens`, `window`
-when known, `model`, `growth_tokens`, `growth_secs`,
+A `context-size` outcome (exit `5`) means a live worker reached an unreported
+token-size threshold (defaults 300,000, 500,000 and 700,000; configurable under
+`[context]`) or the one last notice at 85% of a known window. Each notice is
+reported once per worker across new waits, other waiters and supervisor restarts;
+a notice nobody waited for is delivered to the next wait. When several are
+pending, one wait reports the highest and counts the lower ones as given.
+`context_size_notice` carries `kind` (`size` or `window-end`), `threshold`,
+`tokens`, `window` when known, `model`, `growth_tokens`, `growth_secs`,
 `growth_tokens_per_minute`, `turns`, `observed_at`, `last_commit_at`,
 `compacted_from` and a `hint`. The worker keeps running untouched. Weigh the
 notice rather than reacting to size alone: token prices differ by up to a

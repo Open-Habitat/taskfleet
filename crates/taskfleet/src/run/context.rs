@@ -4,9 +4,10 @@
 //! The supervisor observes the live native session on its existing tick and
 //! records `worker.context` events, so read surfaces only inspect the node
 //! projection and never walk session files per run. `run wait` reads that
-//! persisted observation, computes the first unreported threshold, and claims
-//! it durably with `node.context_notice` so a threshold is delivered once per
-//! worker across waits, concurrent waiters and supervisor restarts.
+//! persisted observation, finds unreported notices (configured token sizes and
+//! one last notice at 85% of any known window), reports the highest and claims
+//! all of them durably with `node.context_notice` so each is delivered once
+//! per worker across waits, concurrent waiters and supervisor restarts.
 //!
 //! Session files can be very large (the observed maximum is 149 MB) and single
 //! JSON lines can be tens of kilobytes. Reads seek to a bounded tail window and
@@ -101,10 +102,28 @@ impl ContextSizeView {
     }
 }
 
+/// What kind of context notice a threshold represents.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum NoticeKind {
+    /// A configured token-size threshold.
+    Size,
+    /// The one last notice at 85% of a known window.
+    WindowEnd,
+}
+
+/// One effective notice threshold and its kind.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EffectiveThreshold {
+    pub threshold: u64,
+    pub kind: NoticeKind,
+}
+
 /// A threshold notice delivered by `run wait`. Every field is present; null
 /// means the harness or worktree did not provide that fact.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ContextNotice {
+    pub kind: NoticeKind,
     pub threshold: u64,
     pub tokens: u64,
     pub window: Option<u64>,
@@ -120,29 +139,30 @@ pub struct ContextNotice {
     pub hint: String,
 }
 
-/// Effective thresholds for the worker's window. When the window is smaller
-/// than the largest configured threshold, thresholds at or above the window are
-/// replaced by one last notice at about 85% of the window.
+/// Effective notices for the worker's window. Any known window always gets one
+/// last notice at 85% of it, besides the configured thresholds below that
+/// point; thresholds at or above it are replaced by the last notice.
 #[must_use]
-pub fn effective_thresholds(configured: &[u64], window: Option<u64>) -> Vec<u64> {
+pub fn effective_thresholds(configured: &[u64], window: Option<u64>) -> Vec<EffectiveThreshold> {
+    let mut out = std::collections::BTreeMap::new();
     if let Some(window) = window.filter(|window| *window > 0) {
-        if configured.last().is_some_and(|largest| window < *largest) {
-            let last = (window.saturating_mul(85) / 100).max(1);
-            let mut out: Vec<u64> = configured
-                .iter()
-                .copied()
-                .filter(|threshold| *threshold < last)
-                .collect();
-            out.push(last);
-            out.sort_unstable();
-            out.dedup();
-            return out;
+        let last = (window.saturating_mul(85) / 100).max(1);
+        for threshold in configured
+            .iter()
+            .copied()
+            .filter(|threshold| *threshold < last)
+        {
+            out.insert(threshold, NoticeKind::Size);
+        }
+        out.insert(last, NoticeKind::WindowEnd);
+    } else {
+        for threshold in configured.iter().copied() {
+            out.insert(threshold, NoticeKind::Size);
         }
     }
-    let mut out = configured.to_vec();
-    out.sort_unstable();
-    out.dedup();
-    out
+    out.into_iter()
+        .map(|(threshold, kind)| EffectiveThreshold { threshold, kind })
+        .collect()
 }
 
 /// Window for this context, preferring the recorded session value and falling
@@ -157,19 +177,34 @@ pub fn context_window(
         .or_else(|| configured_window(context.model.as_deref()))
 }
 
-/// The lowest effective threshold the worker has passed that no wait has yet
-/// delivered. `window` is the resolved window (`context.window` or configured).
+/// Every effective threshold the worker has passed that no wait has yet
+/// delivered, ascending. `window` is the resolved window (`context.window` or
+/// configured).
+#[must_use]
+pub fn pending_thresholds(
+    context: &NodeContext,
+    configured: &[u64],
+    window: Option<u64>,
+) -> Vec<EffectiveThreshold> {
+    effective_thresholds(configured, window)
+        .into_iter()
+        .filter(|entry| {
+            context.tokens >= entry.threshold
+                && !context.notified_thresholds.contains(&entry.threshold)
+        })
+        .collect()
+}
+
+/// The highest pending threshold a wait reports, marking every lower pending
+/// one as given too. `window` is the resolved window (`context.window` or
+/// configured).
 #[must_use]
 pub fn next_pending_threshold(
     context: &NodeContext,
     configured: &[u64],
     window: Option<u64>,
-) -> Option<u64> {
-    effective_thresholds(configured, window)
-        .into_iter()
-        .find(|threshold| {
-            context.tokens >= *threshold && !context.notified_thresholds.contains(threshold)
-        })
+) -> Option<EffectiveThreshold> {
+    pending_thresholds(context, configured, window).pop()
 }
 
 /// Which native format a session path carries.
@@ -613,11 +648,13 @@ fn window_field(value: &Value) -> Option<u64> {
 pub fn notice(
     context: &NodeContext,
     threshold: u64,
+    kind: NoticeKind,
     window: Option<u64>,
     last_commit_at: Option<Timestamp>,
 ) -> ContextNotice {
     let (growth_tokens, growth_secs, growth_tokens_per_minute) = growth(context);
     ContextNotice {
+        kind,
         threshold,
         tokens: context.tokens,
         window,
@@ -789,6 +826,39 @@ mod tests {
     }
 
     #[test]
+    fn a_known_window_gets_a_last_notice_at_85_percent_beside_lower_thresholds() {
+        let size = |threshold| EffectiveThreshold {
+            threshold,
+            kind: NoticeKind::Size,
+        };
+        let last = |threshold| EffectiveThreshold {
+            threshold,
+            kind: NoticeKind::WindowEnd,
+        };
+        assert_eq!(
+            effective_thresholds(&DEFAULT_THRESHOLDS, Some(1_000_000)),
+            vec![size(300_000), size(500_000), size(700_000), last(850_000)]
+        );
+        assert_eq!(
+            effective_thresholds(&DEFAULT_THRESHOLDS, Some(500_000)),
+            vec![size(300_000), last(425_000)]
+        );
+        assert_eq!(
+            effective_thresholds(&DEFAULT_THRESHOLDS, Some(200_000)),
+            vec![last(170_000)]
+        );
+        // A configured threshold at or above the last notice is replaced by it.
+        assert_eq!(
+            effective_thresholds(&[850_000, 900_000], Some(1_000_000)),
+            vec![last(850_000)]
+        );
+        assert_eq!(
+            effective_thresholds(&DEFAULT_THRESHOLDS, None),
+            vec![size(300_000), size(500_000), size(700_000)]
+        );
+    }
+
+    #[test]
     fn claude_duplicate_blocks_of_one_call_count_as_one_turn() {
         let body = [
             r#"{"type":"assistant","timestamp":"2026-12-24T11:05:00Z","message":{"id":"msg_1","role":"assistant","model":"claude-fixture","usage":{"input_tokens":400,"output_tokens":50,"cache_read_input_tokens":2500,"cache_creation_input_tokens":25}}}"#,
@@ -827,22 +897,6 @@ mod tests {
     }
 
     #[test]
-    fn thresholds_fall_back_to_one_last_notice_before_a_small_window() {
-        assert_eq!(
-            effective_thresholds(&DEFAULT_THRESHOLDS, Some(1_000_000)),
-            vec![300_000, 500_000, 700_000]
-        );
-        assert_eq!(
-            effective_thresholds(&DEFAULT_THRESHOLDS, Some(500_000)),
-            vec![300_000, 425_000]
-        );
-        assert_eq!(
-            effective_thresholds(&DEFAULT_THRESHOLDS, Some(200_000)),
-            vec![170_000]
-        );
-    }
-
-    #[test]
     fn notice_reports_growth_and_unknown_fields_without_zeroes() {
         let context = NodeContext {
             attempt: 0,
@@ -865,7 +919,8 @@ mod tests {
             compacted_at: None,
             notified_thresholds: Vec::new(),
         };
-        let notice = notice(&context, 300_000, Some(1_000_000), None);
+        let notice = notice(&context, 300_000, NoticeKind::Size, Some(1_000_000), None);
+        assert_eq!(notice.kind, NoticeKind::Size);
         assert_eq!(notice.tokens, 420_000);
         assert_eq!(notice.growth_tokens, Some(120_000));
         assert_eq!(notice.growth_secs, Some(600));

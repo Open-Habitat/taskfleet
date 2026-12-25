@@ -85,8 +85,9 @@ Absent telemetry or prompt evidence is unknown, not health. This remains a plain
 blocking command and requires no desktop or host-specific wake extension.
 
 Read `data.outcome` and `data.runs[]`: timeout is not completion, and attention,
-stall, awaiting-input, a worker's question, a `context-size` threshold wake
-(exit `5`, notice in `context_size_notice`), or a startup-blocked,
+stall, awaiting-input, a worker's question, a `context-size` wake (exit `5`,
+notice in `context_size_notice` whose `kind` is `size` for a token threshold or
+`window-end` for the last notice at 85% of a known window), or a startup-blocked,
 `turn_error`, or `no_progress` worker can settle a wait without a terminal
 success. A `context-size` wake does not stop or limit the worker and is neither
 completion nor failure: decide whether to let it finish, ask it to commit and
@@ -235,8 +236,8 @@ id.
 Only when a worker's context is near its window and the remaining job is clearly
 larger than the handoff is a handoff worth it — roughly ten turns for a worker
 at 500,000 tokens. Check `run show` `data.context_size` (tokens, window, model,
-compacted state; unknown is explicit) or the `context-size_notice` fields before
-deciding. Token prices differ by up to a hundredfold between models, so a large
+compacted state; unknown is explicit) or the `context-size_notice` fields
+(`kind` `size` or `window-end`, tokens, window, model) before deciding. Token prices differ by up to a hundredfold between models, so a large
 context on a cheap worker is no reason by itself to replace it, and what matters
 most is the room left in the window when much work remains. If the whole
 remaining job is smaller, the worker finishes and merges normally and gets no

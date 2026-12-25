@@ -135,7 +135,8 @@ pub struct Config {
 }
 
 /// Context-size notice settings. Thresholds are token counts, not window
-/// shares, so a one-million-token window still gets early notices.
+/// shares, so a one-million-token window still gets early notices; any known
+/// window also gets one last notice at 85% of it.
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct ContextConfig {

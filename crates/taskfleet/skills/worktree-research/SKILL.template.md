@@ -86,8 +86,9 @@ blocking command and requires no desktop or host-specific wake extension.
 
 Read `data.outcome` and `data.runs[]`: timeout is not completion, and attention,
 stall, awaiting-input, a worker's question, or `context-size` (exit `5`, a live
-worker passed a context-size threshold; `context_size_notice` names the size,
-window, model, growth, turns and last commit) can settle a wait without a
+worker reached an unreported size threshold or the last notice at 85% of a known
+window; `context_size_notice.kind` is `size` or `window-end`, and it names the
+size, window, model, growth, turns and last commit) can settle a wait without a
 terminal success. A `context-size` wake does not stop or limit the worker and is
 neither completion nor failure: decide whether to let it finish, ask it to
 commit and close, or replace it from its commits and notes, then start a new

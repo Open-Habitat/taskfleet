@@ -2,8 +2,9 @@
 
 `run show` and `run list` carry the default worker's last observed model
 context at `data.context_size` (or `data.runs[].context_size`), and `run wait`
-returns a notice of its own when a live worker first passes an unreported token
-threshold. The worker is never stopped, compacted, limited or told anything.
+returns a notice of its own when a live worker first reaches an unreported
+size threshold or the last notice near the end of its known window. The worker
+is never stopped, compacted, limited or told anything.
 
 ## Read surface
 
@@ -60,15 +61,18 @@ thresholds = [300000, 500000, 700000]
 "provider/model" = 1000000
 ```
 
-Thresholds are token counts, not window shares. When the window is smaller than
-the largest configured threshold, the effective thresholds are the configured
-ones below 85% of the window plus one last notice at 85% of the window. Invalid
-thresholds or windows fail with `invalid_config`.
+Thresholds are token counts, not window shares. Every worker whose window is
+known also gets one last notice at 85% of it, besides the configured thresholds
+below that point; a configured threshold at or above 85% is replaced by the
+last notice. Invalid thresholds or windows fail with `invalid_config`.
 
-A live worker that first passes an unreported threshold ends a default `run
-wait` with `data.outcome: "context-size"` and exit code `5`. The per-run
-`context_size_notice` carries:
+A live worker with an unreported notice ends a default `run wait` with
+`data.outcome: "context-size"` and exit code `5`. When several notices are
+pending, one wait reports the highest and counts the lower ones as given. The
+per-run `context_size_notice` carries:
 
+- `kind`: `size` for a configured token threshold, or `window-end` for the last
+  notice at 85% of a known window;
 - `threshold`, `tokens`, `window`, `model`, `observed_at`;
 - `turns` is the count of distinct valid assistant model calls in the bounded
   tail and is null when the session is larger than the tail window;
@@ -79,12 +83,13 @@ wait` with `data.outcome: "context-size"` and exit code `5`. The per-run
 - `compacted` and `compacted_from`;
 - a one-line `hint`.
 
-Each threshold is reported once per worker attempt, across a new wait, a
-concurrent waiter, or a restarted supervisor. The notice is claimed durably in
-the node projection (`node.context_notice`) when delivered. A notice nobody
-waited for remains pending and is delivered to the next wait. After a
-compaction the size drops and the delivered thresholds are not reset, so growing
-back past an old threshold does not report it twice.
+Each notice is reported once per worker attempt, across a new wait, a
+concurrent waiter, or a restarted supervisor. The notice and every lower
+pending threshold it counts as given are claimed durably in the node projection
+(`node.context_notice`) when delivered. A notice nobody waited for remains
+pending and is delivered to the next wait. After a compaction the size drops
+and the delivered thresholds are not reset, so growing back past an old
+threshold does not report it twice.
 
 `--terminal` ignores context-size notices like other non-terminal attention,
 and `--fail-on-error` does not grade a notice as an error. The outcome is not
@@ -97,8 +102,8 @@ The notice is additive and optional in `run wait`; older callers see exit code
 `5`, which is neither `0` completion, `2` timeout, `3` settled failure nor `4`
 check-in, and `data.outcome: "context-size"` instead of a known outcome. An old
 caller must therefore treat it as non-completion and inspect `data.runs[]` or
-`run show`. `context_size` is an additive field on `run show`/`run list`; old
-callers ignore it. State schema 5 gains only optional node fields (`context`,
+`run show`. `context_size` is an additive field on `run show`/`run list`, and
+`kind` is an additive field on the notice; old callers ignore both. State schema 5 gains only optional node fields (`context`,
 `claude_transcript`); an older writer that drops them falls back to reporting
 the size as unknown and could re-report a threshold, never changing lifecycle
 or teardown authority.

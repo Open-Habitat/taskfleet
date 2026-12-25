@@ -14,7 +14,7 @@
 //! backoff. It reads the existing projections, never spawns or signals a
 //! supervisor, and mutates no lifecycle state; its only write is the durable
 //! `node.context_notice` claim when it delivers a context-size notice, so two
-//! waiters cannot both report the same threshold. The supervisor knows
+//! waiters cannot both report the same notice. The supervisor knows
 //! precisely when a run goes terminal; a future revision could subscribe to
 //! the event stream for zero-lag wakeups, but the poll already removes the
 //! whole bug class.
@@ -103,10 +103,11 @@
 //! - `1` — usage / unknown run id / internal error (a `CliError`).
 //! - `2` — `--timeout` reached before the wait condition was met.
 //! - `4` — explicit `--check-in` interval reached; condition still unmet.
-//! - `5` — a live worker passed an unreported context-size threshold; the
-//!   normal data envelope carries `data.outcome: "context-size"` and the
-//!   notice in the run outcome. Not completion, not an error, and not graded
-//!   by `--fail-on-error`.
+//! - `5` — a live worker passed an unreported context-size notice (a size
+//!   threshold or the last notice at 85% of a known window); the normal data
+//!   envelope carries `data.outcome: "context-size"` and the notice in the run
+//!   outcome. Not completion, not an error, and not graded by
+//!   `--fail-on-error`.
 //! - `3` — `--fail-on-error` and the wait condition was met but ≥1 settled
 //!   run was `failed`/`cancelled`/stalled/attention-required. A stalled or
 //!   attention-required run is still `pending`/`running`, so exit `3` can
@@ -490,7 +491,7 @@ enum Stop {
     TimedOut,
     /// Explicit interval return: the requested condition is still unmet.
     CheckIn,
-    /// A live worker first passed a context-size threshold.
+    /// A live worker reached an unreported context-size notice.
     ContextSize,
 }
 
@@ -808,7 +809,9 @@ fn wait_loop(
                 let Some(pending) = settle_now[i].context.clone() else {
                     continue;
                 };
-                if let Some(notice) = claim_context_notice(paths, &pending, context_windows)? {
+                if let Some(notice) =
+                    claim_context_notice(paths, &pending, context_thresholds, context_windows)?
+                {
                     settle_now[i].context_notice = Some(notice);
                     claimed_any = true;
                 } else {
@@ -929,10 +932,10 @@ struct Settle {
     context: Option<PendingContext>,
 }
 
-/// A live worker's unreported context threshold observed in one poll.
+/// A live worker's highest unreported context notice observed in one poll.
 #[derive(Clone)]
 struct PendingContext {
-    threshold: u64,
+    threshold: context::EffectiveThreshold,
     window: Option<u64>,
 }
 
@@ -1166,13 +1169,15 @@ fn current_settle(
     .map_err(from_core)
 }
 
-/// Durably claim one pending context threshold under the exclusive run lock.
+/// Durably claim every pending context notice under the exclusive run lock.
 /// Rechecks the current node so a concurrent waiter or a compaction that
-/// already occurred cannot duplicate a notice. Returns the built notice only
-/// when this call recorded it.
+/// already occurred cannot duplicate a notice. The highest pending notice is
+/// returned; lower pending thresholds are claimed as given with it. Returns
+/// the built notice only when this call recorded a claim.
 fn claim_context_notice(
     paths: &RunPaths,
     pending: &PendingContext,
+    thresholds: &[u64],
     windows: &std::collections::BTreeMap<String, u64>,
 ) -> Result<Option<ContextNotice>, CliError> {
     let guard = RunLock::acquire(&paths.lock()).map_err(from_core)?;
@@ -1194,39 +1199,47 @@ fn claim_context_notice(
     else {
         return Ok(None);
     };
-    let window = context::context_window(stored, |model| context::window_from_map(windows, model));
-    let still_pending =
-        context::next_pending_threshold(stored, &[pending.threshold], window.or(pending.window))
-            .is_some();
-    if !still_pending || stored.notified_thresholds.contains(&pending.threshold) {
+    let window = context::context_window(stored, |model| context::window_from_map(windows, model))
+        .or(pending.window);
+    let pending_thresholds = context::pending_thresholds(stored, thresholds, window);
+    if !pending_thresholds
+        .iter()
+        .any(|entry| entry.threshold == pending.threshold.threshold)
+    {
         return Ok(None);
     }
-    let key = format!(
-        "context-notice:{}:{}:{}:{}",
-        paths.run_id.as_str(),
-        node.node_id.as_str(),
-        node.retry_attempts,
-        pending.threshold
-    );
-    taskfleet_core::append_and_apply_unlocked(
-        &lock,
-        paths,
-        "node.context_notice",
-        Some(&node_id),
-        Some(&key),
-        serde_json::json!({
-            "attempt": node.retry_attempts,
-            "threshold": pending.threshold,
-        }),
-    )
-    .map_err(from_core)?;
+    let highest = *pending_thresholds
+        .last()
+        .expect("checked that the latched threshold is pending");
+    for entry in &pending_thresholds {
+        let key = format!(
+            "context-notice:{}:{}:{}:{}",
+            paths.run_id.as_str(),
+            node.node_id.as_str(),
+            node.retry_attempts,
+            entry.threshold
+        );
+        taskfleet_core::append_and_apply_unlocked(
+            &lock,
+            paths,
+            "node.context_notice",
+            Some(&node_id),
+            Some(&key),
+            serde_json::json!({
+                "attempt": node.retry_attempts,
+                "threshold": entry.threshold,
+            }),
+        )
+        .map_err(from_core)?;
+    }
     let context_snapshot = stored.clone();
     let worktree = node.worktree_path.clone();
     let base_sha = node.base_sha.clone();
     drop(guard);
     let notice = context::notice(
         &context_snapshot,
-        pending.threshold,
+        highest.threshold,
+        highest.kind,
         window,
         context::last_commit_at(worktree.as_deref(), base_sha.as_deref()),
     );
