@@ -13,6 +13,7 @@
 //! never load the whole file. The current context is the last model call's
 //! input, cache read, cache write and output together, not a sum over calls.
 
+use std::collections::BTreeSet;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
@@ -259,6 +260,16 @@ fn stamp(path: &Path) -> Option<SessionStamp> {
     })
 }
 
+fn observation_unchanged(context: &NodeContext, attempt: u32, sample: &ContextRead) -> bool {
+    let hint = sample.compacted_from.filter(|from| *from > sample.tokens);
+    context.attempt == attempt
+        && context.tokens == sample.tokens
+        && context.window == sample.window
+        && context.model == sample.model
+        && context.turns == sample.turns
+        && hint.is_none_or(|from| context.compacted_from == Some(from))
+}
+
 /// One supervisor tick: observe the default worker's native session when it
 /// changed and persist a `worker.context` event. Returns Ok even when nothing
 /// is readable; context observation is advisory and never blocks supervision.
@@ -305,14 +316,10 @@ pub fn supervisor_tick(
     let Some(sample) = read else {
         return Ok(());
     };
-    let unchanged = node.context.as_deref().is_some_and(|context| {
-        context.attempt == node.retry_attempts
-            && context.tokens == sample.tokens
-            && context.window == sample.window
-            && context.model == sample.model
-            && context.turns == sample.turns
-            && context.compacted_from == sample.compacted_from.filter(|from| *from > sample.tokens)
-    });
+    let unchanged = node
+        .context
+        .as_deref()
+        .is_some_and(|context| observation_unchanged(context, node.retry_attempts, &sample));
     if unchanged {
         return Ok(());
     }
@@ -341,7 +348,7 @@ fn valid_claude_path(path: &str) -> bool {
         && !path.chars().any(char::is_control)
 }
 
-fn read_tail_lines(path: &Path) -> Option<Vec<Vec<u8>>> {
+fn read_tail_lines(path: &Path) -> Option<(Vec<Vec<u8>>, bool)> {
     let mut options = std::fs::OpenOptions::new();
     options.read(true);
     #[cfg(unix)]
@@ -369,21 +376,23 @@ fn read_tail_lines(path: &Path) -> Option<Vec<Vec<u8>>> {
     } else {
         &bytes[..]
     };
-    Some(
+    Some((
         bytes
             .split(|byte| *byte == b'\n')
             .filter(|line| !line.iter().all(u8::is_ascii_whitespace))
             .map(<[u8]>::to_vec)
             .collect(),
-    )
+        start > 0,
+    ))
 }
 
 /// Read the current context from a Pi session JSONL tail. Returns `None` when
 /// the tail has no valid assistant usage.
 #[must_use]
 pub fn read_pi_transcript(path: &Path, now: Timestamp) -> Option<ContextRead> {
-    let lines = read_tail_lines(path)?;
-    let mut turns = 0u64;
+    let (lines, truncated) = read_tail_lines(path)?;
+    let mut seen = BTreeSet::new();
+    let mut anonymous_turns = 0u64;
     let mut latest: Option<ContextRead> = None;
     let mut compaction_before: Option<u64> = None;
     for line in &lines {
@@ -411,7 +420,12 @@ pub fn read_pi_transcript(path: &Path, now: Timestamp) -> Option<ContextRead> {
                 let Some(tokens) = pi_usage_tokens(usage) else {
                     continue;
                 };
-                turns += 1;
+                match record.get("id").and_then(Value::as_str) {
+                    Some(id) => {
+                        seen.insert(id.to_owned());
+                    }
+                    None => anonymous_turns += 1,
+                }
                 let model = pi_model(message);
                 let observed_at = record
                     .get("timestamp")
@@ -433,7 +447,7 @@ pub fn read_pi_transcript(path: &Path, now: Timestamp) -> Option<ContextRead> {
         }
     }
     let mut latest = latest?;
-    latest.turns = Some(turns);
+    latest.turns = (!truncated).then(|| seen.len() as u64 + anonymous_turns);
     Some(latest)
 }
 
@@ -441,13 +455,23 @@ pub fn read_pi_transcript(path: &Path, now: Timestamp) -> Option<ContextRead> {
 /// `None` when the tail has no assistant usage.
 #[must_use]
 pub fn read_claude_transcript(path: &Path, now: Timestamp) -> Option<ContextRead> {
-    let lines = read_tail_lines(path)?;
-    let mut turns = 0u64;
+    let (lines, truncated) = read_tail_lines(path)?;
+    let mut seen = BTreeSet::new();
+    let mut anonymous_turns = 0u64;
     let mut latest: Option<ContextRead> = None;
-    for line in lines.iter().rev() {
+    let mut previous_tokens: Option<u64> = None;
+    let mut compaction_from: Option<u64> = None;
+    for line in &lines {
         let Ok(record) = serde_json::from_slice::<Value>(line) else {
             continue;
         };
+        if record.get("type").and_then(Value::as_str) == Some("system")
+            && record.get("subtype").and_then(Value::as_str) == Some("compact_boundary")
+            || record.get("isCompactSummary").and_then(Value::as_bool) == Some(true)
+        {
+            compaction_from = previous_tokens;
+            continue;
+        }
         let message = record.get("message").unwrap_or(&record);
         let is_assistant = message.get("role").and_then(Value::as_str) == Some("assistant")
             || record.get("type").and_then(Value::as_str) == Some("assistant");
@@ -467,32 +491,40 @@ pub fn read_claude_transcript(path: &Path, now: Timestamp) -> Option<ContextRead
         let Some(tokens) = claude_usage_tokens(usage) else {
             continue;
         };
-        turns += 1;
-        if latest.is_none() {
-            let model = message
-                .get("model")
-                .or_else(|| record.get("model"))
-                .and_then(Value::as_str)
-                .filter(|model| !model.is_empty() && model.len() <= 256)
-                .map(str::to_owned);
-            let observed_at = record
-                .get("timestamp")
-                .and_then(Value::as_str)
-                .and_then(|raw| raw.parse::<Timestamp>().ok())
-                .unwrap_or(now);
-            let window = window_field(message).or_else(|| window_field(&record));
-            latest = Some(ContextRead {
-                tokens,
-                window,
-                model,
-                turns: None,
-                observed_at,
-                compacted_from: None,
-            });
+        match message
+            .get("id")
+            .or_else(|| record.get("id"))
+            .and_then(Value::as_str)
+        {
+            Some(id) => {
+                seen.insert(id.to_owned());
+            }
+            None => anonymous_turns += 1,
         }
+        previous_tokens = Some(tokens);
+        let model = message
+            .get("model")
+            .or_else(|| record.get("model"))
+            .and_then(Value::as_str)
+            .filter(|model| !model.is_empty() && model.len() <= 256)
+            .map(str::to_owned);
+        let observed_at = record
+            .get("timestamp")
+            .and_then(Value::as_str)
+            .and_then(|raw| raw.parse::<Timestamp>().ok())
+            .unwrap_or(now);
+        let window = window_field(message).or_else(|| window_field(&record));
+        latest = Some(ContextRead {
+            tokens,
+            window,
+            model,
+            turns: None,
+            observed_at,
+            compacted_from: compaction_from.filter(|from| *from > tokens),
+        });
     }
     let mut latest = latest?;
-    latest.turns = Some(turns);
+    latest.turns = (!truncated).then(|| seen.len() as u64 + anonymous_turns);
     Some(latest)
 }
 
@@ -635,14 +667,20 @@ fn growth(context: &NodeContext) -> (Option<i64>, Option<i64>, Option<i64>) {
     (Some(tokens), Some(secs), Some(per_minute))
 }
 
-/// Last commit time in the recorded worktree, if it exists and has commits.
+/// Last commit time in the recorded worktree after `base_sha`, if any. A worker
+/// with no commit after its fork point reports null instead of the base commit.
 #[must_use]
-pub fn last_commit_at(worktree_path: Option<&str>) -> Option<Timestamp> {
+pub fn last_commit_at(worktree_path: Option<&str>, base_sha: Option<&str>) -> Option<Timestamp> {
     let worktree = worktree_path?;
-    let output = std::process::Command::new(crate::supervise::cleanup::git_bin())
-        .args(["-C", worktree, "log", "-1", "--format=%cI"])
-        .output()
-        .ok()?;
+    let mut command = std::process::Command::new(crate::supervise::cleanup::git_bin());
+    command.args(["-C", worktree, "log", "-1", "--format=%cI"]);
+    let valid_base = base_sha.filter(|base| {
+        (4..=64).contains(&base.len()) && base.bytes().all(|byte| byte.is_ascii_hexdigit())
+    });
+    if let Some(base) = valid_base {
+        command.arg(format!("{base}..HEAD"));
+    }
+    let output = command.output().ok()?;
     if !output.status.success() {
         return None;
     }
@@ -719,7 +757,7 @@ mod tests {
         let (_dir, path) = write("large.jsonl", &body);
         let read = read_pi_transcript(&path, now()).unwrap();
         assert_eq!(read.tokens, 2975);
-        assert_eq!(read.turns, Some(1));
+        assert_eq!(read.turns, None);
     }
 
     #[test]
@@ -727,7 +765,7 @@ mod tests {
         let body = [
             r#"{"type":"session","version":3,"id":"s","cwd":"/w"}"#,
             r#"{"type":"message","id":"a1","timestamp":"2026-12-24T11:00:00Z","message":{"role":"assistant","model":"m","stopReason":"stop","usage":{"input":400000,"output":1000,"cacheRead":0,"cacheWrite":0}}}"#,
-            r#"{"type":"compaction","id":"c1","timestamp":"2026-12-24T11:01:00Z","tokensBefore":401_000}"#,
+            r#"{"type":"compaction","id":"c1","timestamp":"2026-12-24T11:01:00Z","tokensBefore":401000}"#,
             r#"{"type":"message","id":"a2","timestamp":"2026-12-24T11:05:00Z","message":{"role":"assistant","model":"m","stopReason":"stop","usage":{"input":100000,"output":1000,"cacheRead":0,"cacheWrite":0}}}"#,
         ]
         .join("\n");
@@ -748,6 +786,44 @@ mod tests {
             notified_thresholds: vec![300_000],
         };
         assert_eq!(next_pending_threshold(&context, &[300_000], None), None);
+    }
+
+    #[test]
+    fn claude_duplicate_blocks_of_one_call_count_as_one_turn() {
+        let body = [
+            r#"{"type":"assistant","timestamp":"2026-12-24T11:05:00Z","message":{"id":"msg_1","role":"assistant","model":"claude-fixture","usage":{"input_tokens":400,"output_tokens":50,"cache_read_input_tokens":2500,"cache_creation_input_tokens":25}}}"#,
+            r#"{"type":"assistant","timestamp":"2026-12-24T11:05:00Z","message":{"id":"msg_1","role":"assistant","model":"claude-fixture","usage":{"input_tokens":400,"output_tokens":50,"cache_read_input_tokens":2500,"cache_creation_input_tokens":25}}}"#,
+        ]
+        .join("\n");
+        let (_dir, path) = write("claude-dup.jsonl", body.as_bytes());
+        let read = read_claude_transcript(&path, now()).unwrap();
+        assert_eq!(read.tokens, 2975);
+        assert_eq!(read.turns, Some(1));
+    }
+
+    #[test]
+    fn unchanged_observation_ignores_reducer_inferred_compaction() {
+        let context = NodeContext {
+            attempt: 2,
+            tokens: 100_000,
+            window: None,
+            model: Some("m".into()),
+            turns: None,
+            observed_at: now(),
+            observations: Vec::new(),
+            compacted_from: Some(400_000),
+            compacted_at: Some(now()),
+            notified_thresholds: Vec::new(),
+        };
+        let sample = ContextRead {
+            tokens: 100_000,
+            window: None,
+            model: Some("m".into()),
+            turns: None,
+            observed_at: now(),
+            compacted_from: None,
+        };
+        assert!(observation_unchanged(&context, 2, &sample));
     }
 
     #[test]

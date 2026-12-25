@@ -447,11 +447,20 @@ fn small_window_compaction_growth_and_last_commit_are_reported() {
             .unwrap();
         assert!(status.success());
     }
+    let base = String::from_utf8(
+        Command::new("git")
+            .current_dir(repo.path())
+            .args(["rev-parse", "HEAD"])
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap();
     event_create(
         &home,
         &run_id,
         "node.created",
-        json!({"kind": "spinoff", "worktree_path": repo.path()}),
+        json!({"kind": "spinoff", "worktree_path": repo.path(), "base_sha": base.trim()}),
     );
     event_create(
         &home,
@@ -463,7 +472,22 @@ fn small_window_compaction_growth_and_last_commit_are_reported() {
     let notice = &first["data"]["runs"][0]["context_size_notice"];
     assert_eq!(notice["threshold"], 1000);
     assert_eq!(notice["window"], 4000);
-    assert!(notice["last_commit_at"].is_string());
+    assert!(
+        notice["last_commit_at"].is_null(),
+        "base commit must not be reported as worker commit"
+    );
+    std::fs::write(repo.path().join("worker-work"), "work").unwrap();
+    for args in [
+        vec!["add", "worker-work"],
+        vec!["commit", "-qm", "worker commit"],
+    ] {
+        let status = Command::new("git")
+            .current_dir(repo.path())
+            .args(args)
+            .status()
+            .unwrap();
+        assert!(status.success());
+    }
 
     event_create(
         &home,
@@ -477,6 +501,7 @@ fn small_window_compaction_growth_and_last_commit_are_reported() {
     assert_eq!(notice["growth_tokens"], 2000);
     assert_eq!(notice["growth_secs"], 300);
     assert_eq!(notice["growth_tokens_per_minute"], 400);
+    assert!(notice["last_commit_at"].is_string());
 
     // Compaction drops the size; the earlier thresholds stay delivered, so
     // growing back past them does not report them again.

@@ -69,10 +69,13 @@ A live worker that first passes an unreported threshold ends a default `run
 wait` with `data.outcome: "context-size"` and exit code `5`. The per-run
 `context_size_notice` carries:
 
-- `threshold`, `tokens`, `window`, `model`, `turns`, `observed_at`;
+- `threshold`, `tokens`, `window`, `model`, `observed_at`;
+- `turns` is the count of distinct valid assistant model calls in the bounded
+  tail and is null when the session is larger than the tail window;
 - `growth_tokens`, `growth_secs`, `growth_tokens_per_minute` over at most the
   last 15 minutes of observations (null when there is no earlier observation);
-- `last_commit_at` from the last commit in the recorded worktree, or null;
+- `last_commit_at` from the last commit after the worker's recorded base in the
+  worktree, or null when the worker has not committed;
 - `compacted` and `compacted_from`;
 - a one-line `hint`.
 

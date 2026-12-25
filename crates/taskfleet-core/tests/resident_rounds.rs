@@ -99,6 +99,26 @@ fn round_reports_open_amend_and_resume_closes_them() {
     );
 
     run.append(
+        "worker.context",
+        Some("n-0001"),
+        json!({"attempt": 0, "tokens": 2500, "model": "m", "turns": 2,
+            "observed_at": "2026-12-24T12:00:00Z"}),
+    )
+    .unwrap();
+    run.append(
+        "node.context_notice",
+        Some("n-0001"),
+        json!({"attempt": 0, "threshold": 2000}),
+    )
+    .unwrap();
+    run.append(
+        "worker.claude_transcript",
+        Some("n-0001"),
+        json!({"attempt": 0, "session_id": "018f5f64-b137-7d44-b2b4-4f02c3f646e8",
+            "path": "/tmp/claude-session.jsonl"}),
+    )
+    .unwrap();
+    run.append(
         "worker.exited",
         Some("n-0001"),
         json!({"attempt": 0, "exit_code": 0}),
@@ -121,6 +141,10 @@ fn round_reports_open_amend_and_resume_closes_them() {
         "worktree kept"
     );
     assert_eq!(node.base_sha.as_deref(), Some(OID));
+    let context = node.context.as_deref().unwrap();
+    assert_eq!(context.attempt, 1);
+    assert_eq!(context.notified_thresholds, vec![2000]);
+    assert_eq!(node.claude_transcript.as_ref().unwrap().attempt, 1);
     let state = node.resident.unwrap();
     assert!(state.open_round().is_none());
     assert_eq!(state.last_round.unwrap().closed_by.as_deref(), Some("m-1"));

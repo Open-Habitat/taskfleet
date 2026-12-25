@@ -2878,6 +2878,12 @@ fn reduce_node_resumed(paths: &RunPaths, ev: &Event) -> Result<Vec<ProjectionOp>
     n.evidence = evidence;
     n.claude_session_id = claude_session_id;
     n.claude_inbox = None;
+    if let Some(context) = n.context.as_deref_mut() {
+        context.attempt = attempt;
+    }
+    if let Some(transcript) = n.claude_transcript.as_mut() {
+        transcript.attempt = attempt;
+    }
     n.pi_trust = optional_value(&events_path, ev, d, "pi_trust")?;
     n.agent_pid = optional_i32(d, "agent_pid", &events_path, ev)?;
     n.agent_pid_start_time = optional_ts(d, "agent_pid_start_time", &events_path, ev)?;

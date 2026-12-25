@@ -59,8 +59,9 @@ ignores context notices like other non-terminal attention and
 
 - Pi reads the bounded tail (last 1 MiB) of the run-bound Taskfleet transcript
   on the supervisor's existing tick; Claude reads the bounded tail of the
-  transcript path its hook reported. `turns` is the count of valid assistant
-  usages in that tail, so it is a lower bound for very long sessions.
+  transcript path its hook reported. `turns` counts distinct valid assistant
+  model calls in that tail (Claude's repeated content-block lines for one call
+  count once) and is null when the session exceeds the tail window.
 - Codex terminal workers are not admitted by current profile selection, and the
   structured Codex flow publishes cumulative thread usage rather than a last
   call's context; its `context_size` is therefore explicit unknown unless a
@@ -74,6 +75,15 @@ ignores context notices like other non-terminal attention and
 - Notices apply to live terminal-transport workers observed through the
   supervisor; a worker that exits before the next tick does not wake the wait,
   though an older sample can still be shown by `run show`.
+
+An independent Claude review of the diff found five candidates. Four were fixed
+and covered by tests: the supervisor no longer rewrites an unchanged observation
+after reducer-inferred compaction; resident rounds carry context and transcript
+attempts forward so already-reported thresholds are not repeated; Claude turns
+count distinct message ids and truncated tails report unknown turns; and the
+last-commit notice excludes the base commit and runs git after releasing the
+lock. The fifth (one threshold per wait and exit-5 precedence) is a deliberate
+reading of the brief, recorded below.
 
 ## Decisions for later review
 
@@ -98,3 +108,17 @@ ignores context notices like other non-terminal attention and
   call.** A `--print` Pi turn without a tool exits quickly, which can beat the
   one-second supervisor tick; production interactive Pi workers stay alive
   through the observation window.
+- **One wait delivers one threshold.** The brief's "when a worker first passes
+  a threshold" and "the parent then starts a new wait" are implemented
+  literally: crossing several thresholds while nobody waits costs one immediate
+  exit-5 wait per threshold, each carrying the current size. A combined notice
+  could report the highest threshold and mark lower ones delivered if parents
+  prefer one wake.
+- **A context notice is not graded as a failure and takes precedence over a
+  same-poll terminal sibling in `--all`.** The run outcomes still carry that
+  sibling's status and error, and the next wait sees it. Changing precedence
+  would let an old caller mistake exit 0 for completion while a live worker had
+  only a notice settle it.
+- **Last commit is measured after the recorded base OID.** A worker with no
+  commit after its fork point reports `last_commit_at: null`, and the git probe
+  runs after releasing the notice-claim lock.

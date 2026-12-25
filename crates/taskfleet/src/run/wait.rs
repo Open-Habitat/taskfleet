@@ -1220,11 +1220,15 @@ fn claim_context_notice(
         }),
     )
     .map_err(from_core)?;
+    let context_snapshot = stored.clone();
+    let worktree = node.worktree_path.clone();
+    let base_sha = node.base_sha.clone();
+    drop(guard);
     let notice = context::notice(
-        stored,
+        &context_snapshot,
         pending.threshold,
         window,
-        context::last_commit_at(node.worktree_path.as_deref()),
+        context::last_commit_at(worktree.as_deref(), base_sha.as_deref()),
     );
     Ok(Some(notice))
 }
