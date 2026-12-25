@@ -170,6 +170,17 @@ pub fn cancel_run_unlocked(
             node_id: node_id.to_string(),
         });
     }
+    // An all-Done node set has already landed; appending `run.status: cancelled`
+    // over it would misreport landed work and rewrite an await-supervisor
+    // roll-up into an immutable Cancelled state. Refuse as already terminal.
+    if !run_was_already_cancelled
+        && crate::aggregate_terminal_status(node_status.iter().map(|(_, s)| *s))
+            == Some(Status::Done)
+    {
+        return Err(Error::RunAlreadyTerminal {
+            status: Status::Done,
+        });
+    }
 
     let mut nodes_cancelled = Vec::new();
     let mut nodes_already_terminal = Vec::new();
@@ -1590,11 +1601,11 @@ mod tests {
     }
 
     #[test]
-    fn cancel_skips_node_with_unfolded_success_report_in_log() {
-        // The issue's headline case: a `node.report { success: true }` fsynced
-        // but not folded leaves a stale-live projection. Liveness from the log
-        // settles the node as Done (already-terminal); the old projection-derived
-        // check would have wrongly cancelled it over its already-logged success.
+    fn cancel_refuses_an_all_done_run_with_unfolded_success_report() {
+        // A `node.report { success: true }` fsynced but not folded leaves a
+        // stale-live projection. Liveness from the log reproduces the all-Done
+        // state, so cancel refuses as already Done rather than appending a
+        // cancelled run status over landed work.
         let tmp = TempDir::new().unwrap();
         let paths = fresh_run(&tmp);
         bootstrap(&paths, 1); // run.created(1) + node.created n-0001(2)
@@ -1616,18 +1627,22 @@ mod tests {
             Status::Pending,
             "stale live projection (success report fsynced but not folded)"
         );
+        let before = read_all_events(&paths.events()).unwrap().len();
 
-        let out = cancel_run(&paths, None).unwrap();
-        assert_eq!(
-            out.nodes_already_terminal
-                .iter()
-                .map(NodeId::as_str)
-                .collect::<Vec<_>>(),
-            vec!["n-0001"],
-        );
+        let err = cancel_run(&paths, None).unwrap_err();
         assert!(
-            out.nodes_cancelled.is_empty(),
-            "a node the log shows Done must not be cancelled"
+            matches!(
+                err,
+                Error::RunAlreadyTerminal {
+                    status: Status::Done
+                }
+            ),
+            "got {err:?}"
+        );
+        assert_eq!(
+            read_all_events(&paths.events()).unwrap().len(),
+            before,
+            "no cancel event is appended over an all-Done log"
         );
         assert_eq!(
             report_count(&paths, "n-0001"),

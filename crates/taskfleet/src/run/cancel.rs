@@ -678,21 +678,6 @@ fn try_cancel_run(
                 Some(super::merge_recovery::Recovery::CannotVerify) => {
                     Err(taskfleet_core::Error::MergeRecoveryUnverifiable { node_id })
                 }
-                Some(super::merge_recovery::Recovery::Completed) => {
-                    // Recovery completed a landed merge. Do not append a
-                    // cancelled run status over an all-Done batch.
-                    let statuses = taskfleet_core::read_node_statuses(paths)?;
-                    if taskfleet_core::aggregate_terminal_status(
-                        statuses.into_iter().map(|(_, status)| status),
-                    ) == Some(Status::Done)
-                    {
-                        Err(taskfleet_core::Error::RunAlreadyTerminal {
-                            status: Status::Done,
-                        })
-                    } else {
-                        cancel_run(paths, note)
-                    }
-                }
                 Some(_) | None => cancel_run(paths, note),
             }
         }

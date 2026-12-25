@@ -19,8 +19,9 @@ that is merging is left alone while its merge transaction is pending: cancel
 refuses with `merge_in_progress`, and a dead merge driver is recovered once
 before refusing, so a merge that landed stays `done` rather than becoming
 `cancelled`. A repeat after the merge resolves reports it `already_ended`; an
-all-Done batch is not overwritten with `cancelled` when recovery completes a
-merge. The reply lists every run in the tree with its id, title, depth, status,
+all-Done node set is refused as already Done by the locked cancel transaction,
+so a landed merge (including one completed by recovery) is never overwritten
+with `cancelled`. The reply lists every run in the tree with its id, title, depth, status,
 and outcome (`stopped` with `proven_ended: true`, `already_ended`, or
 `not_stopped` with a reason). It exits non-zero while any run is `not_stopped`,
 and repeating converges. Plain `run cancel` works as before and adds
@@ -108,6 +109,10 @@ tree before landing.
   race, the just-published child is cancelled and preserved and create returns
   `run_closed` with `published_and_cancelled: true`. Holding both locks was
   rejected to keep the per-run lock invariant.
+- **A run whose own nodes are all Done is refused as already Done by plain
+  cancel.** This preserves landed work when a merge report arrived before the
+  supervisor roll-up; the tree walk still discovers and cancels linked children,
+  because it follows recorded links rather than cancelling through the parent.
 - **Unstoppable or inadmissible descendants stay in the tree with
   `not_stopped`.** The command's exit code is the completion signal; the JSON
   envelope is still emitted so callers can see exactly which run remains and
