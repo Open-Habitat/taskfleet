@@ -4659,7 +4659,7 @@ expression: value
                 "long": "agent-startup-timeout",
                 "long_aliases": [],
                 "short_aliases": [],
-                "help": "Seconds Taskfleet waits for the freshly launched candidate's private PID handshake before rolling materialization back. Range 1–600. Defaults to 90 because Taskfleet spawns are frequently part of high-fan-out batches that self-load the host; bump it further on an already-loaded box. A launcher not entered within 5 seconds (or this timeout, if smaller) is fenced, cleaned up and retried once before this handshake timeout",
+                "help": "Seconds Taskfleet waits for the freshly launched candidate's private PID handshake before rolling materialization back. Range 1–600. Defaults to 90 because Taskfleet spawns are frequently part of high-fan-out batches that self-load the host; bump it further on an already-loaded box. A launcher not entered within 5 seconds (or this timeout, if smaller) is fenced and cleaned up, and the launch is retried once when cleanup is verified; the handshake timeout then starts at launcher entry",
                 "value_names": [
                   "AGENT_STARTUP_TIMEOUT"
                 ],

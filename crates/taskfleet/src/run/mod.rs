@@ -260,7 +260,9 @@ pub enum RunAction {
         /// high-fan-out batches that
         /// self-load the host; bump it further on an already-loaded box. A
         /// launcher not entered within 5 seconds (or this timeout, if smaller)
-        /// is fenced, cleaned up and retried once before this handshake timeout.
+        /// is fenced and cleaned up, and the launch is retried once when
+        /// cleanup is verified; the handshake timeout then starts at launcher
+        /// entry.
         #[arg(long, value_parser = clap::value_parser!(u32).range(1..=600), default_value_t = 90)]
         agent_startup_timeout: u32,
         #[arg(long, requires = "parent_node_id")]

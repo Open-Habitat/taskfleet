@@ -102,6 +102,9 @@ pub struct SpawnRequest<'a> {
     /// Persistent retention requires a reboot-safe tmux server identity.
     pub require_server_identity: bool,
     pub direct_attempt: Option<u32>,
+    /// `run create` may fence and retry one lost launcher entry under the same
+    /// request. Supervisor re-spawn keeps its own attempt retry loop.
+    pub retry_lost_launch_once: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -865,8 +868,14 @@ fn decode_handshake(launcher: &AgentLauncher, bytes: &[u8]) -> Result<WorkerHand
 /// queued command and `run create` retries once.
 const LAUNCHER_ENTRY_TIMEOUT_SECS: u64 = 5;
 
-fn launcher_entry_timeout(handshake_timeout: Duration) -> Duration {
-    handshake_timeout.min(Duration::from_secs(LAUNCHER_ENTRY_TIMEOUT_SECS))
+fn launcher_entry_timeout(handshake_timeout: Duration, launch_generation: u32) -> Duration {
+    if launch_generation == 0 {
+        handshake_timeout.min(Duration::from_secs(LAUNCHER_ENTRY_TIMEOUT_SECS))
+    } else {
+        // A slow login shell must not fail both attempts: after the first
+        // fence and verified cleanup, the retry gets the full caller budget.
+        handshake_timeout
+    }
 }
 
 /// `Ok(true)` once the launcher claimed its entry receipt, `Ok(false)` when
@@ -1004,7 +1013,7 @@ pub fn materialize_native(
                 let gate = LaunchGate::new(run_dir)?;
                 let agent = os_string(&gate.waiting)?;
                 let mut resolved_model = None;
-                let result = materialize(req, &agent, |cwd| {
+                let result = materialize(req, &agent, launch_generation, |cwd| {
                     let route = if let Some(route) = approved_route.clone() {
                         route
                     } else {
@@ -1033,7 +1042,7 @@ pub fn materialize_native(
                 #[cfg(not(test))]
                 let fixture: Option<Result<SpawnOutcome, CliError>> = None;
                 fixture.map_or_else(
-                    || materialize(req, &agent, |_| Ok(launcher)),
+                    || materialize(req, &agent, launch_generation, |_| Ok(launcher)),
                     |r| r.map_err(Into::into),
                 )
             }
@@ -1045,15 +1054,16 @@ pub fn materialize_native(
                     if let Err(error) =
                         record_launch_retry(run_dir, &launcher, first_attempt.take())
                     {
-                        launcher.cleanup_private_session();
                         drop(outcome);
+                        launcher.cleanup_private_session();
                         return Err(error.into());
                     }
                 }
                 return Ok((outcome, launcher, model));
             }
             Err(mut error) => {
-                let retry_candidate = launch_generation == 0
+                let retry_candidate = req.retry_lost_launch_once
+                    && launch_generation == 0
                     && matches!(&error, LaunchFailure::Launch(e) if e.code == "worker_handshake_timeout");
                 if let Some(launcher) = launch.take() {
                     match &mut error {
@@ -1329,6 +1339,7 @@ fn test_script_materialize(
 fn materialize(
     req: &SpawnRequest<'_>,
     agent: &str,
+    launch_generation: u32,
     launcher_for: impl FnOnce(&Path) -> Result<AgentLauncher, LaunchFailure>,
 ) -> Result<SpawnOutcome, LaunchFailure> {
     let cwd = req.cwd.unwrap_or_else(|| Path::new("."));
@@ -1394,7 +1405,7 @@ fn materialize(
     let launcher = launcher_for(Path::new(&worktree))?;
 
     let handshake_timeout = Duration::from_secs(u64::from(req.agent_startup_timeout));
-    let entry_timeout = launcher_entry_timeout(handshake_timeout);
+    let entry_timeout = launcher_entry_timeout(handshake_timeout, launch_generation);
     let entered = match await_launcher_entry(&launcher, entry_timeout) {
         Ok(entered) => entered,
         Err(error) => {
@@ -2501,6 +2512,7 @@ pub(crate) mod tests {
             cwd: Some(&repo),
             require_server_identity: false,
             direct_attempt: None,
+            retry_lost_launch_once: false,
         };
         let mut selection = builtin_agent_selection("pi", true);
         let error = materialize_native(&req, tmp.path(), None, &mut selection, |_, _, _| {

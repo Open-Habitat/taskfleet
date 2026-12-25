@@ -1563,6 +1563,7 @@ pub fn run(mut args: Args<'_>) -> Result<(), CliError> {
         cwd: materialization_repo.as_deref().map(Path::new),
         require_server_identity: tmux_retention.is_some(),
         direct_attempt: direct.then_some(0),
+        retry_lost_launch_once: true,
     };
     // On any spawn failure for a child, drop the orphan run dir before
     // returning the error. Best-effort: a leftover dir is far less harmful

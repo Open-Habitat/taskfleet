@@ -2953,6 +2953,7 @@ fn respawn_agent(
         cwd: source_repo,
         require_server_identity: manifest.tmux_retention.is_some(),
         direct_attempt: manifest.direct_launch.map(|_| attempt),
+        retry_lost_launch_once: false,
     };
     let (mut outcome, agent_launcher, resolved_model) = spawn::materialize_native(
         &req,

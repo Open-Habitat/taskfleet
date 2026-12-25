@@ -217,7 +217,7 @@ fn lost_first_dispatch_self_repairs_once_and_records_the_retry() {
                 "--task",
                 "work",
                 "--agent-startup-timeout",
-                "1",
+                "3",
                 "--idempotency-key",
                 "lost-first-dispatch",
             ]),
@@ -312,7 +312,7 @@ default="test"
                 "--task",
                 "work",
                 "--agent-startup-timeout",
-                "1",
+                "3",
                 "--idempotency-key",
                 "late-fence",
             ]),
@@ -349,6 +349,45 @@ default="test"
         old_receipts, 2,
         "both launch generations have entry receipts"
     );
+}
+
+#[test]
+fn entered_second_launch_preserves_checkout_and_reports_two_attempts() {
+    let home = TestHome::new();
+    let scratch = TempDir::new().unwrap();
+    let tools = NativeSpawnTools::new();
+    profile(&home, &scratch);
+    let worktree = tools.worktree("worktree");
+    let skipped = home.path().join("first-dispatch-skipped");
+    let output = command(&home, &tools, &worktree, "headless")
+        .env("NATIVE_TEST_SKIP_FIRST_DISPATCH", &skipped)
+        .env("NATIVE_TEST_LAUNCH_PANE", "invalid")
+        .args(TIMEOUT_CREATE)
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2));
+    let error = serde_json::from_slice::<Value>(&output.stderr).unwrap();
+    assert_eq!(error["error"]["code"], "worker_handshake_timeout");
+    let details = &error["error"]["details"];
+    assert!(skipped.is_file());
+    assert_eq!(details["launch_phase"], "launcher_entered");
+    assert_eq!(details["launcher_fenced"], false);
+    assert_eq!(details["launch_attempts"], 2);
+    assert_eq!(
+        details["first_attempt"]["launch_phase"],
+        "launcher_entry_unobserved"
+    );
+    assert_eq!(details["worktree"]["state"], "present");
+    assert_eq!(details["branch"]["state"], "present");
+    assert_eq!(details["retry_safe"], false);
+    assert!(
+        error["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("Two launch attempts were made."),
+        "{error}"
+    );
+    assert!(worktree.exists());
 }
 
 #[test]
