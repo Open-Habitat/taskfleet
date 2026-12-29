@@ -3,7 +3,7 @@ created: 2026-12-29
 updated: 2026-12-29
 type: improvement
 reporter: jari
-status: in-progress
+status: testing
 priority: normal
 provenance: agent
 provenance_detail: worker brief
