@@ -88,7 +88,11 @@ blocking command and requires no desktop or host-specific wake extension.
 
 Read `data.outcome` and `data.runs[]`: timeout is not completion, and attention,
 stall, awaiting-input, or a worker's question can settle a wait without a
-terminal success. Resolve that condition; a question (`asked: true`) is answered
+terminal success. A `context-size` notice (exit `5`) also settles a default wait
+without being completion or failure; pass `--ignore-context-notices` to keep
+waiting while each notice is still written to stderr as a JSONL event when it
+arrives and collected in `context_size_notices` of the final envelope. Resolve
+that condition; a question (`asked: true`) is answered
 with `taskfleet run answer <run-id> --ask <open_ask.ask_id> --choice <option>`
 (or `--text`). If the option asks for a value, add `--text <value>` to the
 same `--choice` command. Start the next wait only after `run answer` has

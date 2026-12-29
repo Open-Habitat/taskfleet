@@ -77,7 +77,13 @@ size, window, model, growth, turns and last commit) can settle a wait without a
 terminal success. A `context-size` wake does not stop or limit the worker and is
 neither completion nor failure: decide whether to let it finish, ask it to
 commit and close, or replace it from its commits and notes, then start a new
-wait. Weigh the notice rather than reacting to size alone: token prices differ
+wait. Pass `--ignore-context-notices` when the wait should continue past
+notices: each notice is still written to stderr as a JSONL event when it
+arrives, recorded as delivered, and collected in `context_size_notices` of the
+final envelope, while the wait ends only on its normal condition, `--timeout`
+or `--check-in`. Use the default when the parent wants a notice to wake it, and
+the flag on a long wait whose notices are informational or that the parent has
+decided not to act on. Weigh the notice rather than reacting to size alone: token prices differ
 by up to a hundredfold between models, so a large context on a cheap worker is
 no reason by itself to replace it, and what matters most is the room left in the
 window when much work remains. Resolve that condition; a question (`asked: true`) is answered

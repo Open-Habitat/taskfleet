@@ -68,7 +68,13 @@ size, window, model, growth, turns and last commit) can settle a wait without a
 terminal success. A `context-size` wake does not stop or limit the worker and is
 neither completion nor failure: decide whether to let it finish, ask it to
 commit and close, or replace it from its commits and notes, then start a new
-wait. Weigh the notice rather than reacting to size alone: token prices differ
+wait. Pass `--ignore-context-notices` when the wait should continue past
+notices: each notice is still written to stderr as a JSONL event when it
+arrives, recorded as delivered, and collected in `context_size_notices` of the
+final envelope, while the wait ends only on its normal condition, `--timeout`
+or `--check-in`. Use the default when the parent wants a notice to wake it, and
+the flag on a long wait whose notices are informational or that the parent has
+decided not to act on. Weigh the notice rather than reacting to size alone: token prices differ
 by up to a hundredfold between models, so a large context on a cheap worker is
 no reason by itself to replace it, and what matters most is the room left in the
 window when much work remains. Resolve that condition; a question (`asked: true`) is answered
@@ -350,7 +356,8 @@ Waiting can cover several ids, so its shape differs from `run show`:
 and per-run results are in `data.runs[]` (`run_id`, `status`, `merged`,
 `report_only`, `landed`, `landed_method`, `stalled`, `attention_required`,
 `awaiting_input`, `startup_blocked`, `turn_error`, `no_progress`,
-`context_size_notice`, `preserved_work`, plus `summary`, `error`, `attention`,
+`context_size_notice`, `context_size_notices`, `preserved_work`, plus
+`summary`, `error`, `attention`,
 `awaiting_input_detail`, `startup_blocked_detail`, `turn_error_detail`,
 `no_progress_detail`, `asked`, `open_ask`, `last_ask`, and `recoverable_work`
 when present). There is no `data.status`; read the runs array. Read `outcome`
@@ -378,7 +385,18 @@ much work remains. Let a nearly finished worker finish; ask a Pi or Claude
 worker to commit and close with `run message` and the handoff contract; or
 replace it with a successor from its commits and notes (`run create
 --continue-from`). Then start a new wait. `--terminal` ignores context-size
-notices like other non-terminal attention.
+notices like other non-terminal attention. With `--ignore-context-notices`, a
+context-size notice does not end the wait in either mode: each notice is
+claimed as delivered once, written to stderr immediately as one JSONL event
+`{"event":"context-size-notice","run_id":"...","context_size_notice":{...}}`,
+and collected in the run's `context_size_notices` array in the final envelope
+(the singular `context_size_notice` remains the notice that ends a default
+wait). The wait ends on its normal condition, timeout or check-in, and works
+the same with `--any`, `--terminal`, `--timeout` and `--check-in`; a notice and
+a settlement in the same poll are both recorded. Use the default when the
+parent wants the first notice to wake it, and the flag when the wait should
+continue past notices on a large-window or cheap worker or when the parent has
+decided not to act on them.
 
 For bounded overnight visibility, add `--check-in 30m`. This returns once after
 that interval with `outcome: check-in`, exit `4`, if the requested condition is
