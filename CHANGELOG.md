@@ -9,6 +9,8 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- `taskfleet run wait --ignore-context-notices` keeps waiting when a worker crosses a context-size threshold. Each notice is still written to stderr as it arrives, returned in `data.runs[].context_size_notices` and recorded as delivered, so it is not told twice. Without the flag a wait ends at a notice with exit code 5, as before.
+
 ### Changed
 
 ### Fixed
