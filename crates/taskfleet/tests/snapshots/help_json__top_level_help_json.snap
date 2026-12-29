@@ -1,5 +1,6 @@
 ---
 source: crates/taskfleet/tests/help_json.rs
+assertion_line: 82
 expression: value
 ---
 {
@@ -11050,7 +11051,7 @@ expression: value
           },
           {
             "command": "taskfleet run wait",
-            "about": "Wait for runs to settle (terminal, stalled, or needing attention). Use `--terminal` to wait strictly for `done | failed | cancelled`. Emits a structured summary so callers stop hand-rolling poll loops. Read-only except recording a delivered context notice. Exit codes: `0` condition met, `1` usage/unknown run, `2` timeout, `3` (`--fail-on-error`) a settled run failed, `4` check-in, `5` context-size threshold notice (not completion)",
+            "about": "Wait for runs to settle (terminal, stalled, or needing attention). Use `--terminal` to wait strictly for `done | failed | cancelled`. Emits a structured summary so callers stop hand-rolling poll loops. Read-only except recording a delivered context notice. Exit codes: `0` condition met, `1` usage/unknown run, `2` timeout, `3` (`--fail-on-error`) a settled run failed, `4` check-in, `5` context-size threshold notice (not completion; `--ignore-context-notices` keeps waiting past notices while still telling them)",
             "aliases": [],
             "hidden": false,
             "deprecated": false,
@@ -11188,6 +11189,35 @@ expression: value
                 "hidden": false,
                 "deprecated": false,
                 "defaults": [],
+                "accepted_values": [],
+                "accepts_file_paths": false,
+                "conflicts_with": [],
+                "requires": [],
+                "required_unless_present": [],
+                "arity": {
+                  "min": 0,
+                  "max": 0,
+                  "repeated": false,
+                  "multi_value": false,
+                  "require_equals": false
+                }
+              },
+              {
+                "name": "ignore_context_notices",
+                "long": "ignore-context-notices",
+                "long_aliases": [],
+                "short_aliases": [],
+                "help": "Do not end the wait on context-size notices. Each pending notice is still claimed as delivered, written to stderr as a JSONL event (with `event: \"context-size-notice\"`) when it arrives, and collected in `data.runs[].context_size_notices` of the final envelope; the wait continues to its normal condition, `--timeout` or `--check-in`. Without this flag a default wait returns exit `5` at the first notice. Works with `--terminal`, which otherwise ignores notices without delivering them",
+                "value_names": [],
+                "takes_value": false,
+                "multiple": false,
+                "required": false,
+                "is_global": false,
+                "hidden": false,
+                "deprecated": false,
+                "defaults": [
+                  "false"
+                ],
                 "accepted_values": [],
                 "accepts_file_paths": false,
                 "conflicts_with": [],

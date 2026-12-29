@@ -76,6 +76,23 @@ fn event_create(home: &TempDir, run_id: &str, kind: &str, data: Value) {
     ]));
 }
 
+fn run_status(home: &TempDir, run_id: &str, status: &str) {
+    let scratch = TempDir::new().unwrap();
+    let file = scratch.path().join("data.json");
+    write_json(&file, &json!({ "status": status }));
+    run_ok(bin(home).args([
+        "--output",
+        "json",
+        "event",
+        "create",
+        run_id,
+        "--kind",
+        "run.status",
+        "--from-file",
+        file.to_str().unwrap(),
+    ]));
+}
+
 fn context_event(tokens: u64, observed_at: &str) -> Value {
     json!({
         "attempt": 0,
@@ -245,20 +262,54 @@ fn concurrent_waiters_report_a_threshold_only_once() {
 }
 
 fn wait_until_event(events: &Path, kind: &str) {
+    wait_until_event_count(events, kind, 1);
+}
+
+fn wait_until_event_count(events: &Path, kind: &str, want: usize) {
     let deadline = Instant::now() + Duration::from_secs(20);
     while Instant::now() < deadline {
         let text = std::fs::read_to_string(events).unwrap_or_default();
-        if text.lines().any(|line| {
-            serde_json::from_str::<Value>(line).is_ok_and(|event| event["kind"] == kind)
-        }) {
+        let count = text
+            .lines()
+            .filter(|line| {
+                serde_json::from_str::<Value>(line).is_ok_and(|event| event["kind"] == kind)
+            })
+            .count();
+        if count >= want {
             return;
         }
         std::thread::sleep(Duration::from_millis(50));
     }
     panic!(
-        "timed out waiting for {kind}: {}",
+        "timed out waiting for {want} {kind} event(s): {}",
         std::fs::read_to_string(events).unwrap_or_default()
     );
+}
+
+fn wait_with(home: &TempDir, ids: &[&str], extra: &[&str], want_exit: i32) -> (Value, String) {
+    let mut command = bin(home);
+    command.args(["--output", "json", "run", "wait"]);
+    command.args(ids);
+    command.args(extra);
+    let output = command.output().expect("spawn wait");
+    let code = output.status.code().expect("exit code");
+    assert_eq!(
+        code,
+        want_exit,
+        "want exit {want_exit}, got {code}; stderr={}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let data = serde_json::from_slice(&output.stdout).expect("valid JSON");
+    let stderr = String::from_utf8(output.stderr).expect("utf8 stderr");
+    (data, stderr)
+}
+
+fn stderr_notices(stderr: &str) -> Vec<Value> {
+    stderr
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .filter(|event| event["event"] == "context-size-notice")
+        .collect()
 }
 
 fn executable(path: &Path, body: &str) {
@@ -580,4 +631,261 @@ fn small_window_compaction_growth_and_last_commit_are_reported() {
         "300ms",
     ]);
     assert_eq!(run_exit(&mut timed, 2)["data"]["outcome"], "timed-out");
+}
+
+#[test]
+fn ignore_context_notices_delivers_notice_alongside_any_settlement() {
+    let home = TestHome::new();
+    std::fs::write(
+        home.path().join("config.toml"),
+        "[context]\nthresholds = [1000]\n",
+    )
+    .unwrap();
+    let notice_run = create_skip(&home, "notice run");
+    event_create(
+        &home,
+        &notice_run,
+        "node.created",
+        json!({"kind": "spinoff"}),
+    );
+    event_create(
+        &home,
+        &notice_run,
+        "worker.context",
+        context_event(1500, "2026-12-24T12:00:00Z"),
+    );
+    let settled = create_skip(&home, "settled sibling");
+    event_create(&home, &settled, "node.created", json!({"kind": "spinoff"}));
+    run_status(&home, &settled, "done");
+
+    let (data, stderr) = wait_with(
+        &home,
+        &[&notice_run, &settled],
+        &[
+            "--any",
+            "--ignore-context-notices",
+            "--poll-interval",
+            "50ms",
+            "--timeout",
+            "3s",
+        ],
+        0,
+    );
+    assert_eq!(data["data"]["outcome"], "condition-met");
+    let rows = data["data"]["runs"].as_array().unwrap();
+    let notice_row = rows.iter().find(|r| r["run_id"] == notice_run).unwrap();
+    let notices = notice_row["context_size_notices"].as_array().unwrap();
+    assert_eq!(notices.len(), 1);
+    assert_eq!(notices[0]["threshold"], 1000);
+    assert!(notice_row["context_size_notice"].is_null());
+    let events = stderr_notices(&stderr);
+    assert_eq!(events.len(), 1, "stderr={stderr}");
+    assert_eq!(events[0]["run_id"], notice_run);
+    assert_eq!(events[0]["context_size_notice"]["threshold"], 1000);
+
+    // The notice was claimed durably, so a default wait no longer returns 5.
+    let (again, _) = wait_with(
+        &home,
+        &[&notice_run],
+        &["--poll-interval", "50ms", "--timeout", "200ms"],
+        2,
+    );
+    assert_eq!(again["data"]["outcome"], "timed-out");
+}
+
+#[test]
+fn ignore_context_notices_works_with_timeout_check_in_and_restart() {
+    let home = TestHome::new();
+    std::fs::write(
+        home.path().join("config.toml"),
+        "[context]\nthresholds = [1000, 2000]\n",
+    )
+    .unwrap();
+    let run_id = create_skip(&home, "restartable notice wait");
+    event_create(&home, &run_id, "node.created", json!({"kind": "spinoff"}));
+    event_create(
+        &home,
+        &run_id,
+        "worker.context",
+        context_event(1500, "2026-12-24T12:00:00Z"),
+    );
+    let (timed_out, stderr) = wait_with(
+        &home,
+        &[&run_id],
+        &[
+            "--ignore-context-notices",
+            "--poll-interval",
+            "50ms",
+            "--timeout",
+            "200ms",
+        ],
+        2,
+    );
+    assert_eq!(timed_out["data"]["outcome"], "timed-out");
+    assert_eq!(
+        timed_out["data"]["runs"][0]["context_size_notices"][0]["threshold"],
+        1000
+    );
+    assert_eq!(stderr_notices(&stderr).len(), 1);
+
+    // Restarting the wait neither tells the delivered notice again nor loses
+    // the check-in outcome.
+    let (check_in, stderr) = wait_with(
+        &home,
+        &[&run_id],
+        &[
+            "--ignore-context-notices",
+            "--poll-interval",
+            "50ms",
+            "--timeout",
+            "3s",
+            "--check-in",
+            "200ms",
+        ],
+        4,
+    );
+    assert_eq!(check_in["data"]["outcome"], "check-in");
+    assert!(stderr_notices(&stderr).is_empty(), "stderr={stderr}");
+    assert!(check_in["data"]["runs"][0]["context_size_notices"].is_null());
+
+    // A later threshold is still delivered once on a restarted wait.
+    event_create(
+        &home,
+        &run_id,
+        "worker.context",
+        context_event(2500, "2026-12-24T12:05:00Z"),
+    );
+    let (second, stderr) = wait_with(
+        &home,
+        &[&run_id],
+        &[
+            "--ignore-context-notices",
+            "--poll-interval",
+            "50ms",
+            "--timeout",
+            "200ms",
+        ],
+        2,
+    );
+    let notices = second["data"]["runs"][0]["context_size_notices"]
+        .as_array()
+        .unwrap();
+    assert_eq!(notices.len(), 1);
+    assert_eq!(notices[0]["threshold"], 2000);
+    let events = stderr_notices(&stderr);
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0]["context_size_notice"]["threshold"], 2000);
+}
+
+#[test]
+fn ignore_context_notices_streams_each_notice_and_keeps_them_all() {
+    let home = TestHome::new();
+    std::fs::write(
+        home.path().join("config.toml"),
+        "[context]\nthresholds = [1000, 2000]\n",
+    )
+    .unwrap();
+    let run_id = create_skip(&home, "multiple notices");
+    event_create(&home, &run_id, "node.created", json!({"kind": "spinoff"}));
+    event_create(
+        &home,
+        &run_id,
+        "worker.context",
+        context_event(1500, "2026-12-24T12:00:00Z"),
+    );
+    let events = home.path().join("runs").join(&run_id).join("events.jsonl");
+    let mut child = bin(&home);
+    child.args([
+        "--output",
+        "json",
+        "run",
+        "wait",
+        &run_id,
+        "--ignore-context-notices",
+        "--poll-interval",
+        "50ms",
+        "--timeout",
+        "10s",
+    ]);
+    child.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let child = child.spawn().unwrap();
+
+    wait_until_event_count(&events, "node.context_notice", 1);
+    event_create(
+        &home,
+        &run_id,
+        "worker.context",
+        context_event(2500, "2026-12-24T12:05:00Z"),
+    );
+    wait_until_event_count(&events, "node.context_notice", 2);
+    run_status(&home, &run_id, "done");
+
+    let output = child.wait_with_output().unwrap();
+    assert_eq!(output.status.code(), Some(0));
+    let stderr = String::from_utf8(output.stderr).expect("utf8");
+    let streamed = stderr_notices(&stderr);
+    assert_eq!(streamed.len(), 2, "stderr={stderr}");
+    assert_eq!(streamed[0]["context_size_notice"]["threshold"], 1000);
+    assert_eq!(streamed[1]["context_size_notice"]["threshold"], 2000);
+    let data: Value = serde_json::from_slice(&output.stdout).expect("valid JSON");
+    assert_eq!(data["data"]["outcome"], "condition-met");
+    let notices = data["data"]["runs"][0]["context_size_notices"]
+        .as_array()
+        .unwrap();
+    assert_eq!(notices.len(), 2);
+    assert_eq!(notices[0]["threshold"], 1000);
+    assert_eq!(notices[1]["threshold"], 2000);
+}
+
+#[test]
+fn ignore_context_notices_with_terminal_delivers_while_waiting_for_terminal() {
+    let home = TestHome::new();
+    std::fs::write(
+        home.path().join("config.toml"),
+        "[context]\nthresholds = [1000]\n",
+    )
+    .unwrap();
+    let run_id = create_skip(&home, "terminal past notice");
+    event_create(&home, &run_id, "node.created", json!({"kind": "spinoff"}));
+    event_create(
+        &home,
+        &run_id,
+        "worker.context",
+        context_event(1500, "2026-12-24T12:00:00Z"),
+    );
+    let events = home.path().join("runs").join(&run_id).join("events.jsonl");
+    let mut child = bin(&home);
+    child.args([
+        "--output",
+        "json",
+        "run",
+        "wait",
+        &run_id,
+        "--terminal",
+        "--ignore-context-notices",
+        "--poll-interval",
+        "50ms",
+        "--timeout",
+        "10s",
+    ]);
+    child.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = child.spawn().unwrap();
+
+    wait_until_event_count(&events, "node.context_notice", 1);
+    assert!(
+        child.try_wait().unwrap().is_none(),
+        "--terminal must keep waiting after a context notice"
+    );
+    run_status(&home, &run_id, "done");
+
+    let output = child.wait_with_output().unwrap();
+    assert_eq!(output.status.code(), Some(0));
+    let stderr = String::from_utf8(output.stderr).expect("utf8");
+    assert_eq!(stderr_notices(&stderr).len(), 1);
+    let data: Value = serde_json::from_slice(&output.stdout).expect("valid JSON");
+    assert_eq!(data["data"]["outcome"], "condition-met");
+    assert_eq!(
+        data["data"]["runs"][0]["context_size_notices"][0]["threshold"],
+        1000
+    );
 }

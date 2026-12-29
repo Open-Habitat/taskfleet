@@ -96,13 +96,41 @@ and `--fail-on-error` does not grade a notice as an error. The outcome is not
 completion; the worker is still pending/running and the normal settle conditions
 keep their meanings.
 
+### Waiting past notices
+
+A caller that does not want each notice to end the wait passes
+`--ignore-context-notices`. The wait then continues to its normal condition,
+`--timeout` or `--check-in`, and every pending notice is still delivered once:
+
+- as it arrives, one JSONL event to stderr:
+  `{"event":"context-size-notice","run_id":"...","context_size_notice":{...}}`;
+- as an entry in that run's `context_size_notices` array in the final envelope
+  (empty and omitted when no notice arrived during the wait; the singular
+  `context_size_notice` remains the notice that ends a default wait);
+- durably claimed through `node.context_notice`, so no later or restarted wait
+  tells the same threshold again.
+
+The flag works with `--any` on several runs: a notice never counts as the one
+settled run, and every run's pending notice is still claimed before a
+settlement returns the wait. With `--terminal` it delivers notices while waiting
+only for terminal status, where a plain `--terminal` leaves them pending. A
+notice and a settlement or deadline in the same poll both happen: the notice is
+claimed and told, and the envelope carries it alongside the settlement or
+timeout/check-in outcome. Without the flag the default stays as described
+above: exit `5`, `data.outcome: "context-size"`, one notice in
+`context_size_notice`. Use the default when the parent wants a notice to wake
+it; use the flag when a long wait should continue past notices the parent has
+decided not to act on, for example on a cheap large-window worker.
+
 ### What an older caller sees
 
 The notice is additive and optional in `run wait`; older callers see exit code
 `5`, which is neither `0` completion, `2` timeout, `3` settled failure nor `4`
 check-in, and `data.outcome: "context-size"` instead of a known outcome. An old
 caller must therefore treat it as non-completion and inspect `data.runs[]` or
-`run show`. `context_size` is an additive field on `run show`/`run list`, and
+`run show`. `--ignore-context-notices`, the stderr JSONL event and the
+`context_size_notices` array are opt-in and additive; a caller that does not
+pass the flag sees the old shape. `context_size` is an additive field on `run show`/`run list`, and
 `kind` is an additive field on the notice; old callers ignore both. State schema 5 gains only optional node fields (`context`,
 `claude_transcript`); an older writer that drops them falls back to reporting
 the size as unknown and could re-report a threshold, never changing lifecycle

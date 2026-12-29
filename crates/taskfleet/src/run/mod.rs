@@ -802,7 +802,8 @@ pub enum RunAction {
     /// Read-only except recording a delivered context notice. Exit codes:
     /// `0` condition met, `1` usage/unknown run, `2` timeout, `3`
     /// (`--fail-on-error`) a settled run failed, `4` check-in, `5` context-size
-    /// threshold notice (not completion).
+    /// threshold notice (not completion; `--ignore-context-notices` keeps
+    /// waiting past notices while still telling them).
     Wait {
         /// One or more run ids (or resident names) to wait on. A resident
         /// settles as soon as it reports its round (`round_reported: true`).
@@ -836,6 +837,16 @@ pub enum RunAction {
         /// `pending_dialog` also wakes a default wait; inspect it with `run dialog`.
         #[arg(long)]
         terminal: bool,
+        /// Do not end the wait on context-size notices. Each pending notice is
+        /// still claimed as delivered, written to stderr as a JSONL event (with
+        /// `event: "context-size-notice"`) when it arrives, and collected in
+        /// `data.runs[].context_size_notices` of the final envelope; the wait
+        /// continues to its normal condition, `--timeout` or `--check-in`.
+        /// Without this flag a default wait returns exit `5` at the first
+        /// notice. Works with `--terminal`, which otherwise ignores notices
+        /// without delivering them.
+        #[arg(long)]
+        ignore_context_notices: bool,
         /// Exit `3` for failure or error attention (including a final turn error
         /// or structured transport failure), not for a question or native dialog.
         #[arg(long)]
@@ -1496,6 +1507,7 @@ pub fn dispatch(action: RunAction, spec: &OutputSpec, warnings: &[String]) -> Re
             timeout,
             check_in,
             terminal,
+            ignore_context_notices,
             fail_on_error,
             progress,
             poll_interval,
@@ -1516,6 +1528,7 @@ pub fn dispatch(action: RunAction, spec: &OutputSpec, warnings: &[String]) -> Re
             } else {
                 wait::WaitMode::AttentionOrTerminal
             },
+            ignore_context_notices,
             fail_on_error,
             progress,
             poll_interval,

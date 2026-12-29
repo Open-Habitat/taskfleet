@@ -107,7 +107,10 @@
 //!   threshold or the last notice at 85% of a known window); the normal data
 //!   envelope carries `data.outcome: "context-size"` and the notice in the run
 //!   outcome. Not completion, not an error, and not graded by
-//!   `--fail-on-error`.
+//!   `--fail-on-error`. With `--ignore-context-notices` a notice never ends
+//!   the wait: it is claimed durably, written to stderr as a JSONL event when
+//!   it arrives, collected in the run outcome's `context_size_notices`, and
+//!   the wait continues to its normal condition, timeout or check-in.
 //! - `3` — `--fail-on-error` and the wait condition was met but ≥1 settled
 //!   run was `failed`/`cancelled`/stalled/attention-required. A stalled or
 //!   attention-required run is still `pending`/`running`, so exit `3` can
@@ -187,6 +190,9 @@ pub struct Args<'a> {
     pub check_in: Option<Duration>,
     /// Ignore non-terminal attention verdicts when deciding whether to return.
     pub mode: WaitMode,
+    /// Do not let context-size notices end the wait; deliver them to stderr
+    /// and collect them in the final envelope while the wait continues.
+    pub ignore_context_notices: bool,
     pub fail_on_error: bool,
     pub progress: bool,
     /// `--poll-interval` override. When set, the fixed cadence replaces the
@@ -355,6 +361,12 @@ struct RunOutcome {
     /// this wait returned `context-size` for this run.
     #[serde(skip_serializing_if = "Option::is_none")]
     context_size_notice: Option<ContextNotice>,
+    /// Every context-size notice delivered during this wait under
+    /// `--ignore-context-notices`, in the order they arrived. Empty (omitted
+    /// from the wire) for a default wait; the singular field above remains
+    /// the notice that ended a default wait.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    context_size_notices: Vec<ContextNotice>,
     /// The default node's open question, whether or not it woke the wait.
     #[serde(skip_serializing_if = "Option::is_none")]
     open_ask: Option<crate::run::ask::OpenAskView>,
@@ -550,7 +562,7 @@ pub fn run(args: Args<'_>) -> Result<(), CliError> {
     // supervisor — so recomputing there would let the wait exit `0` on a
     // `pending` run it had just settled as stalled (a hole every reviewer
     // flagged).
-    let (stop, latched_settle) = wait_loop(
+    let (stop, latched_settle, delivered_notices) = wait_loop(
         &runs,
         condition,
         args.timeout,
@@ -558,6 +570,7 @@ pub fn run(args: Args<'_>) -> Result<(), CliError> {
         args.poll_interval,
         args.progress,
         args.mode == WaitMode::TerminalOnly,
+        args.ignore_context_notices,
         &context_thresholds,
         &context_windows,
     )?;
@@ -586,6 +599,7 @@ pub fn run(args: Args<'_>) -> Result<(), CliError> {
             latched.context_notice = None;
         }
         let mut outcome = read_outcome(&root, run_id, paths, latched)?;
+        outcome.context_size_notices = delivered_notices[i].clone();
         if args.check_in.is_some() {
             outcome.progress_evidence = Some(progress_evidence(paths)?);
         }
@@ -665,9 +679,10 @@ fn wait_loop(
     poll_interval: Option<Duration>,
     progress: bool,
     terminal_only: bool,
+    ignore_context_notices: bool,
     context_thresholds: &[u64],
     context_windows: &std::collections::BTreeMap<String, u64>,
-) -> Result<(Stop, Vec<LatchedSettle>), CliError> {
+) -> Result<(Stop, Vec<LatchedSettle>, Vec<Vec<ContextNotice>>), CliError> {
     let start = Instant::now();
     // Wall-clock anchor for the startup-blocked wake: a wait wakes on that hint
     // only once a full grace has passed since the later of the attempt start
@@ -678,6 +693,7 @@ fn wait_loop(
     // `pending` run going stillborn/orphaned OR attention-required (status
     // unchanged) still emits one progress line.
     let mut prev: Vec<Option<ProgressKey>> = vec![None; runs.len()];
+    let mut delivered_notices: Vec<Vec<ContextNotice>> = vec![Vec::new(); runs.len()];
 
     loop {
         let mut settled = 0usize;
@@ -754,7 +770,8 @@ fn wait_loop(
                             .caller
                             .as_ref()
                             .is_some_and(|c| c.state.needs_attention())));
-            let context_settled = !terminal_only && settle.context.is_some();
+            let context_settled =
+                !ignore_context_notices && !terminal_only && settle.context.is_some();
             if other_settled || context_settled {
                 settled += 1;
             }
@@ -788,11 +805,30 @@ fn wait_loop(
             prev[i] = Some(key);
         }
 
+        // With `--ignore-context-notices` every pending notice is claimed and
+        // told now, even when another run or the same run settles this poll:
+        // the wait continues, and a notice must neither end it nor be lost
+        // beside a settlement. Each claim is durable, so a restarted wait
+        // cannot tell the same threshold again.
+        if ignore_context_notices {
+            for (i, (run_id, paths)) in runs.iter().enumerate() {
+                let Some(pending) = settle_now[i].context.clone() else {
+                    continue;
+                };
+                if let Some(notice) =
+                    claim_context_notice(paths, &pending, context_thresholds, context_windows)?
+                {
+                    emit_context_notice(run_id, &notice);
+                    delivered_notices[i].push(notice);
+                }
+            }
+        }
         let mut met = match condition {
             Condition::All => settled == runs.len(),
             Condition::Any => settled >= 1,
         };
-        let context_wins = met
+        let context_wins = !ignore_context_notices
+            && met
             && match condition {
                 Condition::Any => {
                     !settle_now.iter().any(|latched| latched.other_settled)
@@ -820,17 +856,17 @@ fn wait_loop(
                 }
             }
             if claimed_any {
-                return Ok((Stop::ContextSize, settle_now));
+                return Ok((Stop::ContextSize, settle_now, delivered_notices));
             }
             // Another waiter claimed the threshold between this poll and our
             // exclusive claim. Re-poll rather than reporting an empty notice.
             met = false;
         }
         if met {
-            return Ok((Stop::ConditionMet, settle_now));
+            return Ok((Stop::ConditionMet, settle_now, delivered_notices));
         }
         if let Some(stop) = deadline_stop(timeout, check_in, start.elapsed()) {
-            return Ok((stop, settle_now));
+            return Ok((stop, settle_now, delivered_notices));
         }
 
         // Clamp to both deadlines; timeout is checked first on an equal deadline.
@@ -1585,6 +1621,7 @@ fn read_outcome(
         } else {
             latched.context_notice.clone()
         },
+        context_size_notices: Vec::new(),
         settled_control_error: control_error.is_some(),
         asked: !status.is_terminal() && latched.ask.is_some(),
         open_ask: if status.is_terminal() {
@@ -1713,6 +1750,20 @@ fn emit_progress(run_id: &str, settle: &Settle) {
         event["caller_agent"] =
             serde_json::json!({"generation": generation, "needs_attention": needs_attention});
     }
+    if let Ok(line) = serde_json::to_string(&event) {
+        eprintln!("{line}");
+    }
+}
+
+/// Tell one context-size notice to stderr as a JSONL event while the wait
+/// continues under `--ignore-context-notices`. Best-effort like progress: a
+/// serialization failure must never abort the wait.
+fn emit_context_notice(run_id: &str, notice: &ContextNotice) {
+    let event = serde_json::json!({
+        "event": "context-size-notice",
+        "run_id": run_id,
+        "context_size_notice": notice,
+    });
     if let Ok(line) = serde_json::to_string(&event) {
         eprintln!("{line}");
     }
@@ -1861,6 +1912,17 @@ fn emit(data: &WaitData, spec: &OutputSpec, warnings: &[String]) -> Result<(), C
                          to look, `run message {id} <text>` to steer, or `run cancel {id}`)",
                         at = silent.last_progress_at,
                         id = r.run_id
+                    );
+                }
+                for notice in &r.context_size_notices {
+                    print!(
+                        "\n  context_size_notice kind={} threshold={} tokens={}",
+                        match notice.kind {
+                            context::NoticeKind::Size => "size",
+                            context::NoticeKind::WindowEnd => "window-end",
+                        },
+                        notice.threshold,
+                        notice.tokens
                     );
                 }
                 if !r.preserved_work.is_empty() {
@@ -2034,6 +2096,7 @@ mod tests {
             settled_turn_error: false,
             attention: None,
             context_size_notice: None,
+            context_size_notices: vec![],
             summary: None,
             error: None,
             recoverable_work: None,
