@@ -177,6 +177,7 @@ pub enum WaitMode {
     TerminalOnly,
 }
 
+#[allow(clippy::struct_excessive_bools)] // independent CLI invocation flags
 pub struct Args<'a> {
     pub run_ids: Vec<String>,
     /// `--any` was passed (return on the first terminal run). When false the
@@ -599,7 +600,9 @@ pub fn run(args: Args<'_>) -> Result<(), CliError> {
             latched.context_notice = None;
         }
         let mut outcome = read_outcome(&root, run_id, paths, latched)?;
-        outcome.context_size_notices = delivered_notices[i].clone();
+        outcome
+            .context_size_notices
+            .clone_from(&delivered_notices[i]);
         if args.check_in.is_some() {
             outcome.progress_evidence = Some(progress_evidence(paths)?);
         }
@@ -656,6 +659,8 @@ pub fn run(args: Args<'_>) -> Result<(), CliError> {
 /// pins a fixed cadence. Every sleep is clamped to the remaining timeout
 /// budget so the loop wakes right at the deadline rather than overshooting it
 /// (keeps the reported `waited_ms` ≈ the requested timeout).
+type DeliveredNotices = Vec<Vec<ContextNotice>>;
+type WaitLoopReturn = (Stop, Vec<LatchedSettle>, DeliveredNotices);
 type ProgressKey = (
     Status,
     Option<StallKind>,
@@ -682,7 +687,7 @@ fn wait_loop(
     ignore_context_notices: bool,
     context_thresholds: &[u64],
     context_windows: &std::collections::BTreeMap<String, u64>,
-) -> Result<(Stop, Vec<LatchedSettle>, Vec<Vec<ContextNotice>>), CliError> {
+) -> Result<WaitLoopReturn, CliError> {
     let start = Instant::now();
     // Wall-clock anchor for the startup-blocked wake: a wait wakes on that hint
     // only once a full grace has passed since the later of the attempt start
@@ -693,7 +698,7 @@ fn wait_loop(
     // `pending` run going stillborn/orphaned OR attention-required (status
     // unchanged) still emits one progress line.
     let mut prev: Vec<Option<ProgressKey>> = vec![None; runs.len()];
-    let mut delivered_notices: Vec<Vec<ContextNotice>> = vec![Vec::new(); runs.len()];
+    let mut delivered_notices: DeliveredNotices = vec![Vec::new(); runs.len()];
 
     loop {
         let mut settled = 0usize;
