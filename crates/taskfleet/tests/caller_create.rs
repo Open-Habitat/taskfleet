@@ -1681,10 +1681,22 @@ fn caller_merge_noop_already_integrated_reports_and_cleans() {
         );
         std::thread::sleep(std::time::Duration::from_millis(40));
     }
-    let retry = caller_merge_cmd(&home, &tools, run).output().unwrap();
-    assert!(retry.status.success(), "{retry:?}");
-    let response: serde_json::Value = serde_json::from_slice(&retry.stdout).unwrap();
-    assert_eq!(response["data"]["cleanup"], "complete");
+    // The checkout goes before the branch and the durable cleanup record, so a
+    // retry in between truthfully answers `pending`.
+    let retry = loop {
+        let retry = caller_merge_cmd(&home, &tools, run).output().unwrap();
+        assert!(retry.status.success(), "{retry:?}");
+        let response: serde_json::Value = serde_json::from_slice(&retry.stdout).unwrap();
+        if response["data"]["cleanup"] == "complete" {
+            break retry;
+        }
+        assert_eq!(response["data"]["cleanup"], "pending", "{response}");
+        assert!(
+            std::time::Instant::now() < deadline,
+            "caller no-op cleanup was not recorded complete"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(40));
+    };
     // A lost create response can arrive after explicit settlement removed the
     // checkout. Replay must return the original identity, not recreate it or
     // claim that an absent checkout has been verified.
